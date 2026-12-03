@@ -3,13 +3,14 @@ export function formatLapTime(seconds: number, locale: string): string {
     throw new Error("lap time must be a finite number of seconds");
   }
 
-  const minutes = Math.floor(seconds / 60);
-  const remainder = seconds - minutes * 60;
+  const totalMilliseconds = Math.round(seconds * 1000);
+  const minutes = Math.floor(totalMilliseconds / 60_000);
+  const remainderMilliseconds = totalMilliseconds - minutes * 60_000;
   const secondsText = new Intl.NumberFormat(locale, {
     minimumIntegerDigits: 2,
     minimumFractionDigits: 3,
     maximumFractionDigits: 3,
-  }).format(remainder);
+  }).format(remainderMilliseconds / 1000);
 
   return `${minutes}:${secondsText}`;
 }
