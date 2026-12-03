@@ -189,6 +189,7 @@
     "payload": {
       "generatedAt": "2026-12-03T12:00:00.300Z",
       "fuel": {
+        "status": "estimated",
         "litersRemaining": 41.2,
         "litersPerLap": 2.4,
         "litersToAdd": 8,

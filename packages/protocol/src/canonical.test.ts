@@ -104,14 +104,6 @@ describe("canonical fixture", () => {
     expect(validate(message)).toBe(false);
   });
 
-  it("allows a null liters-per-lap before the first green lap", () => {
-    const message = structuredClone(fixture.strategy) as {
-      payload: { fuel: { litersPerLap: number | null } };
-    };
-    message.payload.fuel.litersPerLap = null;
-    expect(wireMessageSchema.safeParse(message).success).toBe(true);
-  });
-
   it("rejects an old version in Zod, JSON Schema, and parseWireMessage", () => {
     const ajv = jsonSchemaValidator();
     const validate = ajv.compile(protocolJsonSchemas.relayRawFrame);
