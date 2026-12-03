@@ -1,11 +1,21 @@
 import * as z from "zod";
+import { carIdxLengthMismatch } from "./car-idx.js";
 import { withEnvelope } from "./envelope.js";
 
-const carIndex = z.array(z.number()).max(64);
+const treadRemaining = z
+  .number()
+  .min(0)
+  .max(1)
+  .describe("Tread remaining. 1 is new.");
+const carcassCelsius = z
+  .number()
+  .describe("Carcass temperature, degrees Celsius.");
 
 /**
- * Relay to server. iRacing SDK variable names, as sampled. No driver names
- * and no member ids. Every message is a full frame, not a delta.
+ * Relay to server. iRacing SDK names, as sampled, including empty-slot
+ * sentinels. No driver names and no member ids. Every message is a full frame.
+ * CarIdx array length is checked on the server ingest path; JSON Schema cannot
+ * express that rule.
  */
 export const rawSdkSchema = z
   .strictObject({
@@ -17,6 +27,13 @@ export const rawSdkSchema = z
     SessionNum: z.number().int().nonnegative(),
     SessionState: z.number().int(),
     SessionFlags: z.number().int(),
+    SessionTimeRemain: z
+      .number()
+      .describe("Seconds left in the session. -1 before the clock starts."),
+    SessionLapsRemainEx: z
+      .number()
+      .int()
+      .describe("Laps left. 32767 means the session is not lap-limited."),
     Speed: z.number().nonnegative().describe("Meters per second."),
     RPM: z.number().nonnegative(),
     Gear: z
@@ -38,34 +55,75 @@ export const rawSdkSchema = z
     FuelLevelPct: z.number().min(0).max(1),
     TrackTemp: z.number().describe("Degrees Celsius."),
     AirTemp: z.number().describe("Degrees Celsius."),
-    PlayerCarPosition: z.number().int().positive(),
-    PlayerCarClassPosition: z.number().int().positive(),
-    PlayerCarMyIncidentCount: z.number().int().nonnegative(),
-    CarIdxLapDistPct: z.array(z.number().min(0).max(1)).max(64),
-    CarIdxPosition: z.array(z.number().int()).max(64),
-    CarIdxOnPitRoad: z.array(z.boolean()).max(64),
-    CarIdxLastLapTime: carIndex.max(64),
-    OilTemp: z
+    PlayerCarPosition: z
       .number()
-      .nullable()
-      .describe("Degrees Celsius, or null when the car does not report it."),
+      .int()
+      .nonnegative()
+      .describe("0 before the car is classified."),
+    PlayerCarClassPosition: z
+      .number()
+      .int()
+      .nonnegative()
+      .describe("0 before the car is classified."),
+    PlayerCarMyIncidentCount: z.number().int().nonnegative(),
+    PlayerCarInPitStall: z
+      .boolean()
+      .describe("True when the car is in its pit box."),
     PlayerCarTowTime: z
       .number()
       .nonnegative()
       .optional()
-      .describe("Seconds. Omit when the car is not waiting on a tow."),
+      .describe("Seconds. Omit when the car is not being towed."),
+    PitRepairLeft: z
+      .number()
+      .nonnegative()
+      .describe("Seconds of mandatory repair remaining."),
+    PitOptRepairLeft: z
+      .number()
+      .nonnegative()
+      .describe("Seconds of optional repair remaining."),
+    CarIdxLapDistPct: z
+      .array(z.number().min(-1).max(1))
+      .max(64)
+      .describe("-1 is an empty car slot."),
+    CarIdxPosition: z
+      .array(z.number().int().nonnegative())
+      .max(64)
+      .describe("0 means not classified yet."),
+    CarIdxOnPitRoad: z.array(z.boolean()).max(64),
+    CarIdxLastLapTime: z.array(z.number()).max(64),
+    OilTemp: z
+      .number()
+      .nullable()
+      .describe("Degrees Celsius, or null when the car does not report it."),
+    LFtempCL: carcassCelsius,
+    LFtempCM: carcassCelsius,
+    LFtempCR: carcassCelsius,
+    RFtempCL: carcassCelsius,
+    RFtempCM: carcassCelsius,
+    RFtempCR: carcassCelsius,
+    LRtempCL: carcassCelsius,
+    LRtempCM: carcassCelsius,
+    LRtempCR: carcassCelsius,
+    RRtempCL: carcassCelsius,
+    RRtempCM: carcassCelsius,
+    RRtempCR: carcassCelsius,
+    LFwearL: treadRemaining,
+    LFwearM: treadRemaining,
+    LFwearR: treadRemaining,
+    RFwearL: treadRemaining,
+    RFwearM: treadRemaining,
+    RFwearR: treadRemaining,
+    LRwearL: treadRemaining,
+    LRwearM: treadRemaining,
+    LRwearR: treadRemaining,
+    RRwearL: treadRemaining,
+    RRwearM: treadRemaining,
+    RRwearR: treadRemaining,
   })
-  .refine(
-    (sdk) => {
-      const count = sdk.CarIdxLapDistPct.length;
-      return (
-        sdk.CarIdxPosition.length === count &&
-        sdk.CarIdxOnPitRoad.length === count &&
-        sdk.CarIdxLastLapTime.length === count
-      );
-    },
-    { message: "CarIdx arrays must be the same length" },
-  );
+  .refine((sdk) => carIdxLengthMismatch(sdk) === null, {
+    message: "CarIdx arrays must be the same length",
+  });
 
 export const relayRawFrameMessageSchema = withEnvelope(
   "relay.raw_frame",

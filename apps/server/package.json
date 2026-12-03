@@ -11,6 +11,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@pitcrew/protocol": "workspace:*",
     "fastify": "^5.12.8"
   },
   "devDependencies": {

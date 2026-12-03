@@ -57,6 +57,24 @@ describe("canonical fixture", () => {
     }
   });
 
+  it("keeps raw sentinels: empty-slot lap distance, unclassified position, and a stopped clock", () => {
+    const message = structuredClone(fixture.relayRawFrame) as {
+      payload: {
+        CarIdxLapDistPct: number[];
+        CarIdxPosition: number[];
+        PlayerCarPosition: number;
+        PlayerCarClassPosition: number;
+        SessionTimeRemain: number;
+      };
+    };
+    message.payload.CarIdxLapDistPct[0] = -1;
+    message.payload.CarIdxPosition[0] = 0;
+    message.payload.PlayerCarPosition = 0;
+    message.payload.PlayerCarClassPosition = 0;
+    message.payload.SessionTimeRemain = -1;
+    expect(relayRawFrameMessageSchema.safeParse(message).success).toBe(true);
+  });
+
   it("covers a null and an omitted optional field on the raw frame", () => {
     const message = fixture.relayRawFrame as {
       payload: { OilTemp: null; PlayerCarTowTime?: number };
@@ -66,7 +84,7 @@ describe("canonical fixture", () => {
     expect(relayRawFrameMessageSchema.safeParse(message).success).toBe(true);
   });
 
-  it("rejects a name without consent", () => {
+  it("rejects a name without consent in Zod and JSON Schema", () => {
     const message = structuredClone(fixture.sessionInfo) as {
       payload: {
         drivers: Array<{ consent: boolean; displayName: string | null }>;
@@ -78,7 +96,20 @@ describe("canonical fixture", () => {
     }
     driver.consent = false;
     driver.displayName = "Hidden Name";
+
     expect(sessionInfoMessageSchema.safeParse(message).success).toBe(false);
+    const validate = jsonSchemaValidator().compile(
+      protocolJsonSchemas.sessionInfo,
+    );
+    expect(validate(message)).toBe(false);
+  });
+
+  it("allows a null liters-per-lap before the first green lap", () => {
+    const message = structuredClone(fixture.strategy) as {
+      payload: { fuel: { litersPerLap: number | null } };
+    };
+    message.payload.fuel.litersPerLap = null;
+    expect(wireMessageSchema.safeParse(message).success).toBe(true);
   });
 
   it("rejects an old version in Zod, JSON Schema, and parseWireMessage", () => {

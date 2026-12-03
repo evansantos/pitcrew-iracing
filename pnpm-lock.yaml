@@ -20,6 +20,9 @@ importers:
 
   apps/server:
     dependencies:
+      '@pitcrew/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
       fastify:
         specifier: ^5.12.8
         version: 5.12.8

@@ -1,20 +1,13 @@
 import * as z from "zod";
-import { driverHasConsentForName } from "./consent.js";
+import { withDriverConsent } from "./consent.js";
 import { withEnvelope } from "./envelope.js";
 
-const otherDriverSchema = z
-  .strictObject({
-    carIdx: z.number().int().nonnegative(),
-    carNumber: z.string().min(1),
-    carClass: z.string().min(1),
-    carScreenName: z.string().min(1),
-    consent: z.boolean(),
-    displayName: z.string().min(1).nullable(),
-  })
-  .refine(driverHasConsentForName, {
-    path: ["displayName"],
-    message: "displayName is sent only with explicit, revocable consent",
-  });
+const otherDriverSchema = withDriverConsent({
+  carIdx: z.number().int().nonnegative(),
+  carNumber: z.string().min(1),
+  carClass: z.string().min(1),
+  carScreenName: z.string().min(1),
+});
 
 /**
  * Subset of iRacing's session YAML. Other drivers' names are already

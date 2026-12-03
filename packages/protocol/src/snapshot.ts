@@ -1,25 +1,34 @@
 import * as z from "zod";
-import { driverHasConsentForName } from "./consent.js";
+import { withDriverConsent } from "./consent.js";
 import { withEnvelope } from "./envelope.js";
 
 const tireSchema = z.strictObject({
   tempCelsius: z.number(),
-  wear: z.number().min(0).max(1).describe("0 is new, 1 is worn out."),
+  wearRemaining: z
+    .number()
+    .min(0)
+    .max(1)
+    .describe("Tread remaining. 1 is new."),
+  measuredOnLap: z
+    .number()
+    .int()
+    .nonnegative()
+    .describe("Lap of the last pit-stall wear reading."),
 });
 
-const opponentSchema = z
-  .strictObject({
-    carIdx: z.number().int().nonnegative(),
-    carNumber: z.string().min(1),
-    position: z.number().int().positive(),
-    lapDistPct: z.number().min(0).max(1),
-    consent: z.boolean(),
-    displayName: z.string().min(1).nullable(),
-  })
-  .refine(driverHasConsentForName, {
-    path: ["displayName"],
-    message: "displayName is sent only with explicit, revocable consent",
-  });
+const classifiedPosition = z
+  .number()
+  .int()
+  .positive()
+  .nullable()
+  .describe("Null when the raw position is 0 (not classified).");
+
+const opponentSchema = withDriverConsent({
+  carIdx: z.number().int().nonnegative(),
+  carNumber: z.string().min(1),
+  position: classifiedPosition,
+  lapDistPct: z.number().min(0).max(1),
+});
 
 /**
  * Server to dashboard. Full snapshot in SI. Not a delta.
@@ -38,8 +47,8 @@ export const domainSnapshotPayloadSchema = z.strictObject({
     fuelPct: z.number().min(0).max(1),
     lastLapSeconds: z.number().positive().nullable(),
     bestLapSeconds: z.number().positive().nullable(),
-    position: z.number().int().positive(),
-    classPosition: z.number().int().positive(),
+    position: classifiedPosition,
+    classPosition: classifiedPosition,
     incidentCount: z.number().int().nonnegative(),
     displayName: z.string().min(1),
   }),

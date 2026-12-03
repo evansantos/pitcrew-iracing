@@ -9,7 +9,11 @@ export const strategyPayloadSchema = z.strictObject({
   generatedAt: z.iso.datetime(),
   fuel: z.strictObject({
     litersRemaining: z.number().nonnegative(),
-    litersPerLap: z.number().positive(),
+    litersPerLap: z
+      .number()
+      .positive()
+      .nullable()
+      .describe("Null until the first green lap."),
     litersToAdd: z.number().nonnegative(),
     lapsUntilEmpty: z.number().nonnegative(),
     canFinish: z.boolean(),

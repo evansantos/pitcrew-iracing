@@ -35,7 +35,36 @@
       "CarIdxPosition": [4, 5],
       "CarIdxOnPitRoad": [false, false],
       "CarIdxLastLapTime": [92.4, 93.1],
-      "OilTemp": null
+      "OilTemp": null,
+      "SessionTimeRemain": 1800,
+      "SessionLapsRemainEx": 12,
+      "PlayerCarInPitStall": false,
+      "PitRepairLeft": 0,
+      "PitOptRepairLeft": 0,
+      "LFtempCL": 78,
+      "LFtempCM": 82,
+      "LFtempCR": 80,
+      "RFtempCL": 79,
+      "RFtempCM": 83,
+      "RFtempCR": 81,
+      "LRtempCL": 76,
+      "LRtempCM": 80,
+      "LRtempCR": 77,
+      "RRtempCL": 77,
+      "RRtempCM": 81,
+      "RRtempCR": 78,
+      "LFwearL": 0.98,
+      "LFwearM": 0.97,
+      "LFwearR": 0.96,
+      "RFwearL": 0.98,
+      "RFwearM": 0.97,
+      "RFwearR": 0.96,
+      "LRwearL": 0.99,
+      "LRwearM": 0.98,
+      "LRwearR": 0.97,
+      "RRwearL": 0.99,
+      "RRwearM": 0.98,
+      "RRwearR": 0.97
     }
   },
   "sessionInfo": {
@@ -116,10 +145,26 @@
         "airTempCelsius": 22.1
       },
       "tires": {
-        "lf": { "tempCelsius": 80, "wear": 0.1 },
-        "rf": { "tempCelsius": 81, "wear": 0.11 },
-        "lr": { "tempCelsius": 78, "wear": 0.09 },
-        "rr": { "tempCelsius": 79, "wear": 0.1 }
+        "lf": {
+          "tempCelsius": 80,
+          "wearRemaining": 0.1,
+          "measuredOnLap": 2
+        },
+        "rf": {
+          "tempCelsius": 81,
+          "wearRemaining": 0.11,
+          "measuredOnLap": 2
+        },
+        "lr": {
+          "tempCelsius": 78,
+          "wearRemaining": 0.09,
+          "measuredOnLap": 2
+        },
+        "rr": {
+          "tempCelsius": 79,
+          "wearRemaining": 0.1,
+          "measuredOnLap": 2
+        }
       },
       "opponents": [
         {
@@ -247,7 +292,36 @@
       "CarIdxPosition": [4, 5],
       "CarIdxOnPitRoad": [false, false],
       "CarIdxLastLapTime": [92.4, 93.1],
-      "OilTemp": null
+      "OilTemp": null,
+      "SessionTimeRemain": 1800,
+      "SessionLapsRemainEx": 12,
+      "PlayerCarInPitStall": false,
+      "PitRepairLeft": 0,
+      "PitOptRepairLeft": 0,
+      "LFtempCL": 78,
+      "LFtempCM": 82,
+      "LFtempCR": 80,
+      "RFtempCL": 79,
+      "RFtempCM": 83,
+      "RFtempCR": 81,
+      "LRtempCL": 76,
+      "LRtempCM": 80,
+      "LRtempCR": 77,
+      "RRtempCL": 77,
+      "RRtempCM": 81,
+      "RRtempCR": 78,
+      "LFwearL": 0.98,
+      "LFwearM": 0.97,
+      "LFwearR": 0.96,
+      "RFwearL": 0.98,
+      "RFwearM": 0.97,
+      "RFwearR": 0.96,
+      "LRwearL": 0.99,
+      "LRwearM": 0.98,
+      "LRwearR": 0.97,
+      "RRwearL": 0.99,
+      "RRwearM": 0.98,
+      "RRwearR": 0.97
     }
   }
 }
