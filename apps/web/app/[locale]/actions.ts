@@ -2,9 +2,7 @@
 
 import { isUnitSystem } from "@pitcrew/core";
 import { cookies } from "next/headers";
-import { UNITS_COOKIE } from "@/lib/preferences";
-
-const ONE_YEAR_SECONDS = 60 * 60 * 24 * 365;
+import { UNITS_COOKIE, unitsCookieOptions } from "@/lib/units-cookie";
 
 export async function setUnitSystem(formData: FormData): Promise<void> {
   const value = formData.get("units");
@@ -13,9 +11,5 @@ export async function setUnitSystem(formData: FormData): Promise<void> {
   }
 
   const jar = await cookies();
-  jar.set(UNITS_COOKIE, value, {
-    path: "/",
-    sameSite: "lax",
-    maxAge: ONE_YEAR_SECONDS,
-  });
+  jar.set(UNITS_COOKIE, value, unitsCookieOptions(process.env.NODE_ENV));
 }

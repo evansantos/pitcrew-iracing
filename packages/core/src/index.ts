@@ -5,6 +5,14 @@
  */
 export const CORE_UNIT_SYSTEM = "SI" as const;
 
+export type { AppLocale, UnitSystem, UserPreferences } from "./preferences.js";
+export {
+  APP_LOCALES,
+  engineerLanguage,
+  isAppLocale,
+  isUnitSystem,
+  UNIT_SYSTEMS,
+} from "./preferences.js";
 export type {
   OpponentSlots,
   SnapshotOpponent,
@@ -17,11 +25,3 @@ export {
   opponentsFromSlots,
   sessionLapsRemaining,
 } from "./telemetry.js";
-export type { AppLocale, UnitSystem, UserPreferences } from "./preferences.js";
-export {
-  APP_LOCALES,
-  engineerLanguage,
-  isAppLocale,
-  isUnitSystem,
-  UNIT_SYSTEMS,
-} from "./preferences.js";
