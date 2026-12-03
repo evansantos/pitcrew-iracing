@@ -22,11 +22,11 @@ Parity means **feature behavior**, checked against independently worked expectat
 
 ### Audience and scope
 
-PitCrew v2 is a **noncommercial iRacing companion**. The core that uses iRacing telemetry is not a paid multi-customer SaaS product.
+PitCrew v2 is a **noncommercial iRacing companion**. The core stays noncommercial and free.
 
 The beta ([EVA-43](https://linear.app/evandros-madness/issue/EVA-43/m-02-beta-with-real-races-and-parity-sign-off)) is invite-only. Data is owner-scoped, with cross-user isolation tests, because share-link viewers can see a session they do not own.
 
-This ADR does **not** add per-plan limits, billing, SaaS terms or privacy policy, or an iRacing commercial-permission ticket. A separate look at what could be billable within iRacing's terms is underway.
+Any future charge is only for the AI engineer and for endurance or team features, and only after iRacing agrees in writing. There are no billing tickets, plans, or limits until then.
 
 ### Product parity (keep the behavior)
 
