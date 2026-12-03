@@ -1,6 +1,54 @@
 /**
- * Versioned wire contract.
- * Zod 4 schemas and `z.toJSONSchema` export land in EVA-8.
- * This package must not depend on a relay runtime.
+ * PitCrew wire protocol v1.
+ *
+ * Full versioned snapshots only. No MessagePack and no delta encoding.
+ * `streamId` plus `seq` identify order on one stream. A missed sequence does
+ * not leave stale fields, because every payload is complete. A future delta
+ * encoding must send a full snapshot after reconnect or a sequence gap.
+ *
+ * The server accepts the current version and the previous one. Older versions
+ * receive `upgrade_required`. Core values are SI. Other drivers' display names
+ * are null unless `consent` is true. Member ids are not on the wire.
  */
-export const PROTOCOL_PACKAGE = "@pitcrew/protocol" as const;
+
+export type { ProtocolErrorMessage } from "./error.js";
+export {
+  protocolErrorMessageSchema,
+  protocolErrorPayloadSchema,
+} from "./error.js";
+export type {
+  IncidentEventMessage,
+  LapEventMessage,
+  PitEventMessage,
+} from "./events.js";
+export {
+  incidentEventMessageSchema,
+  lapEventMessageSchema,
+  pitEventMessageSchema,
+} from "./events.js";
+export { protocolJsonSchemas } from "./json-schema.js";
+export type { RawSdkFrame, RelayRawFrameMessage } from "./raw-frame.js";
+export { rawSdkSchema, relayRawFrameMessageSchema } from "./raw-frame.js";
+export type { SessionInfoMessage, SessionInfoPayload } from "./session-info.js";
+export {
+  sessionInfoMessageSchema,
+  sessionInfoPayloadSchema,
+} from "./session-info.js";
+export type {
+  DomainSnapshotMessage,
+  DomainSnapshotPayload,
+} from "./snapshot.js";
+export {
+  domainSnapshotMessageSchema,
+  domainSnapshotPayloadSchema,
+} from "./snapshot.js";
+export type { StrategyMessage, StrategyPayload } from "./strategy.js";
+export { strategyMessageSchema, strategyPayloadSchema } from "./strategy.js";
+export type { RejectedVersionDecision, VersionDecision } from "./version.js";
+export {
+  acceptedProtocolVersions,
+  CURRENT_PROTOCOL_VERSION,
+  inspectProtocolVersion,
+} from "./version.js";
+export type { ParseWireMessageResult, WireMessage } from "./wire.js";
+export { parseWireMessage, wireMessageSchema } from "./wire.js";
