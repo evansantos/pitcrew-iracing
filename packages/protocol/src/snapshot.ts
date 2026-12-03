@@ -13,7 +13,10 @@ const tireSchema = z.strictObject({
     .number()
     .int()
     .nonnegative()
-    .describe("Lap of the last pit-stall wear reading."),
+    .nullable()
+    .describe(
+      "Lap of the last pit-stall wear reading. Null when the car has not been measured in the stall yet.",
+    ),
 });
 
 const classifiedPosition = z

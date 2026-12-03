@@ -32,10 +32,11 @@ function syntheticPayload(name: string): {
 describe("opponentsFromSlots", () => {
   it("drops empty slots from the synthetic 64-slot race frame", () => {
     const payload = syntheticPayload("SYNTHETIC-race-lap-limited-64.json");
-    const opponents = opponentsFromSlots(
-      payload.CarIdxLapDistPct,
-      payload.CarIdxPosition,
-    );
+    const opponents = opponentsFromSlots({
+      lapDistPct: payload.CarIdxLapDistPct,
+      position: payload.CarIdxPosition,
+      playerCarIdx: 63,
+    });
     expect(payload.CarIdxLapDistPct).toHaveLength(64);
     expect(opponents.length).toBeLessThan(64);
     expect(opponents.some((opponent) => opponent.position === 0)).toBe(false);
@@ -52,11 +53,47 @@ describe("opponentsFromSlots", () => {
     lapDistPct[7] = 0.8;
     position[7] = 1;
 
-    expect(opponentsFromSlots(lapDistPct, position)).toEqual([
+    expect(
+      opponentsFromSlots({
+        lapDistPct,
+        position,
+        playerCarIdx: 63,
+      }),
+    ).toEqual([
       { carIdx: 0, lapDistPct: 0.42, position: 4 },
       { carIdx: 3, lapDistPct: 0.11, position: null },
       { carIdx: 7, lapDistPct: 0.8, position: 1 },
     ]);
+  });
+
+  it("excludes the player and the pace car, and keeps other cars when there is no pace car", () => {
+    const lapDistPct = Array<number>(64).fill(-1);
+    const position = Array<number>(64).fill(0);
+    lapDistPct[2] = 0.4;
+    position[2] = 3;
+    lapDistPct[4] = 0.55;
+    position[4] = 5;
+    lapDistPct[8] = 0.01;
+    position[8] = 1;
+    lapDistPct[15] = 0.2;
+    position[15] = 0;
+
+    expect(
+      opponentsFromSlots({
+        lapDistPct,
+        position,
+        playerCarIdx: 2,
+        paceCarIdx: 8,
+      }).map((opponent) => opponent.carIdx),
+    ).toEqual([4, 15]);
+
+    expect(
+      opponentsFromSlots({
+        lapDistPct,
+        position,
+        playerCarIdx: 2,
+      }).map((opponent) => opponent.carIdx),
+    ).toEqual([4, 8, 15]);
   });
 });
 
@@ -71,6 +108,34 @@ describe("sessionLapsRemaining", () => {
 });
 
 describe("nextTireMeasurement", () => {
+  it("keeps measuredOnLap null until the first pit-stall reading", () => {
+    const joinedMidStint = nextTireMeasurement(null, {
+      wearRemaining: 0.86,
+      tempCelsius: 88,
+      lap: 12,
+      inPitStall: false,
+    });
+
+    expect(joinedMidStint).toEqual({
+      wearRemaining: 0.86,
+      tempCelsius: 88,
+      measuredOnLap: null,
+    });
+
+    expect(
+      nextTireMeasurement(joinedMidStint, {
+        wearRemaining: 0.8,
+        tempCelsius: 70,
+        lap: 18,
+        inPitStall: true,
+      }),
+    ).toEqual({
+      wearRemaining: 0.8,
+      tempCelsius: 70,
+      measuredOnLap: 18,
+    });
+  });
+
   it("never interpolates a stall reading between stops", () => {
     const firstStop = nextTireMeasurement(null, {
       wearRemaining: 1,

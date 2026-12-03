@@ -6,6 +6,7 @@
 export const CORE_UNIT_SYSTEM = "SI" as const;
 
 export type {
+  OpponentSlots,
   SnapshotOpponent,
   TireMeasurement,
   TireSample,

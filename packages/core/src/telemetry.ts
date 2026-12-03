@@ -10,7 +10,8 @@ export interface SnapshotOpponent {
 export interface TireMeasurement {
   wearRemaining: number;
   tempCelsius: number;
-  measuredOnLap: number;
+  /** Null until the first pit-stall reading. A mid-stint join is not a stall measurement. */
+  measuredOnLap: number | null;
 }
 
 export interface TireSample {
@@ -20,14 +21,25 @@ export interface TireSample {
   inPitStall: boolean;
 }
 
+export interface OpponentSlots {
+  lapDistPct: readonly number[];
+  position: readonly number[];
+  /** `DriverInfo.DriverCarIdx` from session info. */
+  playerCarIdx: number;
+  /**
+   * Car index of the `DriverInfo.Drivers` entry with `CarIsPaceCar: 1`.
+   * Omit when the session has no pace car. Do not assume car index 0.
+   */
+  paceCarIdx?: number;
+}
+
 /**
  * Empty slots (lap distance -1) never become opponents.
+ * The player's own car and the pace car are not opponents.
  * Position 0 is "not classified" and becomes null, so the sentinel stays off the UI.
  */
-export function opponentsFromSlots(
-  lapDistPct: readonly number[],
-  position: readonly number[],
-): SnapshotOpponent[] {
+export function opponentsFromSlots(slots: OpponentSlots): SnapshotOpponent[] {
+  const { lapDistPct, position, playerCarIdx, paceCarIdx } = slots;
   if (lapDistPct.length !== position.length) {
     throw new Error("CarIdx arrays must be the same length");
   }
@@ -39,7 +51,7 @@ export function opponentsFromSlots(
     if (distance === undefined || rawPosition === undefined) {
       continue;
     }
-    if (distance === -1) {
+    if (distance === -1 || carIdx === playerCarIdx || carIdx === paceCarIdx) {
       continue;
     }
     opponents.push({
@@ -69,11 +81,19 @@ export function nextTireMeasurement(
   previous: TireMeasurement | null,
   sample: TireSample,
 ): TireMeasurement {
-  if (previous === null || sample.inPitStall) {
+  if (sample.inPitStall) {
     return {
       wearRemaining: sample.wearRemaining,
       tempCelsius: sample.tempCelsius,
       measuredOnLap: sample.lap,
+    };
+  }
+
+  if (previous === null) {
+    return {
+      wearRemaining: sample.wearRemaining,
+      tempCelsius: sample.tempCelsius,
+      measuredOnLap: null,
     };
   }
 
