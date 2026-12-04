@@ -1,29 +1,146 @@
-import Fastify, { type FastifyError, type FastifyInstance } from "fastify";
+import { randomUUID } from "node:crypto";
+import type { IncomingMessage } from "node:http";
+import type { Writable } from "node:stream";
+import cors from "@fastify/cors";
+import Fastify, { type FastifyInstance, type FastifyReply } from "fastify";
+import {
+  serializerCompiler,
+  validatorCompiler,
+  type ZodTypeProvider,
+} from "fastify-type-provider-zod";
+import { z } from "zod";
+import type { ServerConfig } from "./config.js";
 
-export interface BuildServerOptions {
-  logLevel?: string;
+const REQUEST_ID = /^[A-Za-z0-9._-]{1,200}$/;
+
+const emptyObject = z.strictObject({});
+
+/** Params and query for GET, HEAD, and TRACE. Fastify rejects a body schema on those methods. */
+export const noInputSchema = {
+  params: emptyObject,
+  querystring: emptyObject,
+};
+
+const BODYLESS_METHODS = new Set(["GET", "HEAD", "TRACE"]);
+
+declare module "fastify" {
+  interface FastifyInstance {
+    markNotReady: () => void;
+  }
 }
 
-export function buildServer(options: BuildServerOptions = {}): FastifyInstance {
+export interface BuildServerOptions {
+  logStream?: Writable;
+}
+
+export async function buildServer(
+  config: ServerConfig,
+  options: BuildServerOptions = {},
+): Promise<FastifyInstance> {
   const app = Fastify({
+    exposeHeadRoutes: false,
+    return503OnClosing: true,
+    forceCloseConnections: false,
+    genReqId: requestIdFrom,
     logger: {
-      level: options.logLevel ?? "info",
+      level: config.logLevel,
+      ...(options.logStream === undefined ? {} : { stream: options.logStream }),
+    },
+  }).withTypeProvider<ZodTypeProvider>();
+
+  app.setValidatorCompiler(validatorCompiler);
+  app.setSerializerCompiler(serializerCompiler);
+
+  let ready = true;
+  app.decorate("markNotReady", () => {
+    ready = false;
+  });
+
+  app.addHook("onRequest", async (request, reply) => {
+    reply.header("x-request-id", request.id);
+  });
+
+  app.setErrorHandler((error, request, reply) => {
+    const statusCode = clientStatusCode(error);
+    request.log.error({ err: error }, "request failed");
+    sendClientError(reply, statusCode, request.id);
+  });
+
+  app.setNotFoundHandler((request, reply) => {
+    request.log.info({ url: request.url }, "route not found");
+    sendClientError(reply, 404, request.id);
+  });
+
+  await app.register(cors, {
+    credentials: true,
+    exposedHeaders: ["x-request-id"],
+    origin(origin, callback) {
+      if (origin !== undefined && config.corsOrigins.includes(origin)) {
+        callback(null, origin);
+        return;
+      }
+      callback(null, false);
     },
   });
 
-  app.get("/health", async () => {
+  // Application routes declare params and query, plus body when the method accepts one.
+  // Fastify rejects a body schema on GET, HEAD, and TRACE. The CORS plugin's OPTIONS *
+  // preflight route is registered above and is not an application route.
+  app.addHook("onRoute", (route) => {
+    const schema = route.schema;
+    const methods = (
+      Array.isArray(route.method) ? route.method : [route.method]
+    ).map((method) => method.toUpperCase());
+    const needsBody = methods.some((method) => !BODYLESS_METHODS.has(method));
+    const missing: string[] = [];
+    if (schema?.params === undefined) missing.push("params");
+    if (schema?.querystring === undefined) missing.push("querystring");
+    if (needsBody && schema?.body === undefined) missing.push("body");
+    if (missing.length > 0) {
+      throw new Error(
+        `Route ${methods.join(",")} ${route.url} must declare ${missing.join(", ")} schemas`,
+      );
+    }
+  });
+
+  app.get("/healthz", { schema: noInputSchema }, async () => {
     return { status: "ok" };
   });
 
-  app.setErrorHandler((error: FastifyError, request, reply) => {
-    request.log.error({ err: error }, "request failed");
-    const statusCode = error.statusCode ?? 500;
-    const exposed = statusCode < 500;
-    return reply.status(statusCode).send({
-      error: exposed ? "request_error" : "internal_error",
-      message: exposed ? error.message : "Internal server error",
-    });
+  app.get("/readyz", { schema: noInputSchema }, async (_request, reply) => {
+    if (!ready) {
+      return reply.code(503).send({ status: "not_ready" });
+    }
+    return { status: "ready" };
   });
 
   return app;
+}
+
+function requestIdFrom(req: IncomingMessage): string {
+  const header = req.headers["x-request-id"];
+  if (typeof header === "string" && REQUEST_ID.test(header)) {
+    return header;
+  }
+  return randomUUID();
+}
+
+function clientStatusCode(error: unknown): number {
+  const statusCode =
+    typeof error === "object" &&
+    error !== null &&
+    "statusCode" in error &&
+    typeof error.statusCode === "number"
+      ? error.statusCode
+      : 500;
+  return statusCode >= 400 && statusCode <= 599 ? statusCode : 500;
+}
+
+function sendClientError(
+  reply: FastifyReply,
+  statusCode: number,
+  requestId: string,
+): void {
+  const error = statusCode >= 500 ? "internal_error" : "request_error";
+  reply.status(statusCode).send({ error, requestId });
 }
