@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import en from "../messages/en.json";
 import ptBR from "../messages/pt-BR.json";
+import { catalogDrift } from "./catalog-drift";
 
 function leafPaths(value: unknown, prefix = ""): string[] {
   if (typeof value === "string") {
@@ -23,6 +24,10 @@ describe("message catalogs", () => {
     const english = leafPaths(en).sort();
     const portuguese = leafPaths(ptBR).sort();
     expect(portuguese).toEqual(english);
+  });
+
+  it("keeps ICU placeholders and pt-BR plural categories aligned", () => {
+    expect(catalogDrift(en, ptBR)).toEqual([]);
   });
 
   it("does not ship empty strings", () => {
