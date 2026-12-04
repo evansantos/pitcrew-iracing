@@ -1,7 +1,37 @@
 # PitCrew v2
 
-PitCrew is a noncommercial iRacing companion. v2 is a rebuild on the long-lived `v2` branch. The legacy app is frozen on `main` and preserved at the `legacy-final` tag.
+Noncommercial iRacing companion. Decisions for the rebuild are in [docs/adr/0001-rebuild.md](docs/adr/0001-rebuild.md). The legacy app is frozen on `main` and tagged `legacy-final`.
 
-This branch does not contain the legacy source. Read [docs/adr/0001-rebuild.md](docs/adr/0001-rebuild.md) for scope, what parity means, what we keep, and what we drop.
+There is no `apps/relay` in this skeleton. The relay runtime is chosen in EVA-7, and the relay package is created after that.
 
-The monorepo skeleton (apps, packages, CI) lands in a follow-up pull request.
+## Layout
+
+```
+apps/web        Next.js 16, React 19, Tailwind v4, shadcn/ui
+apps/server     Fastify 5
+packages/protocol
+packages/core
+packages/ibt-parser     placeholder until EVA-9
+packages/setup-parser   placeholder until the setup fixture work
+```
+
+## Requirements
+
+- Node.js 24 (see `.nvmrc`)
+- pnpm 10 (see `packageManager` in `package.json`)
+
+```bash
+pnpm install --frozen-lockfile
+pnpm typecheck
+pnpm lint
+pnpm test
+pnpm build
+pnpm dev
+```
+
+- Web: http://localhost:3000
+- Server health: http://localhost:3001/health
+
+Copy `.env.example` to `.env` if you want to change the server host or port.
+
+Biome is the only linter and formatter. `pnpm lint` is `biome check`.

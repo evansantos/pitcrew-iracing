@@ -96,13 +96,13 @@ These apply to the opponents table, spectator view, recordings, share links, and
 
 ### Budgets
 
-| Budget | Target | Notes |
-| --- | --- | --- |
-| Sim to dashboard | p95 under 250 ms | Ingest to fan-out under 50 ms locally ([EVA-14](https://linear.app/evandros-madness/issue/EVA-14/r-06-server-ingest-gateway-validate-rate-limit-route-by-session)) |
-| Capture | up to 60 Hz | |
-| UI | 10–20 Hz | |
-| Upstream send | 20 Hz | **Provisional.** Locked once [EVA-7](https://linear.app/evandros-madness/issue/EVA-7/f-02-spike-relay-runtime-realtime-hosting-decision) measures the real send rate |
-| Recording retention | 90 days | **Provisional.** Locked once EVA-7 reports real recording sizes |
+| Budget              | Target           | Notes                                                                                                                                                                |
+| ------------------- | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Sim to dashboard    | p95 under 250 ms | Ingest to fan-out under 50 ms locally ([EVA-14](https://linear.app/evandros-madness/issue/EVA-14/r-06-server-ingest-gateway-validate-rate-limit-route-by-session))   |
+| Capture             | up to 60 Hz      |                                                                                                                                                                      |
+| UI                  | 10–20 Hz         |                                                                                                                                                                      |
+| Upstream send       | 20 Hz            | **Provisional.** Locked once [EVA-7](https://linear.app/evandros-madness/issue/EVA-7/f-02-spike-relay-runtime-realtime-hosting-decision) measures the real send rate |
+| Recording retention | 90 days          | **Provisional.** Locked once EVA-7 reports real recording sizes                                                                                                      |
 
 ### First playable slice
 

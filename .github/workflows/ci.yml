@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - v2
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: install, typecheck, lint, test, build
+    runs-on: ubuntu-latest
+    env:
+      TURBO_TELEMETRY_DISABLED: "1"
+      NEXT_TELEMETRY_DISABLED: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Test
+        run: pnpm test
+
+      - name: Build
+        run: pnpm build
+
+      - name: Biome is the only linter
+        run: |
+          if git grep -nE '"eslint"|"prettier"' -- '*.json' ':!pnpm-lock.yaml'; then
+            echo "ESLint or Prettier is still a dependency."
+            exit 1
+          fi
+          if git grep -nE 'ignoreBuildErrors|ignoreDuringBuilds' -- '*.ts' '*.mts' '*.mjs' '*.js'; then
+            echo "TypeScript or build errors must not be ignored."
+            exit 1
+          fi
+          if [ -e apps/relay ]; then
+            echo "apps/relay must wait until the relay runtime is chosen."
+            exit 1
+          fi
