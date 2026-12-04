@@ -4,3 +4,16 @@
  * Unit conversion happens only at display.
  */
 export const CORE_UNIT_SYSTEM = "SI" as const;
+
+export type {
+  OpponentSlots,
+  SnapshotOpponent,
+  TireMeasurement,
+  TireSample,
+} from "./telemetry.js";
+export {
+  NOT_LAP_LIMITED,
+  nextTireMeasurement,
+  opponentsFromSlots,
+  sessionLapsRemaining,
+} from "./telemetry.js";

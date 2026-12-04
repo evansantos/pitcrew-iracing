@@ -9,7 +9,7 @@ There is no `apps/relay` in this skeleton. The relay runtime is chosen in EVA-7,
 ```
 apps/web        Next.js 16, React 19, Tailwind v4, shadcn/ui
 apps/server     Fastify 5
-packages/protocol
+packages/protocol   Zod 4 wire contract, JSON Schema via z.toJSONSchema
 packages/core
 packages/ibt-parser     placeholder until EVA-9
 packages/setup-parser   placeholder until the setup fixture work

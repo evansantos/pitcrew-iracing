@@ -1,0 +1,328 @@
+{
+  "relayRawFrame": {
+    "version": 1,
+    "type": "relay.raw_frame",
+    "streamId": "stream-1",
+    "sessionId": "session-1",
+    "seq": 0,
+    "sentAt": "2026-12-03T12:00:00.000Z",
+    "payload": {
+      "SessionTime": 120.5,
+      "SessionTick": 7230,
+      "SessionNum": 2,
+      "SessionState": 4,
+      "SessionFlags": 0,
+      "Speed": 62.4,
+      "RPM": 6400,
+      "Gear": 4,
+      "Throttle": 0.8,
+      "Brake": 0,
+      "Clutch": 0,
+      "SteeringWheelAngle": 0.12,
+      "Lap": 3,
+      "LapDistPct": 0.42,
+      "LapCurrentLapTime": 48.2,
+      "LapLastLapTime": 92.4,
+      "LapBestLapTime": 91.1,
+      "FuelLevel": 41.2,
+      "FuelLevelPct": 0.55,
+      "TrackTemp": 32.5,
+      "AirTemp": 22.1,
+      "PlayerCarPosition": 4,
+      "PlayerCarClassPosition": 2,
+      "PlayerCarMyIncidentCount": 0,
+      "CarIdxLapDistPct": [0.42, 0.4],
+      "CarIdxPosition": [4, 5],
+      "CarIdxOnPitRoad": [false, false],
+      "CarIdxLastLapTime": [92.4, 93.1],
+      "OilTemp": null,
+      "SessionTimeRemain": 1800,
+      "SessionLapsRemainEx": 12,
+      "PlayerCarInPitStall": false,
+      "PitRepairLeft": 0,
+      "PitOptRepairLeft": 0,
+      "LFtempCL": 78,
+      "LFtempCM": 82,
+      "LFtempCR": 80,
+      "RFtempCL": 79,
+      "RFtempCM": 83,
+      "RFtempCR": 81,
+      "LRtempCL": 76,
+      "LRtempCM": 80,
+      "LRtempCR": 77,
+      "RRtempCL": 77,
+      "RRtempCM": 81,
+      "RRtempCR": 78,
+      "LFwearL": 0.98,
+      "LFwearM": 0.97,
+      "LFwearR": 0.96,
+      "RFwearL": 0.98,
+      "RFwearM": 0.97,
+      "RFwearR": 0.96,
+      "LRwearL": 0.99,
+      "LRwearM": 0.98,
+      "LRwearR": 0.97,
+      "RRwearL": 0.99,
+      "RRwearM": 0.98,
+      "RRwearR": 0.97
+    }
+  },
+  "sessionInfo": {
+    "version": 1,
+    "type": "session.info",
+    "streamId": "stream-1",
+    "sessionId": "session-1",
+    "seq": 1,
+    "sentAt": "2026-12-03T12:00:00.100Z",
+    "payload": {
+      "track": {
+        "name": "Summit Circuit",
+        "configName": "Grand Prix",
+        "id": 100,
+        "lengthMeters": 5000
+      },
+      "session": {
+        "num": 2,
+        "type": "race",
+        "name": "Race",
+        "laps": 20,
+        "timeSeconds": null
+      },
+      "player": {
+        "carIdx": 0,
+        "carNumber": "7",
+        "carScreenName": "Test GT3",
+        "displayName": "PitCrew Dev"
+      },
+      "drivers": [
+        {
+          "carIdx": 1,
+          "carNumber": "12",
+          "carClass": "GT3",
+          "carScreenName": "Test GT3",
+          "consent": false,
+          "displayName": null
+        },
+        {
+          "carIdx": 2,
+          "carNumber": "3",
+          "carClass": "GT3",
+          "carScreenName": "Test GT3",
+          "consent": true,
+          "displayName": "Consented Driver"
+        }
+      ]
+    }
+  },
+  "domainSnapshot": {
+    "version": 1,
+    "type": "domain.snapshot",
+    "streamId": "dash-1",
+    "sessionId": "session-1",
+    "seq": 2,
+    "sentAt": "2026-12-03T12:00:00.200Z",
+    "payload": {
+      "sessionTimeSeconds": 120.5,
+      "lap": 3,
+      "lapDistPct": 0.42,
+      "player": {
+        "speedMps": 62.4,
+        "rpm": 6400,
+        "gear": 4,
+        "throttle": 0.8,
+        "brake": 0,
+        "fuelLiters": 41.2,
+        "fuelPct": 0.55,
+        "lastLapSeconds": 92.4,
+        "bestLapSeconds": null,
+        "position": 4,
+        "classPosition": 2,
+        "incidentCount": 0,
+        "displayName": "PitCrew Dev"
+      },
+      "track": {
+        "tempCelsius": 32.5,
+        "airTempCelsius": 22.1
+      },
+      "tires": {
+        "lf": {
+          "tempCelsius": 80,
+          "wearRemaining": 0.1,
+          "measuredOnLap": 2
+        },
+        "rf": {
+          "tempCelsius": 81,
+          "wearRemaining": 0.11,
+          "measuredOnLap": 2
+        },
+        "lr": {
+          "tempCelsius": 78,
+          "wearRemaining": 0.09,
+          "measuredOnLap": 2
+        },
+        "rr": {
+          "tempCelsius": 79,
+          "wearRemaining": 0.1,
+          "measuredOnLap": 2
+        }
+      },
+      "opponents": [
+        {
+          "carIdx": 1,
+          "carNumber": "12",
+          "position": 5,
+          "lapDistPct": 0.4,
+          "consent": false,
+          "displayName": null
+        }
+      ],
+      "damage": null
+    }
+  },
+  "strategy": {
+    "version": 1,
+    "type": "strategy.recommendation",
+    "streamId": "dash-1",
+    "sessionId": "session-1",
+    "seq": 3,
+    "sentAt": "2026-12-03T12:00:00.300Z",
+    "payload": {
+      "generatedAt": "2026-12-03T12:00:00.300Z",
+      "fuel": {
+        "status": "estimated",
+        "litersRemaining": 41.2,
+        "litersPerLap": 2.4,
+        "litersToAdd": 8,
+        "lapsUntilEmpty": 17.1,
+        "canFinish": false
+      },
+      "tires": null,
+      "pitWindow": null
+    }
+  },
+  "pitEvent": {
+    "version": 1,
+    "type": "event.pit",
+    "streamId": "dash-1",
+    "sessionId": "session-1",
+    "seq": 4,
+    "sentAt": "2026-12-03T12:00:01.000Z",
+    "payload": {
+      "carNumber": "12",
+      "lap": 8,
+      "sessionTimeSeconds": 740,
+      "durationSeconds": null
+    }
+  },
+  "incidentEvent": {
+    "version": 1,
+    "type": "event.incident",
+    "streamId": "dash-1",
+    "sessionId": "session-1",
+    "seq": 5,
+    "sentAt": "2026-12-03T12:00:02.000Z",
+    "payload": {
+      "carNumber": null,
+      "lap": 8,
+      "sessionTimeSeconds": 750,
+      "incidentPoints": 2
+    }
+  },
+  "lapEvent": {
+    "version": 1,
+    "type": "event.lap",
+    "streamId": "dash-1",
+    "sessionId": "session-1",
+    "seq": 6,
+    "sentAt": "2026-12-03T12:00:03.000Z",
+    "payload": {
+      "carNumber": "7",
+      "lap": 4,
+      "lapTimeSeconds": 92.4,
+      "sessionTimeSeconds": 760
+    }
+  },
+  "error": {
+    "version": 1,
+    "type": "error",
+    "streamId": "stream-1",
+    "sessionId": "session-1",
+    "seq": 7,
+    "sentAt": "2026-12-03T12:00:04.000Z",
+    "payload": {
+      "code": "upgrade_required",
+      "message": "Protocol version 0 is no longer accepted. Upgrade the relay.",
+      "rejectedVersion": 0,
+      "currentVersion": 1,
+      "acceptedVersions": [1]
+    }
+  },
+  "rejectedOldVersion": {
+    "version": 0,
+    "type": "relay.raw_frame",
+    "streamId": "stream-1",
+    "sessionId": "session-1",
+    "seq": 0,
+    "sentAt": "2026-12-03T12:00:00.000Z",
+    "payload": {
+      "SessionTime": 120.5,
+      "SessionTick": 7230,
+      "SessionNum": 2,
+      "SessionState": 4,
+      "SessionFlags": 0,
+      "Speed": 62.4,
+      "RPM": 6400,
+      "Gear": 4,
+      "Throttle": 0.8,
+      "Brake": 0,
+      "Clutch": 0,
+      "SteeringWheelAngle": 0.12,
+      "Lap": 3,
+      "LapDistPct": 0.42,
+      "LapCurrentLapTime": 48.2,
+      "LapLastLapTime": 92.4,
+      "LapBestLapTime": 91.1,
+      "FuelLevel": 41.2,
+      "FuelLevelPct": 0.55,
+      "TrackTemp": 32.5,
+      "AirTemp": 22.1,
+      "PlayerCarPosition": 4,
+      "PlayerCarClassPosition": 2,
+      "PlayerCarMyIncidentCount": 0,
+      "CarIdxLapDistPct": [0.42, 0.4],
+      "CarIdxPosition": [4, 5],
+      "CarIdxOnPitRoad": [false, false],
+      "CarIdxLastLapTime": [92.4, 93.1],
+      "OilTemp": null,
+      "SessionTimeRemain": 1800,
+      "SessionLapsRemainEx": 12,
+      "PlayerCarInPitStall": false,
+      "PitRepairLeft": 0,
+      "PitOptRepairLeft": 0,
+      "LFtempCL": 78,
+      "LFtempCM": 82,
+      "LFtempCR": 80,
+      "RFtempCL": 79,
+      "RFtempCM": 83,
+      "RFtempCR": 81,
+      "LRtempCL": 76,
+      "LRtempCM": 80,
+      "LRtempCR": 77,
+      "RRtempCL": 77,
+      "RRtempCM": 81,
+      "RRtempCR": 78,
+      "LFwearL": 0.98,
+      "LFwearM": 0.97,
+      "LFwearR": 0.96,
+      "RFwearL": 0.98,
+      "RFwearM": 0.97,
+      "RFwearR": 0.96,
+      "LRwearL": 0.99,
+      "LRwearM": 0.98,
+      "LRwearR": 0.97,
+      "RRwearL": 0.99,
+      "RRwearM": 0.98,
+      "RRwearR": 0.97
+    }
+  }
+}

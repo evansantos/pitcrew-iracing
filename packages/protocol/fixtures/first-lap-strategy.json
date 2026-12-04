@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "type": "strategy.recommendation",
+  "streamId": "dash-1",
+  "sessionId": "session-1",
+  "seq": 1,
+  "sentAt": "2026-12-03T12:00:00.000Z",
+  "payload": {
+    "generatedAt": "2026-12-03T12:00:00.000Z",
+    "fuel": {
+      "status": "insufficient_data",
+      "litersRemaining": 62,
+      "litersPerLap": null
+    },
+    "tires": null,
+    "pitWindow": null
+  }
+}
