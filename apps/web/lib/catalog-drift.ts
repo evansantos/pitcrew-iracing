@@ -4,8 +4,16 @@ import {
   TYPE,
 } from "@formatjs/icu-messageformat-parser";
 
-/** Cardinal plural categories Portuguese (pt / pt-BR) uses. */
-export const PT_CARDINAL_PLURAL_CATEGORIES = ["one", "other"] as const;
+/**
+ * Categories this runtime accepts for pt-BR cardinal plurals.
+ * Current CLDR includes `many` as well as `one` and `other`.
+ */
+export function ptBrPluralCategories(): readonly string[] {
+  return new Intl.PluralRules("pt-BR").resolvedOptions().pluralCategories;
+}
+
+/** Every pt-BR cardinal plural must include these. `many` is valid but optional. */
+const REQUIRED_PT_BR_PLURAL_CATEGORIES = ["one", "other"] as const;
 
 const EXACT_PLURAL_SELECTOR = /^=\d+$/;
 
@@ -118,14 +126,13 @@ function formatNames(names: Set<string>): string {
 
 function pluralCategoryIssues(path: string, plural: PluralUse): CatalogDrift[] {
   const issues: CatalogDrift[] = [];
-  const missing = PT_CARDINAL_PLURAL_CATEGORIES.filter(
+  const allowed = new Set(ptBrPluralCategories());
+  const missing = REQUIRED_PT_BR_PLURAL_CATEGORIES.filter(
     (category) => !plural.categories.includes(category),
   );
   const invalid = plural.categories.filter(
     (category) =>
-      !PT_CARDINAL_PLURAL_CATEGORIES.includes(
-        category as (typeof PT_CARDINAL_PLURAL_CATEGORIES)[number],
-      ) && !EXACT_PLURAL_SELECTOR.test(category),
+      !allowed.has(category) && !EXACT_PLURAL_SELECTOR.test(category),
   );
   if (missing.length > 0) {
     issues.push({
@@ -146,8 +153,9 @@ function pluralCategoryIssues(path: string, plural: PluralUse): CatalogDrift[] {
 
 /**
  * Differences that should fail CI: ICU argument names that do not match, and
- * pt-BR cardinal plurals that omit `one`/`other` or use a category Portuguese
- * does not have. Exact selectors such as `=0` are allowed.
+ * pt-BR cardinal plurals that omit `one` or `other`, or use a category
+ * `Intl.PluralRules("pt-BR")` does not list. `many` is allowed and not required.
+ * Exact selectors such as `=0` are allowed.
  */
 export function catalogDrift(
   english: unknown,

@@ -1,6 +1,10 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { type CatalogDrift, catalogDrift } from "./catalog-drift";
+import {
+  type CatalogDrift,
+  catalogDrift,
+  ptBrPluralCategories,
+} from "./catalog-drift";
 
 interface CatalogPair {
   en: unknown;
@@ -38,6 +42,13 @@ describe("catalog drift fixtures", () => {
 
   it("accepts a pt-BR plural that has one and other", () => {
     expect(drift("plurals-pass.json")).toEqual([]);
+  });
+
+  it("accepts a pt-BR plural that also has many", () => {
+    expect(ptBrPluralCategories()).toEqual(
+      expect.arrayContaining(["many", "one", "other"]),
+    );
+    expect(drift("plurals-many-pass.json")).toEqual([]);
   });
 
   it("rejects a pt-BR plural that is missing one", () => {
