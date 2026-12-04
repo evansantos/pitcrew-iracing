@@ -1,0 +1,30 @@
+{
+  "home": {
+    "metaTitle": "PitCrew",
+    "metaDescription": "Noncommercial iRacing companion",
+    "kicker": "PitCrew",
+    "title": "v2",
+    "summary": "Noncommercial iRacing companion. The first playable slice is one recorded GT3 stint, a fuel recommendation, and one read-only dashboard card.",
+    "noticeLink": "Affiliation notice",
+    "disclaimer": "Not affiliated with iRacing. iRacing is a trademark of iRacing.com Motorsport Simulations."
+  },
+  "language": {
+    "label": "Language",
+    "en": "English",
+    "pt-BR": "Português (Brasil)"
+  },
+  "units": {
+    "label": "Units",
+    "metric": "Metric",
+    "imperial": "Imperial"
+  },
+  "sample": {
+    "title": "Display sample",
+    "fuel": "Fuel",
+    "speed": "Speed",
+    "temperature": "Track temperature",
+    "pressure": "Pressure",
+    "lap": "Lap time",
+    "when": "Session time"
+  }
+}

@@ -29,7 +29,7 @@ pnpm build
 pnpm dev
 ```
 
-- Web: http://localhost:3000
+- Web: http://localhost:3000 (`/en` and `/pt-BR`; the unit preference is a cookie until the user row exists)
 - Server health: http://localhost:3001/health
 
 Copy `.env.example` to `.env` if you want to change the server host or port.

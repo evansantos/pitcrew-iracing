@@ -1,0 +1,30 @@
+{
+  "home": {
+    "metaTitle": "PitCrew",
+    "metaDescription": "Companheiro não comercial para iRacing",
+    "kicker": "PitCrew",
+    "title": "v2",
+    "summary": "Companheiro não comercial para iRacing. A primeira fatia jogável é um stint de GT3 gravado, uma recomendação de combustível e um cartão somente leitura no painel.",
+    "noticeLink": "Aviso de afiliação",
+    "disclaimer": "Não afiliado à iRacing. iRacing é uma marca da iRacing.com Motorsport Simulations."
+  },
+  "language": {
+    "label": "Idioma",
+    "en": "English",
+    "pt-BR": "Português (Brasil)"
+  },
+  "units": {
+    "label": "Unidades",
+    "metric": "Métrico",
+    "imperial": "Imperial"
+  },
+  "sample": {
+    "title": "Exemplo de formatação",
+    "fuel": "Combustível",
+    "speed": "Velocidade",
+    "temperature": "Temperatura da pista",
+    "pressure": "Pressão",
+    "lap": "Tempo de volta",
+    "when": "Horário da sessão"
+  }
+}
