@@ -1,72 +1,11 @@
-# Dependencies
 node_modules/
-.pnp
-.pnp.js
-
-# Testing
-coverage/
-.nyc_output/
-
-# Next.js
+dist/
 .next/
-out/
-build/
-dist/
-
-# Production
-*.log
-logs/
-*.pid
-*.seed
-*.pid.lock
-
-# Environment Variables
-.env
-.env.local
-.env.development.local
-.env.test.local
-.env.production.local
-
-# IDEs
-.vscode/
-.idea/
-*.swp
-*.swo
-*~
-
-# OS
-.DS_Store
-Thumbs.db
-
-# Turbo
 .turbo/
-
-# TypeScript
+coverage/
 *.tsbuildinfo
-
-# Temporary files
-tmp/
-temp/
-
-# Database
-*.db
-*.sqlite
-
-# Redis
-dump.rdb
-
-# Docker
-docker-compose.override.yml
-
-# Python
-__pycache__/
-*.py[cod]
-*$py.class
-*.so
-.Python
-*.egg-info/
-dist/
-build/
-*.spec
-*.exe
-*.app
+.env
+.env.*
+!.env.example
+.DS_Store
+*.log
