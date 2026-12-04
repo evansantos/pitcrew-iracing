@@ -1,0 +1,12 @@
+{
+  "en": {
+    "fuel": {
+      "laps": "{laps, plural, one {# lap} other {# laps}}"
+    }
+  },
+  "pt-BR": {
+    "fuel": {
+      "laps": "{laps, plural, one {# volta}}"
+    }
+  }
+}
