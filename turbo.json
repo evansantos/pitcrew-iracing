@@ -20,7 +20,8 @@
         "PORT",
         "LOG_LEVEL",
         "CORS_ORIGINS",
-        "DATABASE_URL"
+        "DATABASE_URL",
+        "DATABASE_POOL_MAX"
       ]
     }
   }

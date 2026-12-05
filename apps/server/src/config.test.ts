@@ -14,6 +14,7 @@ describe("loadConfig", () => {
       logLevel: "info",
       corsOrigins: [],
       databaseUrl,
+      databasePoolMax: 10,
     });
   });
 
@@ -45,7 +46,32 @@ describe("loadConfig", () => {
       logLevel: "warn",
       corsOrigins: ["https://pit.example", "http://localhost:3000"],
       databaseUrl,
+      databasePoolMax: 10,
     });
+  });
+
+  it("reads DATABASE_POOL_MAX and rejects a size outside 1 to 100", () => {
+    expect(
+      loadConfig({
+        NODE_ENV: "test",
+        DATABASE_URL: databaseUrl,
+        DATABASE_POOL_MAX: "4",
+      }).databasePoolMax,
+    ).toBe(4);
+    expect(() =>
+      loadConfig({
+        NODE_ENV: "test",
+        DATABASE_URL: databaseUrl,
+        DATABASE_POOL_MAX: "0",
+      }),
+    ).toThrow(/DATABASE_POOL_MAX/);
+    expect(() =>
+      loadConfig({
+        NODE_ENV: "test",
+        DATABASE_URL: databaseUrl,
+        DATABASE_POOL_MAX: "nope",
+      }),
+    ).toThrow(/DATABASE_POOL_MAX/);
   });
 
   it("refuses to boot when DATABASE_URL is missing or not postgres", () => {

@@ -1,3 +1,4 @@
+import { createHash, randomBytes } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import type { AppDatabase } from "./client.js";
 import {
@@ -46,6 +47,20 @@ export async function createSession(
     recordingObjectKey: string | null;
   },
 ) {
+  if (input.relayDeviceId !== null) {
+    const [device] = await db
+      .select()
+      .from(relayDevices)
+      .where(
+        and(
+          eq(relayDevices.id, input.relayDeviceId),
+          eq(relayDevices.ownerUserId, input.ownerUserId),
+        ),
+      );
+    if (device === undefined) {
+      throw new Error("relay device not found");
+    }
+  }
   const [session] = await db.insert(sessions).values(input).returning();
   if (session === undefined) {
     throw new Error("failed to create session");
@@ -85,6 +100,7 @@ export async function createStint(
     sessionId: string;
     stintNumber: number;
     startedOnLap: number;
+    endedOnLap?: number | null;
   },
 ) {
   const session = await getSessionForOwner(
@@ -152,9 +168,13 @@ export async function createIncident(
   return incident;
 }
 
+export function hashShareToken(token: string): string {
+  return createHash("sha256").update(token).digest("hex");
+}
+
 export async function createShareLink(
   db: AppDatabase,
-  input: { ownerUserId: string; sessionId: string; token: string },
+  input: { ownerUserId: string; sessionId: string },
 ) {
   const session = await getSessionForOwner(
     db,
@@ -164,11 +184,28 @@ export async function createShareLink(
   if (session === null) {
     throw new Error("session not found");
   }
-  const [link] = await db.insert(shareLinks).values(input).returning();
+  const token = randomBytes(32).toString("base64url");
+  const tokenHash = hashShareToken(token);
+  const [link] = await db
+    .insert(shareLinks)
+    .values({
+      ownerUserId: input.ownerUserId,
+      sessionId: input.sessionId,
+      tokenHash,
+    })
+    .returning();
   if (link === undefined) {
     throw new Error("failed to create share link");
   }
-  return link;
+  return { ...link, token };
+}
+
+export async function findShareLinkByToken(db: AppDatabase, token: string) {
+  const [link] = await db
+    .select()
+    .from(shareLinks)
+    .where(eq(shareLinks.tokenHash, hashShareToken(token)));
+  return link ?? null;
 }
 
 export async function listSessionsForOwner(

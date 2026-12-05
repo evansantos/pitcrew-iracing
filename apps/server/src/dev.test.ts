@@ -33,6 +33,7 @@ describe("withDevNodeEnv", () => {
       logLevel: "info",
       corsOrigins: [],
       databaseUrl,
+      databasePoolMax: 10,
     });
   });
 });

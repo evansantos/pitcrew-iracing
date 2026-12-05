@@ -1,5 +1,5 @@
 {
-  "id": "d2c627be-2de2-4135-b6b9-d49dce141cbe",
+  "id": "f140d51b-be62-49fb-9e55-e568e63af8ef",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -80,12 +80,12 @@
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
-        "incidents_session_id_sessions_id_fk": {
-          "name": "incidents_session_id_sessions_id_fk",
+        "incidents_session_owner_fk": {
+          "name": "incidents_session_owner_fk",
           "tableFrom": "incidents",
           "tableTo": "sessions",
-          "columnsFrom": ["session_id"],
-          "columnsTo": ["id"],
+          "columnsFrom": ["session_id", "owner_user_id"],
+          "columnsTo": ["id", "owner_user_id"],
           "onDelete": "cascade",
           "onUpdate": "no action"
         }
@@ -93,7 +93,12 @@
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},
-      "checkConstraints": {},
+      "checkConstraints": {
+        "incidents_lap_number_nonnegative": {
+          "name": "incidents_lap_number_nonnegative",
+          "value": "\"incidents\".\"lap_number\" >= 0"
+        }
+      },
       "isRLSEnabled": false
     },
     "public.laps": {
@@ -200,12 +205,12 @@
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
-        "laps_session_id_sessions_id_fk": {
-          "name": "laps_session_id_sessions_id_fk",
+        "laps_session_owner_fk": {
+          "name": "laps_session_owner_fk",
           "tableFrom": "laps",
           "tableTo": "sessions",
-          "columnsFrom": ["session_id"],
-          "columnsTo": ["id"],
+          "columnsFrom": ["session_id", "owner_user_id"],
+          "columnsTo": ["id", "owner_user_id"],
           "onDelete": "cascade",
           "onUpdate": "no action"
         }
@@ -213,7 +218,20 @@
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},
-      "checkConstraints": {},
+      "checkConstraints": {
+        "laps_lap_number_nonnegative": {
+          "name": "laps_lap_number_nonnegative",
+          "value": "\"laps\".\"lap_number\" >= 0"
+        },
+        "laps_lap_time_seconds_positive": {
+          "name": "laps_lap_time_seconds_positive",
+          "value": "\"laps\".\"lap_time_seconds\" > 0"
+        },
+        "laps_fuel_used_liters_nonnegative": {
+          "name": "laps_fuel_used_liters_nonnegative",
+          "value": "\"laps\".\"fuel_used_liters\" >= 0"
+        }
+      },
       "isRLSEnabled": false
     },
     "public.pit_stops": {
@@ -305,12 +323,12 @@
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
-        "pit_stops_session_id_sessions_id_fk": {
-          "name": "pit_stops_session_id_sessions_id_fk",
+        "pit_stops_session_owner_fk": {
+          "name": "pit_stops_session_owner_fk",
           "tableFrom": "pit_stops",
           "tableTo": "sessions",
-          "columnsFrom": ["session_id"],
-          "columnsTo": ["id"],
+          "columnsFrom": ["session_id", "owner_user_id"],
+          "columnsTo": ["id", "owner_user_id"],
           "onDelete": "cascade",
           "onUpdate": "no action"
         }
@@ -318,7 +336,16 @@
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},
-      "checkConstraints": {},
+      "checkConstraints": {
+        "pit_stops_lap_number_nonnegative": {
+          "name": "pit_stops_lap_number_nonnegative",
+          "value": "\"pit_stops\".\"lap_number\" >= 0"
+        },
+        "pit_stops_fuel_added_liters_nonnegative": {
+          "name": "pit_stops_fuel_added_liters_nonnegative",
+          "value": "\"pit_stops\".\"fuel_added_liters\" >= 0"
+        }
+      },
       "isRLSEnabled": false
     },
     "public.relay_devices": {
@@ -381,7 +408,13 @@
         }
       },
       "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
+      "uniqueConstraints": {
+        "relay_devices_id_owner_user_id_key": {
+          "name": "relay_devices_id_owner_user_id_key",
+          "nullsNotDistinct": false,
+          "columns": ["id", "owner_user_id"]
+        }
+      },
       "policies": {},
       "checkConstraints": {},
       "isRLSEnabled": false
@@ -480,18 +513,24 @@
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
-        "sessions_relay_device_id_relay_devices_id_fk": {
-          "name": "sessions_relay_device_id_relay_devices_id_fk",
+        "sessions_relay_device_owner_fk": {
+          "name": "sessions_relay_device_owner_fk",
           "tableFrom": "sessions",
           "tableTo": "relay_devices",
-          "columnsFrom": ["relay_device_id"],
-          "columnsTo": ["id"],
+          "columnsFrom": ["relay_device_id", "owner_user_id"],
+          "columnsTo": ["id", "owner_user_id"],
           "onDelete": "set null",
           "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
+      "uniqueConstraints": {
+        "sessions_id_owner_user_id_key": {
+          "name": "sessions_id_owner_user_id_key",
+          "nullsNotDistinct": false,
+          "columns": ["id", "owner_user_id"]
+        }
+      },
       "policies": {},
       "checkConstraints": {},
       "isRLSEnabled": false
@@ -519,8 +558,8 @@
           "primaryKey": false,
           "notNull": true
         },
-        "token": {
-          "name": "token",
+        "token_hash": {
+          "name": "token_hash",
           "type": "text",
           "primaryKey": false,
           "notNull": true
@@ -566,22 +605,22 @@
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
-        "share_links_session_id_sessions_id_fk": {
-          "name": "share_links_session_id_sessions_id_fk",
+        "share_links_session_owner_fk": {
+          "name": "share_links_session_owner_fk",
           "tableFrom": "share_links",
           "tableTo": "sessions",
-          "columnsFrom": ["session_id"],
-          "columnsTo": ["id"],
+          "columnsFrom": ["session_id", "owner_user_id"],
+          "columnsTo": ["id", "owner_user_id"],
           "onDelete": "cascade",
           "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
       "uniqueConstraints": {
-        "share_links_token_unique": {
-          "name": "share_links_token_unique",
+        "share_links_token_hash_unique": {
+          "name": "share_links_token_hash_unique",
           "nullsNotDistinct": false,
-          "columns": ["token"]
+          "columns": ["token_hash"]
         }
       },
       "policies": {},
@@ -685,12 +724,12 @@
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
-        "stints_session_id_sessions_id_fk": {
-          "name": "stints_session_id_sessions_id_fk",
+        "stints_session_owner_fk": {
+          "name": "stints_session_owner_fk",
           "tableFrom": "stints",
           "tableTo": "sessions",
-          "columnsFrom": ["session_id"],
-          "columnsTo": ["id"],
+          "columnsFrom": ["session_id", "owner_user_id"],
+          "columnsTo": ["id", "owner_user_id"],
           "onDelete": "cascade",
           "onUpdate": "no action"
         }
@@ -698,7 +737,12 @@
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},
-      "checkConstraints": {},
+      "checkConstraints": {
+        "stints_ended_on_lap_after_start": {
+          "name": "stints_ended_on_lap_after_start",
+          "value": "\"stints\".\"ended_on_lap\" >= \"stints\".\"started_on_lap\""
+        }
+      },
       "isRLSEnabled": false
     },
     "public.users": {

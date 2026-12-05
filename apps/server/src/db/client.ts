@@ -4,11 +4,14 @@ import * as schema from "./schema.js";
 
 export type AppDatabase = PostgresJsDatabase<typeof schema>;
 
-export function openDatabase(databaseUrl: string): {
+export function openDatabase(
+  databaseUrl: string,
+  poolMax = 10,
+): {
   db: AppDatabase;
   close: () => Promise<void>;
 } {
-  const client = postgres(databaseUrl, { max: 1 });
+  const client = postgres(databaseUrl, { max: poolMax });
   return {
     db: drizzle(client, { schema }),
     close: async () => {

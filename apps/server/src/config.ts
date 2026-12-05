@@ -21,6 +21,7 @@ export interface ServerConfig {
   logLevel: LogLevel;
   corsOrigins: string[];
   databaseUrl: string;
+  databasePoolMax: number;
 }
 
 export class ConfigError extends Error {
@@ -37,15 +38,17 @@ const KNOWN_ENV = [
   "LOG_LEVEL",
   "CORS_ORIGINS",
   "DATABASE_URL",
+  "DATABASE_POOL_MAX",
 ] as const;
 
 /**
  * Process environment only. There is no .env file parser.
  * NODE_ENV and DATABASE_URL are required. DATABASE_URL must be a postgres URL.
  * HOST defaults to 127.0.0.1 so a local process does not listen on the LAN.
- * PORT defaults to 3001, LOG_LEVEL to info, and CORS_ORIGINS to an empty
- * allowlist. The container image sets HOST=0.0.0.0 and does not choose a
- * database host.
+ * PORT defaults to 3001, LOG_LEVEL to info, CORS_ORIGINS to an empty
+ * allowlist, and DATABASE_POOL_MAX to 10. The container image sets
+ * HOST=0.0.0.0 and does not choose a database host. Migrations use one
+ * connection and ignore the pool size.
  */
 const envSchema = z.object({
   NODE_ENV: z.enum(NODE_ENVS),
@@ -86,6 +89,26 @@ const envSchema = z.object({
       ctx.addIssue({ code: "custom", message: "must be a postgres URL" });
     }
   }),
+  DATABASE_POOL_MAX: z
+    .string()
+    .default("10")
+    .superRefine((value, ctx) => {
+      if (!/^[0-9]+$/.test(value)) {
+        ctx.addIssue({
+          code: "custom",
+          message: "must be an integer between 1 and 100",
+        });
+        return;
+      }
+      const size = Number(value);
+      if (size < 1 || size > 100) {
+        ctx.addIssue({
+          code: "custom",
+          message: "must be an integer between 1 and 100",
+        });
+      }
+    })
+    .transform((value) => Number(value)),
 });
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
@@ -101,6 +124,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     logLevel: parsed.data.LOG_LEVEL,
     corsOrigins: parsed.data.CORS_ORIGINS,
     databaseUrl: parsed.data.DATABASE_URL,
+    databasePoolMax: parsed.data.DATABASE_POOL_MAX,
   };
 }
 
