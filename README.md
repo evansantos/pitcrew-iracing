@@ -30,8 +30,9 @@ pnpm dev
 ```
 
 - Web: http://localhost:3000 (`/en` and `/pt-BR`; the unit preference is a cookie until the user row exists)
-- Server health: http://localhost:3001/health
+- Server liveness: http://localhost:3001/healthz
+- Server readiness: http://localhost:3001/readyz
 
-Copy `.env.example` to `.env` if you want to change the server host or port.
+The server reads the process environment only (it does not load a `.env` file). `.env.example` lists the variables. Production startup (`pnpm --filter @pitcrew/server start`, and the container) requires `NODE_ENV`. `pnpm dev` sets `NODE_ENV=development` and the loopback defaults for the server. Turbo passes `NODE_ENV`, `HOST`, `PORT`, `LOG_LEVEL`, and `CORS_ORIGINS` through to that dev task when they are already set.
 
 Biome is the only linter and formatter. `pnpm lint` is `biome check`.

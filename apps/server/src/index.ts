@@ -1,12 +1,8 @@
-import { buildServer } from "./app.js";
-import { loadConfig } from "./config.js";
+import { start } from "./start.js";
 
-const config = loadConfig();
-const app = buildServer({ logLevel: config.logLevel });
-
-try {
-  await app.listen({ host: config.host, port: config.port });
-} catch (error) {
-  app.log.error({ err: error }, "server failed to start");
+start().catch((error: unknown) => {
+  const message =
+    error instanceof Error ? error.message : "Server failed to start";
+  console.error(message);
   process.exit(1);
-}
+});
