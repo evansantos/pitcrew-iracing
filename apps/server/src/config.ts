@@ -20,6 +20,7 @@ export interface ServerConfig {
   port: number;
   logLevel: LogLevel;
   corsOrigins: string[];
+  databaseUrl: string;
 }
 
 export class ConfigError extends Error {
@@ -35,13 +36,16 @@ const KNOWN_ENV = [
   "PORT",
   "LOG_LEVEL",
   "CORS_ORIGINS",
+  "DATABASE_URL",
 ] as const;
 
 /**
  * Process environment only. There is no .env file parser.
- * NODE_ENV is required. HOST defaults to 127.0.0.1 so a local process does
- * not listen on the LAN. PORT defaults to 3001, LOG_LEVEL to info, and
- * CORS_ORIGINS to an empty allowlist. The container image sets HOST=0.0.0.0.
+ * NODE_ENV and DATABASE_URL are required. DATABASE_URL must be a postgres URL.
+ * HOST defaults to 127.0.0.1 so a local process does not listen on the LAN.
+ * PORT defaults to 3001, LOG_LEVEL to info, and CORS_ORIGINS to an empty
+ * allowlist. The container image sets HOST=0.0.0.0 and does not choose a
+ * database host.
  */
 const envSchema = z.object({
   NODE_ENV: z.enum(NODE_ENVS),
@@ -77,6 +81,11 @@ const envSchema = z.object({
       }
     })
     .transform((value) => parseCorsOrigins(value)),
+  DATABASE_URL: z.string().superRefine((value, ctx) => {
+    if (!isPostgresUrl(value)) {
+      ctx.addIssue({ code: "custom", message: "must be a postgres URL" });
+    }
+  }),
 });
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
@@ -91,7 +100,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     port: parsed.data.PORT,
     logLevel: parsed.data.LOG_LEVEL,
     corsOrigins: parsed.data.CORS_ORIGINS,
+    databaseUrl: parsed.data.DATABASE_URL,
   };
+}
+
+function isPostgresUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return url.protocol === "postgres:" || url.protocol === "postgresql:";
+  } catch {
+    return false;
+  }
 }
 
 function knownEnv(env: NodeJS.ProcessEnv): Record<string, string> {
