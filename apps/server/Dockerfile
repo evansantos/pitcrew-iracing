@@ -8,8 +8,17 @@ WORKDIR /src
 
 RUN corepack enable && corepack prepare pnpm@10.34.9 --activate
 
+COPY pnpm-lock.yaml pnpm-workspace.yaml package.json .npmrc ./
+COPY apps/server/package.json apps/server/package.json
+COPY apps/web/package.json apps/web/package.json
+COPY packages/protocol/package.json packages/protocol/package.json
+COPY packages/core/package.json packages/core/package.json
+COPY packages/ibt-parser/package.json packages/ibt-parser/package.json
+COPY packages/setup-parser/package.json packages/setup-parser/package.json
+RUN pnpm fetch
+
 COPY . .
-RUN pnpm install --frozen-lockfile
+RUN pnpm install --offline --frozen-lockfile
 RUN pnpm --filter @pitcrew/server... build
 RUN pnpm --filter @pitcrew/server deploy --prod --legacy /out
 
