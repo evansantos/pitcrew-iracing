@@ -38,4 +38,7 @@ ENV PORT=3001
 
 EXPOSE 3001
 
+# Migrations are applied with the packaged CLI, not the source `db:migrate` script:
+#   node dist/db/migrate-cli.js
+# NODE_ENV is set above. DATABASE_URL must be provided at runtime.
 CMD ["node", "dist/index.js"]
