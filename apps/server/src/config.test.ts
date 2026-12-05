@@ -5,7 +5,7 @@ describe("loadConfig", () => {
   it("requires NODE_ENV and otherwise uses production-safe defaults", () => {
     expect(loadConfig({ NODE_ENV: "production" })).toEqual({
       nodeEnv: "production",
-      host: "0.0.0.0",
+      host: "127.0.0.1",
       port: 3001,
       logLevel: "info",
       corsOrigins: [],

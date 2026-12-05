@@ -1,8 +1,9 @@
 import http from "node:http";
+import { Writable } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildServer, noInputSchema } from "./app.js";
 import { loadConfig } from "./config.js";
-import { closeServer, installShutdown } from "./shutdown.js";
+import { closeServer, installShutdown, SHUTDOWN_DRAIN_MS } from "./shutdown.js";
 
 const apps: Array<Awaited<ReturnType<typeof buildServer>>> = [];
 
@@ -133,4 +134,87 @@ describe("shutdown", () => {
       expect(process.listenerCount("SIGINT")).toBe(beforeInt.size);
     },
   );
+
+  it("exits 1 when a held connection outlives the drain deadline", async () => {
+    expect(SHUTDOWN_DRAIN_MS).toBe(10_000);
+    const chunks: string[] = [];
+    const stream = new Writable({
+      write(chunk, _encoding, callback) {
+        chunks.push(chunk.toString());
+        callback();
+      },
+    });
+    const app = await buildServer(
+      loadConfig({
+        NODE_ENV: "test",
+        HOST: "127.0.0.1",
+        LOG_LEVEL: "info",
+      }),
+      { logStream: stream },
+    );
+    let release = (): void => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let started = false;
+    app.get("/hold", { schema: noInputSchema }, async () => {
+      started = true;
+      await gate;
+      return { ok: true };
+    });
+    const before = new Set(process.listeners("SIGTERM"));
+    const exits: number[] = [];
+    installShutdown(
+      app,
+      (code) => {
+        exits.push(code);
+      },
+      200,
+    );
+    const listener = process
+      .listeners("SIGTERM")
+      .find((item) => !before.has(item));
+    if (listener === undefined) {
+      throw new Error("missing SIGTERM listener");
+    }
+
+    let req: http.ClientRequest | undefined;
+    try {
+      await app.listen({ host: "127.0.0.1", port: 0 });
+      const address = app.server.address();
+      if (address === null || typeof address === "string") {
+        throw new Error("expected a TCP address");
+      }
+      req = http.get(
+        `http://127.0.0.1:${address.port}/hold`,
+        { agent: false },
+        () => {},
+      );
+      req.on("error", () => {});
+      const startedBy = Date.now() + 1000;
+      while (!started) {
+        if (Date.now() > startedBy) {
+          throw new Error("held connection did not reach the handler");
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+
+      listener("SIGTERM");
+
+      const finishedBy = Date.now() + 1000;
+      while (exits.length === 0) {
+        if (Date.now() > finishedBy) {
+          throw new Error(`shutdown did not finish\n${chunks.join("")}`);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+
+      expect(exits).toEqual([1]);
+      expect(chunks.join("")).toContain("shutdown drain deadline exceeded");
+    } finally {
+      release();
+      req?.destroy();
+      await app.close();
+    }
+  });
 });

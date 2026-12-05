@@ -40,10 +40,27 @@ export async function buildServer(
   const app = Fastify({
     exposeHeadRoutes: false,
     return503OnClosing: true,
-    forceCloseConnections: false,
+    forceCloseConnections: "idle",
     genReqId: requestIdFrom,
     logger: {
       level: config.logLevel,
+      serializers: {
+        req(request: {
+          method?: string;
+          url?: string;
+          host?: string;
+          ip?: string;
+          socket?: { remotePort?: number };
+        }) {
+          return {
+            method: request.method,
+            url: pathWithoutQuery(request.url),
+            host: request.host,
+            remoteAddress: request.ip,
+            remotePort: request.socket?.remotePort,
+          };
+        },
+      },
       ...(options.logStream === undefined ? {} : { stream: options.logStream }),
     },
   }).withTypeProvider<ZodTypeProvider>();
@@ -62,12 +79,19 @@ export async function buildServer(
 
   app.setErrorHandler((error, request, reply) => {
     const statusCode = clientStatusCode(error);
-    request.log.error({ err: error }, "request failed");
+    if (statusCode >= 500) {
+      request.log.error({ err: error }, "request failed");
+    } else {
+      request.log.info({ err: error }, "request failed");
+    }
     sendClientError(reply, statusCode, request.id);
   });
 
   app.setNotFoundHandler((request, reply) => {
-    request.log.info({ url: request.url }, "route not found");
+    request.log.info(
+      { path: pathWithoutQuery(request.url) },
+      "route not found",
+    );
     sendClientError(reply, 404, request.id);
   });
 
@@ -115,6 +139,14 @@ export async function buildServer(
   });
 
   return app;
+}
+
+export function pathWithoutQuery(url: string | undefined): string {
+  if (url === undefined) {
+    return "";
+  }
+  const query = url.indexOf("?");
+  return query === -1 ? url : url.slice(0, query);
 }
 
 function requestIdFrom(req: IncomingMessage): string {

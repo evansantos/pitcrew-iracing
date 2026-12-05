@@ -173,6 +173,57 @@ describe("server", () => {
     });
   });
 
+  it("logs client errors at info and keeps error for server failures", async () => {
+    const logs = logLines();
+    const app = await createApp({ LOG_LEVEL: "info" }, logs.stream);
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/healthz?token=sekret-value",
+      headers: { "x-request-id": "req-client" },
+    });
+    const records = logRecords(logs.text());
+
+    expect(response.statusCode).toBe(400);
+    expect(response.json()).toEqual({
+      error: "request_error",
+      requestId: "req-client",
+    });
+    expect(response.body).not.toContain("sekret-value");
+    expect(logs.text()).not.toContain("sekret-value");
+    expect(records).toContainEqual(
+      expect.objectContaining({
+        msg: "request failed",
+        level: 30,
+        reqId: "req-client",
+      }),
+    );
+    expect(records.some((record) => record.level === 50)).toBe(false);
+  });
+
+  it("logs a missing route without its query string", async () => {
+    const logs = logLines();
+    const app = await createApp({ LOG_LEVEL: "info" }, logs.stream);
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/missing?token=sekret-value",
+      headers: { "x-request-id": "req-missing-query" },
+    });
+    const records = logRecords(logs.text());
+
+    expect(response.statusCode).toBe(404);
+    expect(logs.text()).not.toContain("sekret-value");
+    expect(records).toContainEqual(
+      expect.objectContaining({
+        msg: "route not found",
+        path: "/missing",
+        level: 30,
+        reqId: "req-missing-query",
+      }),
+    );
+  });
+
   it("rejects a route that does not declare schemas", async () => {
     const app = await createApp();
 
@@ -335,6 +386,23 @@ describe("server", () => {
     ).toBeUndefined();
   });
 });
+
+function logRecords(
+  text: string,
+): Array<{ msg?: string; level?: number; reqId?: string; path?: string }> {
+  return text
+    .split("\n")
+    .filter((line) => line.length > 0)
+    .map(
+      (line) =>
+        JSON.parse(line) as {
+          msg?: string;
+          level?: number;
+          reqId?: string;
+          path?: string;
+        },
+    );
+}
 
 function lineIsJson(record: { level?: number }): boolean {
   return typeof record.level === "number";

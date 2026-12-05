@@ -39,13 +39,13 @@ const KNOWN_ENV = [
 
 /**
  * Process environment only. There is no .env file parser.
- * NODE_ENV is required. HOST, PORT, LOG_LEVEL, and CORS_ORIGINS have
- * production-safe defaults: bind all interfaces, port 3001, info logs,
- * and an empty CORS allowlist (no cross-origin access).
+ * NODE_ENV is required. HOST defaults to 127.0.0.1 so a local process does
+ * not listen on the LAN. PORT defaults to 3001, LOG_LEVEL to info, and
+ * CORS_ORIGINS to an empty allowlist. The container image sets HOST=0.0.0.0.
  */
 const envSchema = z.object({
   NODE_ENV: z.enum(NODE_ENVS),
-  HOST: z.string().min(1, "must not be empty").default("0.0.0.0"),
+  HOST: z.string().min(1, "must not be empty").default("127.0.0.1"),
   PORT: z
     .string()
     .default("3001")

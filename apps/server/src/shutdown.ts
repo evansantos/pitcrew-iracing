@@ -1,5 +1,8 @@
 import type { FastifyInstance } from "fastify";
 
+/** Active requests may outlive this. Idle keep-alive sockets are closed immediately. */
+export const SHUTDOWN_DRAIN_MS = 10_000;
+
 export async function closeServer(app: FastifyInstance): Promise<void> {
   app.markNotReady();
   await app.close();
@@ -7,11 +10,14 @@ export async function closeServer(app: FastifyInstance): Promise<void> {
 
 /**
  * On SIGTERM or SIGINT, mark the process not ready, wait for in-flight
- * requests to finish, then exit. Listeners are removed when the server closes.
+ * requests to finish, then exit. A connection that is still open when the
+ * drain deadline passes is logged and the process exits 1. Listeners are
+ * removed when the server closes.
  */
 export function installShutdown(
   app: FastifyInstance,
   exit: (code: number) => void = process.exit,
+  drainMs: number = SHUTDOWN_DRAIN_MS,
 ): void {
   let closing = false;
 
@@ -21,13 +27,27 @@ export function installShutdown(
     }
     closing = true;
     app.log.info({ signal }, "shutting down");
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (code: number) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      exit(code);
+    };
+    timer = setTimeout(() => {
+      app.log.error({ drainMs }, "shutdown drain deadline exceeded");
+      finish(1);
+    }, drainMs);
     closeServer(app)
       .then(() => {
-        exit(0);
+        finish(0);
       })
       .catch((error: unknown) => {
         app.log.error({ err: error }, "shutdown failed");
-        exit(1);
+        finish(1);
       });
   };
 
