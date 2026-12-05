@@ -33,6 +33,6 @@ pnpm dev
 - Server liveness: http://localhost:3001/healthz
 - Server readiness: http://localhost:3001/readyz
 
-The server reads the process environment only (it does not load a `.env` file). `.env.example` lists the variables. Production startup (`pnpm --filter @pitcrew/server start`, and the container) requires `NODE_ENV`. `pnpm dev` sets `NODE_ENV=development` and the loopback defaults for the server. Turbo passes `NODE_ENV`, `HOST`, `PORT`, `LOG_LEVEL`, and `CORS_ORIGINS` through to that dev task when they are already set.
+The server reads the process environment only (it does not load a `.env` file). `.env.example` lists the variables. Production startup (`pnpm --filter @pitcrew/server start`, and the container) requires `NODE_ENV`. `pnpm dev` runs a small TypeScript entry that sets `NODE_ENV=development` only when it is unset. Host, port, log level, and CORS stay on the Zod defaults. Turbo passes `NODE_ENV`, `HOST`, `PORT`, `LOG_LEVEL`, and `CORS_ORIGINS` through to that dev task when they are already set.
 
 Biome is the only linter and formatter. `pnpm lint` is `biome check`.
