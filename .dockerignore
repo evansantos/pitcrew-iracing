@@ -10,3 +10,6 @@ coverage
 *.log
 *.tsbuildinfo
 .vercel
+.env
+.env.*
+!.env.example
