@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import type { AppDatabase } from "./client.js";
 import {
   incidents,
@@ -200,11 +200,17 @@ export async function createShareLink(
   return { ...link, token };
 }
 
+/** Public lookup. A revoked link no longer resolves. */
 export async function findShareLinkByToken(db: AppDatabase, token: string) {
   const [link] = await db
     .select()
     .from(shareLinks)
-    .where(eq(shareLinks.tokenHash, hashShareToken(token)));
+    .where(
+      and(
+        eq(shareLinks.tokenHash, hashShareToken(token)),
+        isNull(shareLinks.revokedAt),
+      ),
+    );
   return link ?? null;
 }
 

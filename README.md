@@ -36,7 +36,7 @@ pnpm build
 Docker:
 
 ```bash
-docker run --name pitcrew-postgres --detach --rm --publish 5432:5432 \
+docker run --name pitcrew-postgres --detach --rm --publish 127.0.0.1:5432:5432 \
   --env POSTGRES_USER=pitcrew \
   --env POSTGRES_PASSWORD=pitcrew \
   --env POSTGRES_DB=pitcrew \

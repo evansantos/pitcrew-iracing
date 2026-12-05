@@ -35,6 +35,7 @@ import {
   pitStops,
   relayDevices,
   sessions,
+  shareLinks,
   stints,
 } from "./schema.js";
 
@@ -282,6 +283,12 @@ describe("owner-scoped records", () => {
       created.id,
     );
     expect(await findShareLinkByToken(database, "not-the-token")).toBeNull();
+
+    await database
+      .update(shareLinks)
+      .set({ revokedAt: new Date("2026-06-03T13:00:00.000Z") })
+      .where(eq(shareLinks.id, created.id));
+    expect(await findShareLinkByToken(database, created.token)).toBeNull();
   });
 
   it("rejects lap, fuel, and stint values that break the checks", async () => {
