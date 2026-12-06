@@ -19,7 +19,9 @@
         "HOST",
         "PORT",
         "LOG_LEVEL",
-        "CORS_ORIGINS"
+        "CORS_ORIGINS",
+        "DATABASE_URL",
+        "DATABASE_POOL_MAX"
       ]
     }
   }

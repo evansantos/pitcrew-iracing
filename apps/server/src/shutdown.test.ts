@@ -17,6 +17,7 @@ async function createApp() {
       NODE_ENV: "test",
       HOST: "127.0.0.1",
       LOG_LEVEL: "silent",
+      DATABASE_URL: "postgresql://pitcrew:pitcrew@127.0.0.1:5432/pitcrew",
     }),
   );
   apps.push(app);
@@ -149,6 +150,7 @@ describe("shutdown", () => {
         NODE_ENV: "test",
         HOST: "127.0.0.1",
         LOG_LEVEL: "info",
+        DATABASE_URL: "postgresql://pitcrew:pitcrew@127.0.0.1:5432/pitcrew",
       }),
       { logStream: stream },
     );

@@ -15,6 +15,7 @@ function env(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
     NODE_ENV: "test",
     LOG_LEVEL: "silent",
     CORS_ORIGINS: "https://pit.example",
+    DATABASE_URL: "postgresql://pitcrew:pitcrew@127.0.0.1:5432/pitcrew",
     ...overrides,
   };
 }
