@@ -1,0 +1,18 @@
+{
+  "en": {
+    "fuel": {
+      "laps": "{laps, number} laps left at {at, time, short} on {day, date, medium}"
+    },
+    "race": {
+      "position": "You finished {place, selectordinal, one {#st} two {#nd} few {#rd} other {#th}}"
+    }
+  },
+  "pt-BR": {
+    "fuel": {
+      "laps": "{laps, number} voltas restantes às {at, time, short} em {day, date, medium}"
+    },
+    "race": {
+      "position": "Você terminou em {place, selectordinal, other {#º}}"
+    }
+  }
+}

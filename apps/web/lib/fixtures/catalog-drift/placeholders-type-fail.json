@@ -1,0 +1,12 @@
+{
+  "en": {
+    "fuel": {
+      "laps": "{laps, number} laps left"
+    }
+  },
+  "pt-BR": {
+    "fuel": {
+      "laps": "{laps} voltas restantes"
+    }
+  }
+}

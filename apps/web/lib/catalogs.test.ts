@@ -26,7 +26,7 @@ describe("message catalogs", () => {
     expect(portuguese).toEqual(english);
   });
 
-  it("keeps ICU placeholders and pt-BR plural categories aligned", () => {
+  it("keeps ICU arguments and plural categories aligned in both locales", () => {
     expect(catalogDrift(en, ptBR)).toEqual([]);
   });
 
