@@ -20,6 +20,18 @@ export interface ServerConfig {
   port: number;
   logLevel: LogLevel;
   corsOrigins: string[];
+  databaseUrl: string;
+  databasePoolMax: number;
+  /** Null when sign-in is not configured. buildServer refuses that in production. */
+  auth: AuthConfig | null;
+}
+
+export interface AuthConfig {
+  /** Clerk Frontend API URL. Must match the token's `iss` exactly. */
+  issuer: string;
+  jwksUrl: string;
+  /** Origins allowed in the token's `azp` claim. */
+  authorizedParties: string[];
 }
 
 export class ConfigError extends Error {
@@ -35,13 +47,27 @@ const KNOWN_ENV = [
   "PORT",
   "LOG_LEVEL",
   "CORS_ORIGINS",
+  "DATABASE_URL",
+  "DATABASE_POOL_MAX",
+  "AUTH_ISSUER",
+  "AUTH_JWKS_URL",
+  "AUTH_AUTHORIZED_PARTIES",
 ] as const;
 
 /**
  * Process environment only. There is no .env file parser.
- * NODE_ENV is required. HOST defaults to 127.0.0.1 so a local process does
- * not listen on the LAN. PORT defaults to 3001, LOG_LEVEL to info, and
- * CORS_ORIGINS to an empty allowlist. The container image sets HOST=0.0.0.0.
+ * NODE_ENV and DATABASE_URL are required. DATABASE_URL must be a postgres URL.
+ * HOST defaults to 127.0.0.1 so a local process does not listen on the LAN.
+ * PORT defaults to 3001, LOG_LEVEL to info, CORS_ORIGINS to an empty
+ * allowlist, and DATABASE_POOL_MAX to 10. The container image sets
+ * HOST=0.0.0.0 and does not choose a database host. Migrations use one
+ * connection and ignore the pool size.
+ *
+ * Sign-in: AUTH_ISSUER is the Clerk Frontend API URL (https). AUTH_JWKS_URL
+ * defaults to the issuer's /.well-known/jwks.json. AUTH_AUTHORIZED_PARTIES is
+ * the list of web origins allowed in a token's `azp`. Setting any of them
+ * requires AUTH_ISSUER and AUTH_AUTHORIZED_PARTIES. The migration CLI does not
+ * need them; the server refuses to start in production without them.
  */
 const envSchema = z.object({
   NODE_ENV: z.enum(NODE_ENVS),
@@ -77,6 +103,48 @@ const envSchema = z.object({
       }
     })
     .transform((value) => parseCorsOrigins(value)),
+  DATABASE_URL: z.string().superRefine((value, ctx) => {
+    if (!isPostgresUrl(value)) {
+      ctx.addIssue({ code: "custom", message: "must be a postgres URL" });
+    }
+  }),
+  DATABASE_POOL_MAX: z
+    .string()
+    .default("10")
+    .superRefine((value, ctx) => {
+      if (!/^[0-9]+$/.test(value)) {
+        ctx.addIssue({
+          code: "custom",
+          message: "must be an integer between 1 and 100",
+        });
+        return;
+      }
+      const size = Number(value);
+      if (size < 1 || size > 100) {
+        ctx.addIssue({
+          code: "custom",
+          message: "must be an integer between 1 and 100",
+        });
+      }
+    })
+    .transform((value) => Number(value)),
+  AUTH_ISSUER: httpsUrl().optional(),
+  AUTH_JWKS_URL: httpsUrl().optional(),
+  AUTH_AUTHORIZED_PARTIES: z
+    .string()
+    .optional()
+    .superRefine((value, ctx) => {
+      if (value === undefined) {
+        return;
+      }
+      const problem = corsOriginsProblem(value);
+      if (problem !== null) {
+        ctx.addIssue({ code: "custom", message: problem });
+      }
+    })
+    .transform((value) =>
+      value === undefined ? undefined : parseCorsOrigins(value),
+    ),
 });
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
@@ -85,13 +153,81 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     throw new ConfigError(formatConfigError(parsed.error));
   }
 
+  const auth = authConfig(parsed.data);
   return {
     nodeEnv: parsed.data.NODE_ENV,
     host: parsed.data.HOST,
     port: parsed.data.PORT,
     logLevel: parsed.data.LOG_LEVEL,
     corsOrigins: parsed.data.CORS_ORIGINS,
+    databaseUrl: parsed.data.DATABASE_URL,
+    databasePoolMax: parsed.data.DATABASE_POOL_MAX,
+    auth,
   };
+}
+
+function authConfig(data: {
+  AUTH_ISSUER?: string | undefined;
+  AUTH_JWKS_URL?: string | undefined;
+  AUTH_AUTHORIZED_PARTIES?: string[] | undefined;
+}): AuthConfig | null {
+  const issuer = data.AUTH_ISSUER;
+  const jwksUrl = data.AUTH_JWKS_URL;
+  const parties = data.AUTH_AUTHORIZED_PARTIES;
+  if (issuer === undefined && jwksUrl === undefined && parties === undefined) {
+    return null;
+  }
+  const problems: string[] = [];
+  if (issuer === undefined) {
+    problems.push("- AUTH_ISSUER: is required when sign-in is configured");
+  }
+  if (parties === undefined || parties.length === 0) {
+    problems.push(
+      "- AUTH_AUTHORIZED_PARTIES: is required when sign-in is configured",
+    );
+  }
+  if (issuer === undefined || parties === undefined || problems.length > 0) {
+    throw new ConfigError(`Invalid server config:\n${problems.join("\n")}`);
+  }
+  return {
+    issuer,
+    jwksUrl: jwksUrl ?? defaultJwksUrl(issuer),
+    authorizedParties: parties,
+  };
+}
+
+function defaultJwksUrl(issuer: string): string {
+  return `${issuer.replace(/\/+$/, "")}/.well-known/jwks.json`;
+}
+
+function httpsUrl() {
+  return z.string().superRefine((value, ctx) => {
+    let url: URL;
+    try {
+      url = new URL(value);
+    } catch {
+      ctx.addIssue({ code: "custom", message: "must be an https URL" });
+      return;
+    }
+    if (
+      url.protocol !== "https:" ||
+      url.username !== "" ||
+      url.password !== "" ||
+      url.search !== "" ||
+      url.hash !== ""
+    ) {
+      ctx.addIssue({ code: "custom", message: "must be an https URL" });
+    }
+  });
+}
+
+function isPostgresUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return url.protocol === "postgres:" || url.protocol === "postgresql:";
+  } catch {
+    return false;
+  }
 }
 
 function knownEnv(env: NodeJS.ProcessEnv): Record<string, string> {

@@ -48,6 +48,35 @@ jobs:
       - name: Build
         run: pnpm build
 
+      - name: Apply migrations with the packaged server CLI
+        run: |
+          docker run --detach --name pitcrew-postgres --publish 5432:5432 \
+            --env POSTGRES_USER=pitcrew \
+            --env POSTGRES_PASSWORD=pitcrew \
+            --env POSTGRES_DB=pitcrew \
+            postgres:16-alpine
+          ready=0
+          for _ in $(seq 1 30); do
+            if docker exec pitcrew-postgres pg_isready --username pitcrew --dbname pitcrew; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          test "$ready" = 1
+          pnpm --filter @pitcrew/server deploy --prod --legacy /tmp/pitcrew-server
+          test -f /tmp/pitcrew-server/dist/db/migrate-cli.js
+          test -f /tmp/pitcrew-server/drizzle/0000_owner_scoped_schema.sql
+          env -i PATH="$PATH" \
+            NODE_ENV=production \
+            DATABASE_URL=postgresql://pitcrew:pitcrew@127.0.0.1:5432/pitcrew \
+            node /tmp/pitcrew-server/dist/db/migrate-cli.js
+          docker exec pitcrew-postgres psql --username pitcrew --dbname pitcrew --command '\dt'
+          docker exec pitcrew-postgres psql --username pitcrew --dbname pitcrew \
+            --tuples-only --command "select to_regclass('public.users');" | grep users
+          docker exec pitcrew-postgres psql --username pitcrew --dbname pitcrew \
+            --tuples-only --command "select to_regclass('public.relay_pairing_codes');" | grep relay_pairing_codes
+
       - name: Biome is the only linter
         run: |
           if git grep -nE '"eslint"|"prettier"' -- '*.json' ':!pnpm-lock.yaml'; then

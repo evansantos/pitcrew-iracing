@@ -1,0 +1,27 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1796499737976,
+      "tag": "0000_owner_scoped_schema",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1796516869591,
+      "tag": "0001_user_preferences",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1796517486540,
+      "tag": "0002_relay_pairing",
+      "breakpoints": true
+    }
+  ]
+}

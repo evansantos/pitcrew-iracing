@@ -23,12 +23,18 @@ describe("withDevNodeEnv", () => {
   });
 
   it("uses Zod defaults for everything except the dev NODE_ENV", () => {
-    expect(loadConfig(withDevNodeEnv({}))).toEqual({
+    const databaseUrl = "postgresql://pitcrew:pitcrew@127.0.0.1:5432/pitcrew";
+
+    expect(withDevNodeEnv({})).not.toHaveProperty("DATABASE_URL");
+    expect(loadConfig(withDevNodeEnv({ DATABASE_URL: databaseUrl }))).toEqual({
       nodeEnv: "development",
       host: "127.0.0.1",
       port: 3001,
       logLevel: "info",
       corsOrigins: [],
+      databaseUrl,
+      databasePoolMax: 10,
+      auth: null,
     });
   });
 });

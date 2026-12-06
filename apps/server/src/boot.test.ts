@@ -55,6 +55,13 @@ describe("server boot", () => {
     expect(result.stderr).toMatch(/Invalid server config:[\s\S]*NODE_ENV/);
   });
 
+  it("exits with a clear error when DATABASE_URL is missing", async () => {
+    const result = await boot(envWithoutConfig({ NODE_ENV: "test" }));
+
+    expect(result.code).toBe(1);
+    expect(result.stderr).toMatch(/Invalid server config:[\s\S]*DATABASE_URL/);
+  });
+
   it("exits with a clear error when config is invalid", async () => {
     const result = await boot(
       envWithoutConfig({ NODE_ENV: "test", PORT: "nope" }),

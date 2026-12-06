@@ -1,0 +1,394 @@
+import { APP_LOCALES, UNIT_SYSTEMS } from "@pitcrew/core";
+import type { FastifyInstance, FastifyRequest } from "fastify";
+import type { ZodTypeProvider } from "fastify-type-provider-zod";
+import { z } from "zod";
+import { type AuthVerifier, bearerToken, InvalidTokenError } from "./auth.js";
+import type { AppDatabase } from "./db/client.js";
+import {
+  createPairingCode,
+  deleteSessionForOwner,
+  findOrCreateUserBySubject,
+  getSessionForOwner,
+  listLapsForOwner,
+  listRelayDevicesForOwner,
+  listSessionsForOwner,
+  revokeRelayDeviceForOwner,
+  updateUserPreferences,
+} from "./db/records.js";
+import type { laps, relayDevices, sessions, users } from "./db/schema.js";
+
+export interface ApiRateLimit {
+  /** Requests per window per client IP. */
+  max: number;
+  timeWindow: number;
+}
+
+/** Applies to every /api route, so failed sign-ins are limited too. */
+export const DEFAULT_API_RATE_LIMIT: ApiRateLimit = {
+  max: 120,
+  timeWindow: 60_000,
+};
+
+export interface ApiDependencies {
+  db: AppDatabase;
+  verifier: AuthVerifier;
+  rateLimit: ApiRateLimit;
+}
+
+/** The caller's internal user row. Its `clerkSubject` never leaves the server. */
+export type AuthenticatedUser = typeof users.$inferSelect;
+
+declare module "fastify" {
+  interface FastifyRequest {
+    user: AuthenticatedUser | null;
+  }
+}
+
+const sessionParams = z.strictObject({ id: z.uuid() });
+const deviceParams = z.strictObject({ id: z.uuid() });
+const emptyObject = z.strictObject({});
+
+const preferencesBody = z
+  .strictObject({
+    locale: z.enum(APP_LOCALES).optional(),
+    units: z.enum(UNIT_SYSTEMS).optional(),
+  })
+  .refine((body) => body.locale !== undefined || body.units !== undefined, {
+    message: "set locale, units, or both",
+  });
+
+const meResponse = z.object({
+  id: z.uuid(),
+  locale: z.enum(APP_LOCALES).nullable(),
+  units: z.enum(UNIT_SYSTEMS).nullable(),
+  createdAt: z.string(),
+});
+
+const sessionResponse = z.object({
+  id: z.uuid(),
+  relayDeviceId: z.uuid().nullable(),
+  trackName: z.string(),
+  carName: z.string(),
+  sessionType: z.string(),
+  startedAt: z.string(),
+  endedAt: z.string().nullable(),
+  hasRecording: z.boolean(),
+  createdAt: z.string(),
+});
+
+const lapResponse = z.object({
+  id: z.uuid(),
+  lapNumber: z.number().int(),
+  lapTimeSeconds: z.number(),
+  fuelUsedLiters: z.number().nullable(),
+  isValid: z.boolean(),
+});
+
+const pairingCodeResponse = z.object({
+  code: z.string(),
+  expiresAt: z.string(),
+});
+
+export const relayDeviceResponse = z.object({
+  id: z.uuid(),
+  label: z.string(),
+  createdAt: z.string(),
+  lastUsedAt: z.string().nullable(),
+  revokedAt: z.string().nullable(),
+});
+
+/**
+ * Signed-in routes under /api. Every route here requires a valid Clerk
+ * session token, and every record is looked up by the caller's internal user
+ * ID. A record the caller does not own answers 404, the same as one that does
+ * not exist, so IDs cannot be probed.
+ */
+export async function registerApi(
+  app: FastifyInstance,
+  deps: ApiDependencies,
+): Promise<void> {
+  app.decorateRequest("user", null);
+
+  await app.register(
+    async (scope) => {
+      const api = scope.withTypeProvider<ZodTypeProvider>();
+      const config = {
+        rateLimit: {
+          max: deps.rateLimit.max,
+          timeWindow: deps.rateLimit.timeWindow,
+        },
+      };
+
+      // preValidation runs after the rate limiter's onRequest hook and before
+      // schema validation, so an anonymous caller learns nothing about inputs.
+      api.addHook("preValidation", async (request, reply) => {
+        const token = bearerToken(request.headers.authorization);
+        if (token === null) {
+          reply.header("www-authenticate", "Bearer");
+          throw httpError(401);
+        }
+        let subject: string;
+        try {
+          ({ subject } = await deps.verifier.verify(token));
+        } catch (error) {
+          if (error instanceof InvalidTokenError) {
+            request.log.info({ reason: error.message }, "token refused");
+            reply.header("www-authenticate", 'Bearer error="invalid_token"');
+            throw httpError(401);
+          }
+          request.log.error({ err: error }, "token verification unavailable");
+          throw httpError(503);
+        }
+        request.user = await findOrCreateUserBySubject(deps.db, subject);
+      });
+
+      api.get(
+        "/me",
+        {
+          config,
+          schema: {
+            params: emptyObject,
+            querystring: emptyObject,
+            response: { 200: meResponse },
+          },
+        },
+        async (request) => toMe(requireUser(request)),
+      );
+
+      api.patch(
+        "/me/preferences",
+        {
+          config,
+          schema: {
+            params: emptyObject,
+            querystring: emptyObject,
+            body: preferencesBody,
+            response: { 200: meResponse },
+          },
+        },
+        async (request) => {
+          const user = await updateUserPreferences(
+            deps.db,
+            requireUser(request).id,
+            request.body,
+          );
+          return toMe(user);
+        },
+      );
+
+      api.get(
+        "/sessions",
+        {
+          config,
+          schema: {
+            params: emptyObject,
+            querystring: emptyObject,
+            response: { 200: z.object({ sessions: z.array(sessionResponse) }) },
+          },
+        },
+        async (request) => {
+          const rows = await listSessionsForOwner(
+            deps.db,
+            requireUser(request).id,
+          );
+          return { sessions: rows.map(toSession) };
+        },
+      );
+
+      api.get(
+        "/sessions/:id",
+        {
+          config,
+          schema: {
+            params: sessionParams,
+            querystring: emptyObject,
+            response: { 200: sessionResponse },
+          },
+        },
+        async (request) => {
+          const session = await getSessionForOwner(
+            deps.db,
+            requireUser(request).id,
+            request.params.id,
+          );
+          if (session === null) {
+            throw httpError(404);
+          }
+          return toSession(session);
+        },
+      );
+
+      api.get(
+        "/sessions/:id/laps",
+        {
+          config,
+          schema: {
+            params: sessionParams,
+            querystring: emptyObject,
+            response: { 200: z.object({ laps: z.array(lapResponse) }) },
+          },
+        },
+        async (request) => {
+          const ownerUserId = requireUser(request).id;
+          const session = await getSessionForOwner(
+            deps.db,
+            ownerUserId,
+            request.params.id,
+          );
+          if (session === null) {
+            throw httpError(404);
+          }
+          const rows = await listLapsForOwner(deps.db, ownerUserId, session.id);
+          return { laps: rows.map(toLap) };
+        },
+      );
+
+      api.delete(
+        "/sessions/:id",
+        {
+          config,
+          schema: {
+            params: sessionParams,
+            querystring: emptyObject,
+            // No body. Fastify leaves it undefined or null depending on hooks.
+            body: z.null().optional(),
+          },
+        },
+        async (request, reply) => {
+          const deleted = await deleteSessionForOwner(
+            deps.db,
+            requireUser(request).id,
+            request.params.id,
+          );
+          if (!deleted) {
+            throw httpError(404);
+          }
+          return reply.code(204).send();
+        },
+      );
+
+      api.post(
+        "/relay/pairing-codes",
+        {
+          config,
+          schema: {
+            params: emptyObject,
+            querystring: emptyObject,
+            body: z.null().optional(),
+            response: { 201: pairingCodeResponse },
+          },
+        },
+        async (request, reply) => {
+          const { code, expiresAt } = await createPairingCode(
+            deps.db,
+            requireUser(request).id,
+          );
+          return reply
+            .code(201)
+            .header("cache-control", "no-store")
+            .send({ code, expiresAt: expiresAt.toISOString() });
+        },
+      );
+
+      api.get(
+        "/relay/devices",
+        {
+          config,
+          schema: {
+            params: emptyObject,
+            querystring: emptyObject,
+            response: {
+              200: z.object({ devices: z.array(relayDeviceResponse) }),
+            },
+          },
+        },
+        async (request) => {
+          const rows = await listRelayDevicesForOwner(
+            deps.db,
+            requireUser(request).id,
+          );
+          return { devices: rows.map(toRelayDevice) };
+        },
+      );
+
+      api.delete(
+        "/relay/devices/:id",
+        {
+          config,
+          schema: {
+            params: deviceParams,
+            querystring: emptyObject,
+            body: z.null().optional(),
+          },
+        },
+        async (request, reply) => {
+          const revoked = await revokeRelayDeviceForOwner(
+            deps.db,
+            requireUser(request).id,
+            request.params.id,
+          );
+          if (!revoked) {
+            throw httpError(404);
+          }
+          return reply.code(204).send();
+        },
+      );
+    },
+    { prefix: "/api" },
+  );
+}
+
+function requireUser(request: FastifyRequest): AuthenticatedUser {
+  if (request.user === null) {
+    throw httpError(401);
+  }
+  return request.user;
+}
+
+export function httpError(statusCode: number): Error & { statusCode: number } {
+  return Object.assign(new Error(`http ${statusCode}`), { statusCode });
+}
+
+function toMe(user: typeof users.$inferSelect) {
+  return {
+    id: user.id,
+    locale: user.locale,
+    units: user.units,
+    createdAt: user.createdAt.toISOString(),
+  };
+}
+
+function toSession(session: typeof sessions.$inferSelect) {
+  return {
+    id: session.id,
+    relayDeviceId: session.relayDeviceId,
+    trackName: session.trackName,
+    carName: session.carName,
+    sessionType: session.sessionType,
+    startedAt: session.startedAt.toISOString(),
+    endedAt: session.endedAt?.toISOString() ?? null,
+    hasRecording: session.recordingObjectKey !== null,
+    createdAt: session.createdAt.toISOString(),
+  };
+}
+
+function toLap(lap: typeof laps.$inferSelect) {
+  return {
+    id: lap.id,
+    lapNumber: lap.lapNumber,
+    lapTimeSeconds: lap.lapTimeSeconds,
+    fuelUsedLiters: lap.fuelUsedLiters,
+    isValid: lap.isValid,
+  };
+}
+
+/** Never includes the token hash. */
+export function toRelayDevice(device: typeof relayDevices.$inferSelect) {
+  return {
+    id: device.id,
+    label: device.label,
+    createdAt: device.createdAt.toISOString(),
+    lastUsedAt: device.lastUsedAt?.toISOString() ?? null,
+    revokedAt: device.revokedAt?.toISOString() ?? null,
+  };
+}

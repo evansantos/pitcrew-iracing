@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import type { Writable } from "node:stream";
 import cors from "@fastify/cors";
+import rateLimit from "@fastify/rate-limit";
 import Fastify, { type FastifyInstance, type FastifyReply } from "fastify";
 import {
   serializerCompiler,
@@ -9,7 +10,19 @@ import {
   type ZodTypeProvider,
 } from "fastify-type-provider-zod";
 import { z } from "zod";
-import type { ServerConfig } from "./config.js";
+import {
+  type ApiRateLimit,
+  DEFAULT_API_RATE_LIMIT,
+  registerApi,
+} from "./api.js";
+import {
+  type AuthVerifier,
+  createClerkVerifier,
+  refuseAllVerifier,
+} from "./auth.js";
+import { ConfigError, type ServerConfig } from "./config.js";
+import { type AppDatabase, openDatabase } from "./db/client.js";
+import { DEFAULT_RELAY_PAIR_RATE_LIMIT, registerRelay } from "./relay.js";
 
 const REQUEST_ID = /^[A-Za-z0-9._-]{1,200}$/;
 
@@ -31,12 +44,19 @@ declare module "fastify" {
 
 export interface BuildServerOptions {
   logStream?: Writable;
+  /** Defaults to a pool on config.databaseUrl, closed with the server. */
+  database?: AppDatabase;
+  /** Defaults to Clerk from config.auth. */
+  verifier?: AuthVerifier;
+  apiRateLimit?: ApiRateLimit;
+  relayPairRateLimit?: ApiRateLimit;
 }
 
 export async function buildServer(
   config: ServerConfig,
   options: BuildServerOptions = {},
 ): Promise<FastifyInstance> {
+  const verifier = options.verifier ?? verifierFor(config);
   const app = Fastify({
     exposeHeadRoutes: false,
     return503OnClosing: true,
@@ -127,6 +147,27 @@ export async function buildServer(
     }
   });
 
+  // Limits only routes that opt in with `config.rateLimit`.
+  await app.register(rateLimit, { global: false });
+
+  let database = options.database;
+  if (database === undefined) {
+    // postgres.js connects on first query, so building the server does not.
+    const opened = openDatabase(config.databaseUrl, config.databasePoolMax);
+    database = opened.db;
+    app.addHook("onClose", async () => {
+      await opened.close();
+    });
+  }
+
+  const apiRateLimit = options.apiRateLimit ?? DEFAULT_API_RATE_LIMIT;
+  await registerApi(app, { db: database, verifier, rateLimit: apiRateLimit });
+  await registerRelay(app, {
+    db: database,
+    rateLimit: apiRateLimit,
+    pairRateLimit: options.relayPairRateLimit ?? DEFAULT_RELAY_PAIR_RATE_LIMIT,
+  });
+
   app.get("/healthz", { schema: noInputSchema }, async () => {
     return { status: "ok" };
   });
@@ -139,6 +180,18 @@ export async function buildServer(
   });
 
   return app;
+}
+
+function verifierFor(config: ServerConfig): AuthVerifier {
+  if (config.auth !== null) {
+    return createClerkVerifier(config.auth);
+  }
+  if (config.nodeEnv === "production") {
+    throw new ConfigError(
+      "Invalid server config:\n- AUTH_ISSUER and AUTH_AUTHORIZED_PARTIES are required in production",
+    );
+  }
+  return refuseAllVerifier;
 }
 
 export function pathWithoutQuery(url: string | undefined): string {
