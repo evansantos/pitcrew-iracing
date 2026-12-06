@@ -15,16 +15,48 @@ import {
 } from "drizzle-orm/pg-core";
 
 /**
+ * Mirrors `APP_LOCALES` and `UNIT_SYSTEMS` in @pitcrew/core. drizzle-kit loads
+ * this file through CommonJS and cannot import that ESM-only package, so the
+ * lists are repeated here and a test keeps them equal.
+ */
+export const USER_LOCALES = ["en", "pt-BR"] as const;
+export const USER_UNIT_SYSTEMS = ["metric", "imperial"] as const;
+
+/**
  * Internal user. Clerk's subject lives only in `clerk_subject`.
  * Every other table points at `users.id`.
+ *
+ * `locale` and `units` are the signed-in preferences (EVA-48). Null means the
+ * user has not chosen yet, so the web app keeps using its cookie and copies
+ * it here on first sign-in.
  */
-export const users = pgTable("users", {
-  id: uuid("id").primaryKey().defaultRandom(),
-  clerkSubject: text("clerk_subject").notNull().unique(),
-  createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
-    .notNull()
-    .defaultNow(),
-});
+export const users = pgTable(
+  "users",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    clerkSubject: text("clerk_subject").notNull().unique(),
+    locale: text("locale").$type<(typeof USER_LOCALES)[number]>(),
+    units: text("units").$type<(typeof USER_UNIT_SYSTEMS)[number]>(),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    check(
+      "users_locale_known",
+      sql`${table.locale} in (${inList(USER_LOCALES)})`,
+    ),
+    check(
+      "users_units_known",
+      sql`${table.units} in (${inList(USER_UNIT_SYSTEMS)})`,
+    ),
+  ],
+);
+
+/** Our own constant lists only, so quoting them inline is safe. */
+function inList(values: readonly string[]) {
+  return sql.raw(values.map((value) => `'${value}'`).join(", "));
+}
 
 export const relayDevices = pgTable(
   "relay_devices",

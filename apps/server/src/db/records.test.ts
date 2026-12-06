@@ -1,12 +1,7 @@
 import { createHash } from "node:crypto";
-import {
-  PostgreSqlContainer,
-  type StartedPostgreSqlContainer,
-} from "@testcontainers/postgresql";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { type AppDatabase, openDatabase } from "./client.js";
-import { migrateDatabase } from "./migrate.js";
+import type { AppDatabase } from "./client.js";
 import {
   createIncident,
   createLap,
@@ -38,24 +33,20 @@ import {
   shareLinks,
   stints,
 } from "./schema.js";
+import { startTestDatabase } from "./test-database.js";
 
 describe("owner-scoped records", () => {
-  let container: StartedPostgreSqlContainer | undefined;
   let database: AppDatabase;
   let close: () => Promise<void> = async () => {};
 
   beforeAll(async () => {
-    container = await new PostgreSqlContainer("postgres:16-alpine").start();
-    const databaseUrl = container.getConnectionUri();
-    await migrateDatabase(databaseUrl);
-    const opened = openDatabase(databaseUrl);
-    database = opened.db;
-    close = opened.close;
+    const test = await startTestDatabase();
+    database = test.db;
+    close = test.close;
   }, 120_000);
 
   afterAll(async () => {
     await close();
-    await container?.stop();
   });
 
   it("does not let one user read another user's sessions, laps, recordings, or share links", async () => {

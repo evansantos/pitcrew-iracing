@@ -15,6 +15,7 @@ describe("loadConfig", () => {
       corsOrigins: [],
       databaseUrl,
       databasePoolMax: 10,
+      auth: null,
     });
   });
 
@@ -47,6 +48,7 @@ describe("loadConfig", () => {
       corsOrigins: ["https://pit.example", "http://localhost:3000"],
       databaseUrl,
       databasePoolMax: 10,
+      auth: null,
     });
   });
 
@@ -118,5 +120,75 @@ describe("loadConfig", () => {
     expect(() =>
       loadConfig({ NODE_ENV: "test", LOG_LEVEL: "verbose" }),
     ).toThrow(/LOG_LEVEL/);
+  });
+  it("reads sign-in settings and defaults the JWKS URL from the issuer", () => {
+    const config = loadConfig({
+      NODE_ENV: "production",
+      DATABASE_URL: databaseUrl,
+      AUTH_ISSUER: "https://clerk.pit.example/",
+      AUTH_AUTHORIZED_PARTIES: "https://pit.example, http://localhost:3000",
+    });
+    expect(config.auth).toEqual({
+      issuer: "https://clerk.pit.example/",
+      jwksUrl: "https://clerk.pit.example/.well-known/jwks.json",
+      authorizedParties: ["https://pit.example", "http://localhost:3000"],
+    });
+    expect(
+      loadConfig({
+        NODE_ENV: "production",
+        DATABASE_URL: databaseUrl,
+        AUTH_ISSUER: "https://clerk.pit.example",
+        AUTH_JWKS_URL: "https://keys.pit.example/jwks.json",
+        AUTH_AUTHORIZED_PARTIES: "https://pit.example",
+      }).auth?.jwksUrl,
+    ).toBe("https://keys.pit.example/jwks.json");
+  });
+
+  it("requires the issuer and authorized parties together", () => {
+    expect(() =>
+      loadConfig({
+        NODE_ENV: "production",
+        DATABASE_URL: databaseUrl,
+        AUTH_ISSUER: "https://clerk.pit.example",
+      }),
+    ).toThrow(/AUTH_AUTHORIZED_PARTIES: is required/);
+    expect(() =>
+      loadConfig({
+        NODE_ENV: "production",
+        DATABASE_URL: databaseUrl,
+        AUTH_AUTHORIZED_PARTIES: "https://pit.example",
+      }),
+    ).toThrow(/AUTH_ISSUER: is required/);
+  });
+
+  it("rejects a sign-in issuer or JWKS URL that is not https", () => {
+    for (const overrides of [
+      { AUTH_ISSUER: "http://clerk.pit.example" },
+      { AUTH_ISSUER: "not a url" },
+      {
+        AUTH_ISSUER: "https://clerk.pit.example",
+        AUTH_JWKS_URL: "http://keys.pit.example/jwks.json",
+      },
+    ]) {
+      expect(() =>
+        loadConfig({
+          NODE_ENV: "production",
+          DATABASE_URL: databaseUrl,
+          AUTH_AUTHORIZED_PARTIES: "https://pit.example",
+          ...overrides,
+        }),
+      ).toThrow(ConfigError);
+    }
+  });
+
+  it("rejects a wildcard in the authorized parties", () => {
+    expect(() =>
+      loadConfig({
+        NODE_ENV: "production",
+        DATABASE_URL: databaseUrl,
+        AUTH_ISSUER: "https://clerk.pit.example",
+        AUTH_AUTHORIZED_PARTIES: "*",
+      }),
+    ).toThrow(ConfigError);
   });
 });
