@@ -5,8 +5,7 @@
     "kicker": "PitCrew",
     "title": "v2",
     "summary": "Noncommercial iRacing companion. The first playable slice is one recorded GT3 stint, a fuel recommendation, and one read-only dashboard card.",
-    "noticeLink": "Affiliation notice",
-    "disclaimer": "Not affiliated with iRacing. iRacing is a trademark of iRacing.com Motorsport Simulations."
+    "noticeLink": "Affiliation notice"
   },
   "language": {
     "label": "Language",
@@ -26,5 +25,30 @@
     "pressure": "Pressure",
     "lap": "Lap time",
     "when": "Session time"
+  },
+  "nav": {
+    "label": "Main",
+    "home": "Home",
+    "sessions": "Sessions"
+  },
+  "auth": {
+    "signIn": "Sign in",
+    "signUp": "Create account",
+    "notConfigured": "Sign-in isn't set up on this server yet."
+  },
+  "sessions": {
+    "metaTitle": "Sessions · PitCrew",
+    "title": "Your sessions",
+    "empty": "No sessions yet. Pair the desktop relay and drive to see them here.",
+    "signInRequired": "Sign in to see your sessions.",
+    "apiUnavailable": "The PitCrew server address isn't set, so sessions can't load.",
+    "loadFailed": "Couldn't load your sessions. Try again in a moment.",
+    "car": "Car",
+    "type": "Type",
+    "started": "Started",
+    "recording": "Recording saved"
+  },
+  "footer": {
+    "disclaimer": "PitCrew is not affiliated with or endorsed by iRacing.com Motorsport Simulations. iRacing is a trademark of iRacing.com Motorsport Simulations."
   }
 }

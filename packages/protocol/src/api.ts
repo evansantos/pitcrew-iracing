@@ -1,0 +1,70 @@
+import { APP_LOCALES, UNIT_SYSTEMS } from "@pitcrew/core";
+import { z } from "zod";
+
+/**
+ * Response bodies of the signed-in REST API (`/api`). The web app parses every
+ * response with these, so a server change that breaks a shape fails loudly in
+ * the client instead of rendering undefined fields.
+ */
+
+export const apiMeSchema = z.object({
+  id: z.uuid(),
+  locale: z.enum(APP_LOCALES).nullable(),
+  units: z.enum(UNIT_SYSTEMS).nullable(),
+  createdAt: z.string(),
+});
+export type ApiMe = z.infer<typeof apiMeSchema>;
+
+export const apiSessionSchema = z.object({
+  id: z.uuid(),
+  relayDeviceId: z.uuid().nullable(),
+  trackName: z.string(),
+  carName: z.string(),
+  sessionType: z.string(),
+  startedAt: z.string(),
+  endedAt: z.string().nullable(),
+  hasRecording: z.boolean(),
+  createdAt: z.string(),
+});
+export type ApiSession = z.infer<typeof apiSessionSchema>;
+
+export const apiSessionListSchema = z.object({
+  sessions: z.array(apiSessionSchema),
+});
+
+export const apiLapSchema = z.object({
+  id: z.uuid(),
+  lapNumber: z.number().int(),
+  lapTimeSeconds: z.number(),
+  fuelUsedLiters: z.number().nullable(),
+  isValid: z.boolean(),
+});
+export type ApiLap = z.infer<typeof apiLapSchema>;
+
+export const apiLapListSchema = z.object({ laps: z.array(apiLapSchema) });
+
+export const apiRelayDeviceSchema = z.object({
+  id: z.uuid(),
+  label: z.string(),
+  createdAt: z.string(),
+  lastUsedAt: z.string().nullable(),
+  revokedAt: z.string().nullable(),
+});
+export type ApiRelayDevice = z.infer<typeof apiRelayDeviceSchema>;
+
+export const apiRelayDeviceListSchema = z.object({
+  devices: z.array(apiRelayDeviceSchema),
+});
+
+export const apiPairingCodeSchema = z.object({
+  code: z.string(),
+  expiresAt: z.string(),
+});
+export type ApiPairingCode = z.infer<typeof apiPairingCodeSchema>;
+
+/** Every error the API sends. `requestId` matches the `x-request-id` header. */
+export const apiErrorSchema = z.object({
+  error: z.enum(["request_error", "internal_error"]),
+  requestId: z.string(),
+});
+export type ApiErrorBody = z.infer<typeof apiErrorSchema>;

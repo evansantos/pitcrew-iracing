@@ -25,7 +25,8 @@
         "DATABASE_POOL_MAX",
         "AUTH_ISSUER",
         "AUTH_JWKS_URL",
-        "AUTH_AUTHORIZED_PARTIES"
+        "AUTH_AUTHORIZED_PARTIES",
+        "CLERK_SECRET_KEY"
       ]
     }
   }
