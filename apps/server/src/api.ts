@@ -5,14 +5,17 @@ import { z } from "zod";
 import { type AuthVerifier, bearerToken, InvalidTokenError } from "./auth.js";
 import type { AppDatabase } from "./db/client.js";
 import {
+  createPairingCode,
   deleteSessionForOwner,
   findOrCreateUserBySubject,
   getSessionForOwner,
   listLapsForOwner,
+  listRelayDevicesForOwner,
   listSessionsForOwner,
+  revokeRelayDeviceForOwner,
   updateUserPreferences,
 } from "./db/records.js";
-import type { laps, sessions, users } from "./db/schema.js";
+import type { laps, relayDevices, sessions, users } from "./db/schema.js";
 
 export interface ApiRateLimit {
   /** Requests per window per client IP. */
@@ -42,6 +45,7 @@ declare module "fastify" {
 }
 
 const sessionParams = z.strictObject({ id: z.uuid() });
+const deviceParams = z.strictObject({ id: z.uuid() });
 const emptyObject = z.strictObject({});
 
 const preferencesBody = z
@@ -78,6 +82,19 @@ const lapResponse = z.object({
   lapTimeSeconds: z.number(),
   fuelUsedLiters: z.number().nullable(),
   isValid: z.boolean(),
+});
+
+const pairingCodeResponse = z.object({
+  code: z.string(),
+  expiresAt: z.string(),
+});
+
+export const relayDeviceResponse = z.object({
+  id: z.uuid(),
+  label: z.string(),
+  createdAt: z.string(),
+  lastUsedAt: z.string().nullable(),
+  revokedAt: z.string().nullable(),
 });
 
 /**
@@ -249,6 +266,73 @@ export async function registerApi(
           return reply.code(204).send();
         },
       );
+
+      api.post(
+        "/relay/pairing-codes",
+        {
+          config,
+          schema: {
+            params: emptyObject,
+            querystring: emptyObject,
+            body: z.null().optional(),
+            response: { 201: pairingCodeResponse },
+          },
+        },
+        async (request, reply) => {
+          const { code, expiresAt } = await createPairingCode(
+            deps.db,
+            requireUser(request).id,
+          );
+          return reply
+            .code(201)
+            .header("cache-control", "no-store")
+            .send({ code, expiresAt: expiresAt.toISOString() });
+        },
+      );
+
+      api.get(
+        "/relay/devices",
+        {
+          config,
+          schema: {
+            params: emptyObject,
+            querystring: emptyObject,
+            response: {
+              200: z.object({ devices: z.array(relayDeviceResponse) }),
+            },
+          },
+        },
+        async (request) => {
+          const rows = await listRelayDevicesForOwner(
+            deps.db,
+            requireUser(request).id,
+          );
+          return { devices: rows.map(toRelayDevice) };
+        },
+      );
+
+      api.delete(
+        "/relay/devices/:id",
+        {
+          config,
+          schema: {
+            params: deviceParams,
+            querystring: emptyObject,
+            body: z.null().optional(),
+          },
+        },
+        async (request, reply) => {
+          const revoked = await revokeRelayDeviceForOwner(
+            deps.db,
+            requireUser(request).id,
+            request.params.id,
+          );
+          if (!revoked) {
+            throw httpError(404);
+          }
+          return reply.code(204).send();
+        },
+      );
     },
     { prefix: "/api" },
   );
@@ -261,7 +345,7 @@ function requireUser(request: FastifyRequest): AuthenticatedUser {
   return request.user;
 }
 
-function httpError(statusCode: number): Error & { statusCode: number } {
+export function httpError(statusCode: number): Error & { statusCode: number } {
   return Object.assign(new Error(`http ${statusCode}`), { statusCode });
 }
 
@@ -295,5 +379,16 @@ function toLap(lap: typeof laps.$inferSelect) {
     lapTimeSeconds: lap.lapTimeSeconds,
     fuelUsedLiters: lap.fuelUsedLiters,
     isValid: lap.isValid,
+  };
+}
+
+/** Never includes the token hash. */
+export function toRelayDevice(device: typeof relayDevices.$inferSelect) {
+  return {
+    id: device.id,
+    label: device.label,
+    createdAt: device.createdAt.toISOString(),
+    lastUsedAt: device.lastUsedAt?.toISOString() ?? null,
+    revokedAt: device.revokedAt?.toISOString() ?? null,
   };
 }

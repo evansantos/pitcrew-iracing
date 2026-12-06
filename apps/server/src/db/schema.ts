@@ -66,16 +66,57 @@ export const relayDevices = pgTable(
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
     label: text("label").notNull(),
+    /**
+     * SHA-256 of the relay's long-lived token (EVA-12). Null for a device
+     * that was never paired, which therefore cannot authenticate.
+     */
+    tokenHash: text("token_hash").unique(),
+    lastUsedAt: timestamp("last_used_at", {
+      withTimezone: true,
+      mode: "date",
+    }),
+    /** Set when the owner revokes the device. Its token stops working. */
+    revokedAt: timestamp("revoked_at", { withTimezone: true, mode: "date" }),
     createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
       .notNull()
       .defaultNow(),
   },
   (table) => [
+    check(
+      "relay_devices_label_length",
+      sql`char_length(${table.label}) between 1 and 64`,
+    ),
     unique("relay_devices_id_owner_user_id_key").on(
       table.id,
       table.ownerUserId,
     ),
     index("relay_devices_owner_user_id_idx").on(table.ownerUserId),
+  ],
+);
+
+/**
+ * A one-time code the web app shows so a relay can pair (EVA-12). Only the
+ * SHA-256 of the code is stored. A code works once, before `expires_at`.
+ */
+export const relayPairingCodes = pgTable(
+  "relay_pairing_codes",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    ownerUserId: uuid("owner_user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    codeHash: text("code_hash").notNull().unique(),
+    expiresAt: timestamp("expires_at", {
+      withTimezone: true,
+      mode: "date",
+    }).notNull(),
+    usedAt: timestamp("used_at", { withTimezone: true, mode: "date" }),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index("relay_pairing_codes_owner_user_id_idx").on(table.ownerUserId),
   ],
 );
 

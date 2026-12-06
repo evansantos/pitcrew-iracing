@@ -86,14 +86,21 @@ Clerk signs users in; the server checks every `/api` request itself. Set `AUTH_I
 
 A request sends the Clerk session token as `Authorization: Bearer <token>`. On first sign-in the server creates an internal user; every table keys on that user's ID, never on Clerk's. A record you do not own answers 404, the same as one that does not exist. `/api` routes are limited to 120 requests a minute per client IP.
 
-| Route                        | What it does                                                          |
-| ---------------------------- | --------------------------------------------------------------------- |
-| `GET /api/me`                | Your user ID and saved `locale` and `units` (null until set)          |
-| `PATCH /api/me/preferences`  | Save `locale` (`en`, `pt-BR`) and/or `units` (`metric`, `imperial`)   |
-| `GET /api/sessions`          | Your sessions, newest first                                           |
-| `GET /api/sessions/:id`      | One of your sessions                                                  |
-| `GET /api/sessions/:id/laps` | Its laps, in lap order                                                |
-| `DELETE /api/sessions/:id`   | Delete it with its laps, stints, pit stops, incidents and share links |
+| Route                           | What it does                                                          |
+| ------------------------------- | --------------------------------------------------------------------- |
+| `GET /api/me`                   | Your user ID and saved `locale` and `units` (null until set)          |
+| `PATCH /api/me/preferences`     | Save `locale` (`en`, `pt-BR`) and/or `units` (`metric`, `imperial`)   |
+| `GET /api/sessions`             | Your sessions, newest first                                           |
+| `GET /api/sessions/:id`         | One of your sessions                                                  |
+| `GET /api/sessions/:id/laps`    | Its laps, in lap order                                                |
+| `DELETE /api/sessions/:id`      | Delete it with its laps, stints, pit stops, incidents and share links |
+| `POST /api/relay/pairing-codes` | A one-time code for pairing a relay, valid 10 minutes                 |
+| `GET /api/relay/devices`        | Your paired relays, newest first                                      |
+| `DELETE /api/relay/devices/:id` | Revoke a relay so its token stops working                             |
+
+### Relay pairing
+
+The desktop relay pairs once with a code from the web app: the user creates a code (shown as `XXXX-XXXX`), types it into the relay, and the relay sends `POST /relay/pair` with `{ "code", "label" }`. The server answers with a device token (`pcr_…`) that the relay keeps and sends as `Authorization: Bearer <token>` from then on; `GET /relay/me` checks it. The server stores only hashes of codes and tokens. A code works once, and unknown, used and expired codes all answer 400. `POST /relay/pair` needs no sign-in, so it is limited to 10 tries a minute per client IP. A relay token only works on relay routes and only reaches its own user's sessions; revoking the device ends it.
 
 ### Database tests
 
