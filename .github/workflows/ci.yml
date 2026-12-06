@@ -74,6 +74,8 @@ jobs:
           docker exec pitcrew-postgres psql --username pitcrew --dbname pitcrew --command '\dt'
           docker exec pitcrew-postgres psql --username pitcrew --dbname pitcrew \
             --tuples-only --command "select to_regclass('public.users');" | grep users
+          docker exec pitcrew-postgres psql --username pitcrew --dbname pitcrew \
+            --tuples-only --command "select to_regclass('public.relay_pairing_codes');" | grep relay_pairing_codes
 
       - name: Biome is the only linter
         run: |

@@ -22,6 +22,7 @@ import {
 } from "./auth.js";
 import { ConfigError, type ServerConfig } from "./config.js";
 import { type AppDatabase, openDatabase } from "./db/client.js";
+import { DEFAULT_RELAY_PAIR_RATE_LIMIT, registerRelay } from "./relay.js";
 
 const REQUEST_ID = /^[A-Za-z0-9._-]{1,200}$/;
 
@@ -48,6 +49,7 @@ export interface BuildServerOptions {
   /** Defaults to Clerk from config.auth. */
   verifier?: AuthVerifier;
   apiRateLimit?: ApiRateLimit;
+  relayPairRateLimit?: ApiRateLimit;
 }
 
 export async function buildServer(
@@ -158,10 +160,12 @@ export async function buildServer(
     });
   }
 
-  await registerApi(app, {
+  const apiRateLimit = options.apiRateLimit ?? DEFAULT_API_RATE_LIMIT;
+  await registerApi(app, { db: database, verifier, rateLimit: apiRateLimit });
+  await registerRelay(app, {
     db: database,
-    verifier,
-    rateLimit: options.apiRateLimit ?? DEFAULT_API_RATE_LIMIT,
+    rateLimit: apiRateLimit,
+    pairRateLimit: options.relayPairRateLimit ?? DEFAULT_RELAY_PAIR_RATE_LIMIT,
   });
 
   app.get("/healthz", { schema: noInputSchema }, async () => {
