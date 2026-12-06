@@ -4,16 +4,24 @@ import {
   TYPE,
 } from "@formatjs/icu-messageformat-parser";
 
+/** Cardinal plural categories this runtime's CLDR data lists for a locale. */
+export function pluralCategories(locale: string): readonly string[] {
+  return new Intl.PluralRules(locale).resolvedOptions().pluralCategories;
+}
+
 /**
  * Categories this runtime accepts for pt-BR cardinal plurals.
  * Current CLDR includes `many` as well as `one` and `other`.
  */
 export function ptBrPluralCategories(): readonly string[] {
-  return new Intl.PluralRules("pt-BR").resolvedOptions().pluralCategories;
+  return pluralCategories("pt-BR");
 }
 
-/** Every pt-BR cardinal plural must include these. `many` is valid but optional. */
-const REQUIRED_PT_BR_PLURAL_CATEGORIES = ["one", "other"] as const;
+/**
+ * Every cardinal plural, in every locale, must include these. Other categories
+ * the locale lists, such as pt-BR's `many`, are valid but optional.
+ */
+const REQUIRED_PLURAL_CATEGORIES = ["one", "other"] as const;
 
 const EXACT_PLURAL_SELECTOR = /^=\d+$/;
 
@@ -28,15 +36,26 @@ interface PluralUse {
   categories: string[];
 }
 
+/**
+ * One ICU argument as `name` plus its element type, written the way it reads
+ * in a message: `{laps}`, `{laps, number}`, `{laps, plural}`. `{x}` and
+ * `{x, number}` format differently, so they do not match.
+ */
+type TypedArgument = string;
+
 interface InspectedMessage {
-  names: Set<string>;
+  names: Set<TypedArgument>;
   plurals: PluralUse[];
   error?: { kind: "plural" | "icu"; detail: string };
 }
 
+function typed(name: string, type: string | null): TypedArgument {
+  return type === null ? `{${name}}` : `{${name}, ${type}}`;
+}
+
 function walk(
   elements: readonly MessageFormatElement[],
-  names: Set<string>,
+  names: Set<TypedArgument>,
   plurals: PluralUse[],
 ): void {
   for (const element of elements) {
@@ -47,9 +66,23 @@ function walk(
       case TYPE.tag:
         walk(element.children, names, plurals);
         break;
+      case TYPE.argument:
+        names.add(typed(element.value, null));
+        break;
+      case TYPE.number:
+        names.add(typed(element.value, "number"));
+        break;
+      case TYPE.date:
+        names.add(typed(element.value, "date"));
+        break;
+      case TYPE.time:
+        names.add(typed(element.value, "time"));
+        break;
       case TYPE.plural:
-        names.add(element.value);
-        if (element.pluralType !== "ordinal") {
+        if (element.pluralType === "ordinal") {
+          names.add(typed(element.value, "selectordinal"));
+        } else {
+          names.add(typed(element.value, "plural"));
           plurals.push({
             argument: element.value,
             categories: Object.keys(element.options),
@@ -60,15 +93,19 @@ function walk(
         }
         break;
       case TYPE.select:
-        names.add(element.value);
+        names.add(typed(element.value, "select"));
         for (const option of Object.values(element.options)) {
           walk(option.value, names, plurals);
         }
         break;
       default:
-        names.add(element.value);
+        assertNever(element);
     }
   }
+}
+
+function assertNever(element: never): never {
+  throw new Error(`unknown ICU element ${JSON.stringify(element)}`);
 }
 
 function inspect(message: string): InspectedMessage {
@@ -117,17 +154,19 @@ function leaves(
   }
 }
 
-function formatNames(names: Set<string>): string {
+function formatNames(names: Set<TypedArgument>): string {
   const sorted = [...names].sort();
-  return sorted.length === 0
-    ? "(none)"
-    : sorted.map((name) => `{${name}}`).join(", ");
+  return sorted.length === 0 ? "(none)" : sorted.join(", ");
 }
 
-function pluralCategoryIssues(path: string, plural: PluralUse): CatalogDrift[] {
+function pluralCategoryIssues(
+  path: string,
+  locale: string,
+  plural: PluralUse,
+): CatalogDrift[] {
   const issues: CatalogDrift[] = [];
-  const allowed = new Set(ptBrPluralCategories());
-  const missing = REQUIRED_PT_BR_PLURAL_CATEGORIES.filter(
+  const allowed = new Set(pluralCategories(locale));
+  const missing = REQUIRED_PLURAL_CATEGORIES.filter(
     (category) => !plural.categories.includes(category),
   );
   const invalid = plural.categories.filter(
@@ -138,24 +177,25 @@ function pluralCategoryIssues(path: string, plural: PluralUse): CatalogDrift[] {
     issues.push({
       path,
       kind: "plural",
-      detail: `plural {${plural.argument}} is missing ${missing.join(", ")}`,
+      detail: `${locale} plural {${plural.argument}} is missing ${missing.join(", ")}`,
     });
   }
   if (invalid.length > 0) {
     issues.push({
       path,
       kind: "plural",
-      detail: `plural {${plural.argument}} uses invalid categor${invalid.length === 1 ? "y" : "ies"} ${invalid.join(", ")}`,
+      detail: `${locale} plural {${plural.argument}} uses invalid categor${invalid.length === 1 ? "y" : "ies"} ${invalid.join(", ")}`,
     });
   }
   return issues;
 }
 
 /**
- * Differences that should fail CI: ICU argument names that do not match, and
- * pt-BR cardinal plurals that omit `one` or `other`, or use a category
- * `Intl.PluralRules("pt-BR")` does not list. `many` is allowed and not required.
- * Exact selectors such as `=0` are allowed.
+ * Differences that should fail CI: ICU arguments whose name or element type
+ * do not match (`{x}` and `{x, number}` differ), and cardinal plurals, in
+ * either locale, that omit `one` or `other` or use a category
+ * `Intl.PluralRules(locale)` does not list. Optional categories such as
+ * pt-BR's `many` are allowed. Exact selectors such as `=0` are allowed.
  */
 export function catalogDrift(
   english: unknown,
@@ -181,10 +221,10 @@ export function catalogDrift(
     const englishMessageInfo = inspect(englishMessage);
     const portugueseMessageInfo = inspect(portugueseMessage);
     if (englishMessageInfo.error) {
-      issues.push({ path, ...englishMessageInfo.error });
+      issues.push(located(path, "en", englishMessageInfo.error));
     }
     if (portugueseMessageInfo.error) {
-      issues.push({ path, ...portugueseMessageInfo.error });
+      issues.push(located(path, "pt-BR", portugueseMessageInfo.error));
     }
     if (englishMessageInfo.error || portugueseMessageInfo.error) {
       continue;
@@ -201,10 +241,21 @@ export function catalogDrift(
       });
     }
 
+    for (const plural of englishMessageInfo.plurals) {
+      issues.push(...pluralCategoryIssues(path, "en", plural));
+    }
     for (const plural of portugueseMessageInfo.plurals) {
-      issues.push(...pluralCategoryIssues(path, plural));
+      issues.push(...pluralCategoryIssues(path, "pt-BR", plural));
     }
   }
 
   return issues;
+}
+
+function located(
+  path: string,
+  locale: string,
+  error: NonNullable<InspectedMessage["error"]>,
+): CatalogDrift {
+  return { path, kind: error.kind, detail: `${locale} ${error.detail}` };
 }
