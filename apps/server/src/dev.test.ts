@@ -34,6 +34,7 @@ describe("withDevNodeEnv", () => {
       corsOrigins: [],
       databaseUrl,
       databasePoolMax: 10,
+      auth: null,
     });
   });
 });

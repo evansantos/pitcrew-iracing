@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, asc, desc, eq, isNull } from "drizzle-orm";
 import type { AppDatabase } from "./client.js";
 import {
   incidents,
@@ -16,6 +16,53 @@ export async function createUser(db: AppDatabase, clerkSubject: string) {
   const [user] = await db.insert(users).values({ clerkSubject }).returning();
   if (user === undefined) {
     throw new Error("failed to create user");
+  }
+  return user;
+}
+
+/**
+ * The internal user for a Clerk subject, created on first sign-in. Safe when
+ * two first requests race: the unique subject makes one insert a no-op.
+ */
+export async function findOrCreateUserBySubject(
+  db: AppDatabase,
+  clerkSubject: string,
+) {
+  const existing = await findUserBySubject(db, clerkSubject);
+  if (existing !== null) {
+    return existing;
+  }
+  await db
+    .insert(users)
+    .values({ clerkSubject })
+    .onConflictDoNothing({ target: users.clerkSubject });
+  const created = await findUserBySubject(db, clerkSubject);
+  if (created === null) {
+    throw new Error("failed to create user");
+  }
+  return created;
+}
+
+async function findUserBySubject(db: AppDatabase, clerkSubject: string) {
+  const [user] = await db
+    .select()
+    .from(users)
+    .where(eq(users.clerkSubject, clerkSubject));
+  return user ?? null;
+}
+
+export async function updateUserPreferences(
+  db: AppDatabase,
+  userId: string,
+  preferences: Partial<Pick<typeof users.$inferInsert, "locale" | "units">>,
+) {
+  const [user] = await db
+    .update(users)
+    .set(preferences)
+    .where(eq(users.id, userId))
+    .returning();
+  if (user === undefined) {
+    throw new Error("user not found");
   }
   return user;
 }
@@ -214,6 +261,7 @@ export async function findShareLinkByToken(db: AppDatabase, token: string) {
   return link ?? null;
 }
 
+/** Newest first. */
 export async function listSessionsForOwner(
   db: AppDatabase,
   ownerUserId: string,
@@ -221,7 +269,27 @@ export async function listSessionsForOwner(
   return db
     .select()
     .from(sessions)
-    .where(eq(sessions.ownerUserId, ownerUserId));
+    .where(eq(sessions.ownerUserId, ownerUserId))
+    .orderBy(desc(sessions.startedAt), desc(sessions.id));
+}
+
+/**
+ * Deletes the session and, by cascade, its laps, stints, pit stops,
+ * incidents and share links. Returns false when the caller does not own it.
+ * The recording object in storage is not touched here (EVA-25).
+ */
+export async function deleteSessionForOwner(
+  db: AppDatabase,
+  ownerUserId: string,
+  sessionId: string,
+): Promise<boolean> {
+  const deleted = await db
+    .delete(sessions)
+    .where(
+      and(eq(sessions.ownerUserId, ownerUserId), eq(sessions.id, sessionId)),
+    )
+    .returning({ id: sessions.id });
+  return deleted.length > 0;
 }
 
 export async function getSessionForOwner(
@@ -248,7 +316,8 @@ export async function listLapsForOwner(
     .from(laps)
     .where(
       and(eq(laps.ownerUserId, ownerUserId), eq(laps.sessionId, sessionId)),
-    );
+    )
+    .orderBy(asc(laps.lapNumber));
 }
 
 export async function getRecordingForOwner(
