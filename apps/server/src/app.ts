@@ -3,6 +3,7 @@ import type { IncomingMessage } from "node:http";
 import type { Writable } from "node:stream";
 import cors from "@fastify/cors";
 import rateLimit from "@fastify/rate-limit";
+import websocket from "@fastify/websocket";
 import Fastify, { type FastifyInstance, type FastifyReply } from "fastify";
 import {
   serializerCompiler,
@@ -22,6 +23,7 @@ import {
 } from "./auth.js";
 import { ConfigError, type ServerConfig } from "./config.js";
 import { type AppDatabase, openDatabase } from "./db/client.js";
+import { IngestGateway, type IngestLimits } from "./ingest.js";
 import { DEFAULT_RELAY_PAIR_RATE_LIMIT, registerRelay } from "./relay.js";
 
 const REQUEST_ID = /^[A-Za-z0-9._-]{1,200}$/;
@@ -50,6 +52,9 @@ export interface BuildServerOptions {
   verifier?: AuthVerifier;
   apiRateLimit?: ApiRateLimit;
   relayPairRateLimit?: ApiRateLimit;
+  /** Defaults to a gateway with DEFAULT_INGEST_LIMITS. */
+  ingestGateway?: IngestGateway;
+  ingestLimits?: IngestLimits;
 }
 
 export async function buildServer(
@@ -160,12 +165,39 @@ export async function buildServer(
     });
   }
 
+  const gateway =
+    options.ingestGateway ?? new IngestGateway(options.ingestLimits);
+  await app.register(websocket, {
+    options: { maxPayload: gateway.limits.maxMessageBytes },
+    errorHandler(error, socket, request) {
+      // Socket errors are the client's doing, such as an oversized message.
+      request.log.info({ err: error }, "websocket error");
+      socket.terminate();
+    },
+    preClose(done) {
+      gateway.closeAll();
+      for (const client of this.websocketServer.clients) {
+        client.close(1001, "server shutting down");
+      }
+      this.websocketServer.close();
+      done();
+    },
+  });
+
   const apiRateLimit = options.apiRateLimit ?? DEFAULT_API_RATE_LIMIT;
-  await registerApi(app, { db: database, verifier, rateLimit: apiRateLimit });
+  await registerApi(app, {
+    db: database,
+    verifier,
+    rateLimit: apiRateLimit,
+    onRelayDeviceRevoked: (deviceId) => {
+      gateway.disconnectDevice(deviceId);
+    },
+  });
   await registerRelay(app, {
     db: database,
     rateLimit: apiRateLimit,
     pairRateLimit: options.relayPairRateLimit ?? DEFAULT_RELAY_PAIR_RATE_LIMIT,
+    gateway,
   });
 
   app.get("/healthz", { schema: noInputSchema }, async () => {

@@ -18,6 +18,7 @@
   "dependencies": {
     "@fastify/cors": "^11.4.3",
     "@fastify/rate-limit": "^11.3.0",
+    "@fastify/websocket": "^11.3.8",
     "@pitcrew/core": "workspace:*",
     "@pitcrew/protocol": "workspace:*",
     "drizzle-orm": "^0.45.4",
@@ -30,6 +31,7 @@
   "devDependencies": {
     "@testcontainers/postgresql": "^12.2.2",
     "@types/node": "^24.10.1",
+    "@types/ws": "^8.18.2",
     "drizzle-kit": "^0.31.11",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
