@@ -5,8 +5,7 @@
     "kicker": "PitCrew",
     "title": "v2",
     "summary": "Companheiro não comercial para iRacing. A primeira fatia jogável é um stint de GT3 gravado, uma recomendação de combustível e um cartão somente leitura no painel.",
-    "noticeLink": "Aviso de afiliação",
-    "disclaimer": "Não afiliado à iRacing. iRacing é uma marca da iRacing.com Motorsport Simulations."
+    "noticeLink": "Aviso de afiliação"
   },
   "language": {
     "label": "Idioma",
@@ -26,5 +25,30 @@
     "pressure": "Pressão",
     "lap": "Tempo de volta",
     "when": "Horário da sessão"
+  },
+  "nav": {
+    "label": "Principal",
+    "home": "Início",
+    "sessions": "Sessões"
+  },
+  "auth": {
+    "signIn": "Entrar",
+    "signUp": "Criar conta",
+    "notConfigured": "O login ainda não está configurado neste servidor."
+  },
+  "sessions": {
+    "metaTitle": "Sessões · PitCrew",
+    "title": "Suas sessões",
+    "empty": "Nenhuma sessão ainda. Pareie o relay no computador e dirija para vê-las aqui.",
+    "signInRequired": "Entre para ver suas sessões.",
+    "apiUnavailable": "O endereço do servidor do PitCrew não está configurado, então as sessões não carregam.",
+    "loadFailed": "Não foi possível carregar suas sessões. Tente de novo em instantes.",
+    "car": "Carro",
+    "type": "Tipo",
+    "started": "Início",
+    "recording": "Gravação salva"
+  },
+  "footer": {
+    "disclaimer": "O PitCrew não é afiliado nem endossado pela iRacing.com Motorsport Simulations. iRacing é uma marca da iRacing.com Motorsport Simulations."
   }
 }

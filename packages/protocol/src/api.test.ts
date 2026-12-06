@@ -1,0 +1,45 @@
+import { describe, expect, it } from "vitest";
+import { apiMeSchema, apiSessionListSchema } from "./api.js";
+
+const ID = "6f1c2a8e-3b4d-4e5f-8a9b-0c1d2e3f4a5b";
+
+describe("API response schemas", () => {
+  it("accept the server's shapes", () => {
+    expect(
+      apiMeSchema.parse({
+        id: ID,
+        locale: "pt-BR",
+        units: null,
+        createdAt: "2026-12-06T00:00:00.000Z",
+      }).locale,
+    ).toBe("pt-BR");
+    expect(
+      apiSessionListSchema.parse({
+        sessions: [
+          {
+            id: ID,
+            relayDeviceId: null,
+            trackName: "Spa",
+            carName: "GT3",
+            sessionType: "race",
+            startedAt: "2026-12-06T00:00:00.000Z",
+            endedAt: null,
+            hasRecording: true,
+            createdAt: "2026-12-06T00:00:00.000Z",
+          },
+        ],
+      }).sessions,
+    ).toHaveLength(1);
+  });
+
+  it("refuse an unknown locale", () => {
+    expect(
+      apiMeSchema.safeParse({
+        id: ID,
+        locale: "fr",
+        units: null,
+        createdAt: "2026-12-06T00:00:00.000Z",
+      }).success,
+    ).toBe(false);
+  });
+});

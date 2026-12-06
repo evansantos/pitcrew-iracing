@@ -1,0 +1,124 @@
+import { describe, expect, it } from "vitest";
+import { ApiError, ApiUnavailableError, createApiClient } from "./api";
+
+const ID = "6f1c2a8e-3b4d-4e5f-8a9b-0c1d2e3f4a5b";
+
+function fakeFetch(respond: (url: string, init: RequestInit) => Response): {
+  fetch: typeof fetch;
+  calls: { url: string; init: RequestInit }[];
+} {
+  const calls: { url: string; init: RequestInit }[] = [];
+  return {
+    calls,
+    fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      calls.push({ url, init: init ?? {} });
+      return respond(url, init ?? {});
+    }) as typeof fetch,
+  };
+}
+
+function json(status: number, body: unknown, headers: HeadersInit = {}) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json", ...headers },
+  });
+}
+
+describe("createApiClient", () => {
+  it("sends the session token and parses the response", async () => {
+    const { fetch, calls } = fakeFetch(() =>
+      json(200, {
+        id: ID,
+        locale: null,
+        units: "imperial",
+        createdAt: "2026-12-06T00:00:00.000Z",
+      }),
+    );
+    const api = createApiClient({
+      baseUrl: "https://api.pit.example",
+      getToken: async () => "session-token",
+      fetch,
+    });
+    expect((await api.me()).units).toBe("imperial");
+    expect(calls[0]?.url).toBe("https://api.pit.example/api/me");
+    expect(calls[0]?.init.headers).toMatchObject({
+      authorization: "Bearer session-token",
+    });
+    expect(calls[0]?.init.cache).toBe("no-store");
+    expect(calls[0]?.init.redirect).toBe("error");
+  });
+
+  it("sends no Authorization header when signed out", async () => {
+    const { fetch, calls } = fakeFetch(() =>
+      json(401, { error: "request_error", requestId: "req-1" }),
+    );
+    const api = createApiClient({
+      baseUrl: "https://api.pit.example",
+      getToken: async () => null,
+      fetch,
+    });
+    await expect(api.sessions()).rejects.toMatchObject({
+      name: "ApiError",
+      status: 401,
+      requestId: "req-1",
+    });
+    expect(calls[0]?.init.headers).not.toHaveProperty("authorization");
+  });
+
+  it("falls back to the request id header when the error body is not JSON", async () => {
+    const { fetch } = fakeFetch(
+      () =>
+        new Response("bad gateway", {
+          status: 502,
+          headers: { "x-request-id": "req-2" },
+        }),
+    );
+    const api = createApiClient({
+      baseUrl: "https://api.pit.example",
+      getToken: async () => null,
+      fetch,
+    });
+    const error = await api.me().catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error).toMatchObject({ status: 502, requestId: "req-2" });
+  });
+
+  it("refuses a response that does not match the shared schema", async () => {
+    const { fetch } = fakeFetch(() => json(200, { sessions: [{ id: ID }] }));
+    const api = createApiClient({
+      baseUrl: "https://api.pit.example",
+      getToken: async () => "t",
+      fetch,
+    });
+    await expect(api.sessions()).rejects.toThrow();
+  });
+
+  it("encodes path ids and sends DELETE without a body", async () => {
+    const { fetch, calls } = fakeFetch(
+      () => new Response(null, { status: 204 }),
+    );
+    const api = createApiClient({
+      baseUrl: "https://api.pit.example",
+      getToken: async () => "t",
+      fetch,
+    });
+    await api.revokeRelayDevice("a/b");
+    expect(calls[0]?.url).toBe(
+      "https://api.pit.example/api/relay/devices/a%2Fb",
+    );
+    expect(calls[0]?.init.method).toBe("DELETE");
+    expect(calls[0]?.init.body).toBeUndefined();
+  });
+
+  it("sends nothing when the API URL is not configured", async () => {
+    const { fetch, calls } = fakeFetch(() => json(200, {}));
+    const api = createApiClient({
+      baseUrl: null,
+      getToken: async () => "t",
+      fetch,
+    });
+    await expect(api.me()).rejects.toBeInstanceOf(ApiUnavailableError);
+    expect(calls).toHaveLength(0);
+  });
+});

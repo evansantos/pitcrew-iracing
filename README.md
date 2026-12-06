@@ -35,4 +35,10 @@ pnpm dev
 
 The server reads the process environment only (it does not load a `.env` file). `.env.example` lists the variables. Production startup (`pnpm --filter @pitcrew/server start`, and the container) requires `NODE_ENV`. `pnpm dev` runs a small TypeScript entry that sets `NODE_ENV=development` only when it is unset. Host, port, log level, and CORS stay on the Zod defaults. Turbo passes `NODE_ENV`, `HOST`, `PORT`, `LOG_LEVEL`, and `CORS_ORIGINS` through to that dev task when they are already set.
 
+### Web sign-in
+
+The web app signs users in with Clerk. Copy `apps/web/.env.example` to `apps/web/.env.local` and set `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` and `CLERK_SECRET_KEY`. Without them the app still builds and serves its public pages, and the header says sign-in isn't set up. `NEXT_PUBLIC_API_URL` points the app at the server (default `http://localhost:3001` outside production; a production build must set it). Every API and socket URL comes from `apps/web/lib/env.ts`.
+
+For the server to accept the web app's tokens, set the server's `AUTH_ISSUER` to the same Clerk instance and `AUTH_AUTHORIZED_PARTIES` to the web origin (for example `http://localhost:3000`). `/sessions` needs a signed-in user and sends a signed-out visitor to `/<locale>/sign-in`. Clerk's own sign-in screens are in English for now.
+
 Biome is the only linter and formatter. `pnpm lint` is `biome check`.

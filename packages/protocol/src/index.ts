@@ -11,6 +11,25 @@
  * are null unless `consent` is true. Member ids are not on the wire.
  */
 
+export type {
+  ApiErrorBody,
+  ApiLap,
+  ApiMe,
+  ApiPairingCode,
+  ApiRelayDevice,
+  ApiSession,
+} from "./api.js";
+export {
+  apiErrorSchema,
+  apiLapListSchema,
+  apiLapSchema,
+  apiMeSchema,
+  apiPairingCodeSchema,
+  apiRelayDeviceListSchema,
+  apiRelayDeviceSchema,
+  apiSessionListSchema,
+  apiSessionSchema,
+} from "./api.js";
 export type { CarIdxArrays } from "./car-idx.js";
 export { carIdxLengthMismatch } from "./car-idx.js";
 export type { ProtocolErrorMessage } from "./error.js";

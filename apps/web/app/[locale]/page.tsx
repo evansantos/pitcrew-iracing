@@ -6,7 +6,6 @@ import {
   setRequestLocale,
 } from "next-intl/server";
 import { buttonVariants } from "@/components/ui/button";
-import { Link } from "@/i18n/navigation";
 import { routing } from "@/i18n/routing";
 import { formatLapTime } from "@/lib/format";
 import { readUnitSystem } from "@/lib/preferences";
@@ -37,7 +36,6 @@ export default async function HomePage({
 
   setRequestLocale(locale);
   const t = await getTranslations("home");
-  const language = await getTranslations("language");
   const unitsLabel = await getTranslations("units");
   const sample = await getTranslations("sample");
   const format = await getFormatter();
@@ -52,7 +50,7 @@ export default async function HomePage({
     `${label}: ${format.number(value, { maximumFractionDigits: 1 })} ${unit}`;
 
   return (
-    <main className="mx-auto flex min-h-svh max-w-2xl flex-col justify-center gap-6 px-6 py-16">
+    <main className="mx-auto flex max-w-2xl flex-col justify-center gap-6 px-6 py-16">
       <p className="text-sm text-muted-foreground">{t("kicker")}</p>
       <h1 className="text-3xl font-semibold tracking-tight">{t("title")}</h1>
       <p className="text-base leading-7">{t("summary")}</p>
@@ -62,15 +60,6 @@ export default async function HomePage({
       >
         {t("noticeLink")}
       </a>
-
-      <nav aria-label={language("label")} className="flex gap-3 text-sm">
-        <Link href="/" locale="en">
-          {language("en")}
-        </Link>
-        <Link href="/" locale="pt-BR">
-          {language("pt-BR")}
-        </Link>
-      </nav>
 
       <form
         action={setUnitSystem}
@@ -123,10 +112,6 @@ export default async function HomePage({
           })}
         </p>
       </section>
-
-      <footer id="notice" className="text-sm text-muted-foreground">
-        {t("disclaimer")}
-      </footer>
     </main>
   );
 }

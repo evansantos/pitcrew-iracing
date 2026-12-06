@@ -1,3 +1,4 @@
+import { ClerkProvider } from "@clerk/nextjs";
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { hasLocale, NextIntlClientProvider } from "next-intl";
@@ -7,7 +8,11 @@ import {
   setRequestLocale,
 } from "next-intl/server";
 import type { ReactNode } from "react";
+import { SiteFooter } from "@/components/site-footer";
+import { SiteHeader } from "@/components/site-header";
 import { routing } from "@/i18n/routing";
+import { signInPath, signUpPath } from "@/lib/auth-routes";
+import { webEnv } from "@/lib/env";
 
 export function generateStaticParams() {
   return routing.locales.map((locale) => ({ locale }));
@@ -42,9 +47,26 @@ export default async function LocaleLayout({
   setRequestLocale(locale);
   const messages = await getMessages();
 
-  return (
+  const page = (
     <NextIntlClientProvider messages={messages}>
-      {children}
+      <div className="flex min-h-svh flex-col">
+        <SiteHeader />
+        <div className="flex-1">{children}</div>
+        <SiteFooter />
+      </div>
     </NextIntlClientProvider>
+  );
+
+  if (!webEnv.clerkEnabled) {
+    return page;
+  }
+  return (
+    <ClerkProvider
+      signInUrl={signInPath(locale)}
+      signUpUrl={signUpPath(locale)}
+      afterSignOutUrl={`/${locale}`}
+    >
+      {page}
+    </ClerkProvider>
   );
 }
