@@ -96,11 +96,22 @@ A request sends the Clerk session token as `Authorization: Bearer <token>`. On f
 | `DELETE /api/sessions/:id`      | Delete it with its laps, stints, pit stops, incidents and share links |
 | `POST /api/relay/pairing-codes` | A one-time code for pairing a relay, valid 10 minutes                 |
 | `GET /api/relay/devices`        | Your paired relays, newest first                                      |
-| `DELETE /api/relay/devices/:id` | Revoke a relay so its token stops working                             |
+| `DELETE /api/relay/devices/:id` | Revoke a relay so its token stops working and its socket closes       |
 
 ### Relay pairing
 
 The desktop relay pairs once with a code from the web app: the user creates a code (shown as `XXXX-XXXX`), types it into the relay, and the relay sends `POST /relay/pair` with `{ "code", "label" }`. The server answers with a device token (`pcr_…`) that the relay keeps and sends as `Authorization: Bearer <token>` from then on; `GET /relay/me` checks it. The server stores only hashes of codes and tokens. A code works once, and unknown, used and expired codes all answer 400. `POST /relay/pair` needs no sign-in, so it is limited to 10 tries a minute per client IP. A relay token only works on relay routes and only reaches its own user's sessions; revoking the device ends it.
+
+### Relay telemetry
+
+With its token, the relay creates a session with `POST /relay/sessions` (`{ "trackName", "carName", "sessionType", "startedAt" }`) and gets back a `sessionId`. It then opens a WebSocket to `GET /relay/ingest?sessionId=<id>` with the same `Authorization` header and sends one JSON wire message per frame: `relay.raw_frame` or `session.info`, each naming that session.
+
+- The token decides the owner and the session. A session of another user answers 404 before the upgrade, and a message that names another session closes the socket (1008).
+- Every message is checked against `@pitcrew/protocol` before anything else sees it. Bad JSON, binary, invalid, repeated or out-of-order messages are dropped and counted; the socket stays open. An old protocol version gets an `error` message with `upgrade_required`, then the socket closes.
+- Limits per token: 40 messages a second with a burst of 40 (twice the ADR's provisional 20 Hz), 64 KiB per message (larger closes with 1009), and 4 streams per connection.
+- One live socket per token: a new connection closes the older one (4000), and revoking the device closes it (4001).
+
+The gateway keeps its state in memory, so it serves one server process. Sharing it across instances comes with fan-out (EVA-22) once hosting is chosen (EVA-7).
 
 ### Database tests
 
