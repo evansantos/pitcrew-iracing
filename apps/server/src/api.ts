@@ -33,6 +33,8 @@ export interface ApiDependencies {
   db: AppDatabase;
   verifier: AuthVerifier;
   rateLimit: ApiRateLimit;
+  /** Called after a device is revoked, so its live socket can be closed. */
+  onRelayDeviceRevoked?: (deviceId: string) => void;
 }
 
 /** The caller's internal user row. Its `clerkSubject` never leaves the server. */
@@ -330,6 +332,7 @@ export async function registerApi(
           if (!revoked) {
             throw httpError(404);
           }
+          deps.onRelayDeviceRevoked?.(request.params.id);
           return reply.code(204).send();
         },
       );
