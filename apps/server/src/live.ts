@@ -1,11 +1,13 @@
 import { randomBytes } from "node:crypto";
-import type {
-  DomainSnapshotMessage,
-  IncidentEventMessage,
-  LapEventMessage,
-  PitEventMessage,
-  SessionInfoMessage,
-  StrategyMessage,
+import {
+  CURRENT_PROTOCOL_VERSION,
+  type DomainSnapshotMessage,
+  type IncidentEventMessage,
+  type LapEventMessage,
+  type PitEventMessage,
+  type SessionInfoMessage,
+  type SessionViewersMessage,
+  type StrategyMessage,
 } from "@pitcrew/protocol";
 import type { FastifyBaseLogger } from "fastify";
 
@@ -16,7 +18,8 @@ export type LiveMessage =
   | StrategyMessage
   | PitEventMessage
   | IncidentEventMessage
-  | LapEventMessage;
+  | LapEventMessage
+  | SessionViewersMessage;
 
 type LatestType =
   | "session.info"
@@ -45,7 +48,10 @@ export const LIVE_SEND_HZ_RANGE = { min: 10, max: 20 } as const;
 export interface LiveLimits {
   /** Snapshot and strategy sends per second per session, within LIVE_SEND_HZ_RANGE. */
   sendHz: number;
+  /** Owner tabs per session. Spectators are capped per link and per owner. */
   maxViewersPerSession: number;
+  /** Spectators across all of one owner's share links. */
+  maxSpectatorsPerOwner: number;
   /** Above this, a viewer skips latest-wins updates until it drains. */
   softBufferedBytes: number;
   /** Above this, a viewer is too slow to keep and is closed. */
@@ -57,6 +63,7 @@ export interface LiveLimits {
 export const DEFAULT_LIVE_LIMITS: LiveLimits = {
   sendHz: 15,
   maxViewersPerSession: 8,
+  maxSpectatorsPerOwner: 50,
   softBufferedBytes: 256 * 1024,
   hardBufferedBytes: 4 * 1024 * 1024,
   idleSessionMs: 15 * 60_000,
@@ -66,6 +73,8 @@ export const LIVE_CLOSE = {
   goingAway: 1001,
   tryAgainLater: 1013,
   sessionEnded: 4004,
+  shareRevoked: 4005,
+  shareExpired: 4006,
 } as const;
 
 /** The stream a viewer's messages arrive on. `seq` counts from 0 per connection. */
@@ -82,9 +91,20 @@ export interface LiveSocket {
   on(event: "close", listener: () => void): unknown;
 }
 
+/** A spectator's share link, as checked when their ticket was issued. */
+export interface ShareGrant {
+  id: string;
+  maxViewers: number;
+  /** When the link stops working, in milliseconds since the epoch. */
+  expiresAt: number;
+}
+
 export interface LiveGrant {
+  /** The session owner's user id. Spectators have no account, so it is the owner's for them too. */
   userId: string;
   sessionId: string;
+  /** Set when the viewer is a spectator who joined through a share link. */
+  shareLink?: ShareGrant;
 }
 
 export interface LiveMetrics {
@@ -101,6 +121,9 @@ export interface LiveMetrics {
 interface Viewer {
   socket: LiveSocket;
   userId: string;
+  sessionId: string;
+  /** The share link a spectator joined through, or null for the owner. */
+  shareLinkId: string | null;
   seq: number;
   /** Source stream and seq of the last latest-wins message sent, per type. */
   delivered: Map<LatestType, string>;
@@ -114,6 +137,13 @@ interface SessionState {
   timers: Map<LatestType, ReturnType<typeof setTimeout>>;
   viewers: Set<Viewer>;
   touchedAt: number;
+}
+
+interface LinkState {
+  userId: string;
+  viewers: Set<Viewer>;
+  /** Closes the link's spectators when it expires. */
+  expiry: ReturnType<typeof setTimeout>;
 }
 
 const PRUNE_EVERY_MS = 60_000;
@@ -138,6 +168,7 @@ export class LiveHub {
   private readonly intervalMs: number;
   private readonly now: () => number;
   private readonly sessions = new Map<string, SessionState>();
+  private readonly links = new Map<string, LinkState>();
   private prunedAt: number;
   private readonly counts: Omit<LiveMetrics, "sessions" | "viewers"> = {
     published: 0,
@@ -175,9 +206,14 @@ export class LiveHub {
     return { sessions: this.sessions.size, viewers, ...this.counts };
   }
 
-  /** How many viewers are watching a session right now. */
+  /** How many viewers, owner tabs and spectators, are watching a session right now. */
   viewerCount(sessionId: string): number {
     return this.sessions.get(sessionId)?.viewers.size ?? 0;
+  }
+
+  /** How many spectators are watching through one share link right now. */
+  shareLinkViewerCount(shareLinkId: string): number {
+    return this.links.get(shareLinkId)?.viewers.size ?? 0;
   }
 
   /**
@@ -216,8 +252,12 @@ export class LiveHub {
 
   /**
    * Adds a viewer whose access to the session was already checked, and sends
-   * it the session's latest info, snapshot and strategy. Returns false when
-   * the session already has its maximum number of viewers.
+   * it the session's latest info, snapshot and strategy. Returns false, after
+   * closing the socket, when a cap is reached or the share link has expired.
+   *
+   * The owner's tabs also get `session.viewers` with the spectator counts
+   * whenever a spectator joins or leaves, and on connect while any watch. No
+   * message means nobody is spectating. Spectators never get it.
    */
   attach(
     socket: LiveSocket,
@@ -226,8 +266,13 @@ export class LiveHub {
   ): boolean {
     const now = this.now();
     this.maybePrune(now);
+    const share = grant.shareLink ?? null;
+    if (share !== null && share.expiresAt <= now) {
+      socket.close(LIVE_CLOSE.shareExpired, "share_expired");
+      return false;
+    }
     const state = this.stateFor(grant.sessionId, now);
-    if (state.viewers.size >= this.limits.maxViewersPerSession) {
+    if (!this.hasRoom(state, grant, share)) {
       this.counts.refusedViewers += 1;
       socket.close(LIVE_CLOSE.tryAgainLater, "too_many_viewers");
       return false;
@@ -236,16 +281,25 @@ export class LiveHub {
     const viewer: Viewer = {
       socket,
       userId: grant.userId,
+      sessionId: grant.sessionId,
+      shareLinkId: share?.id ?? null,
       seq: 0,
       delivered: new Map(),
     };
     state.viewers.add(viewer);
-    log.info({ sessionId: grant.sessionId }, "live viewer connected");
+    if (share !== null) {
+      this.linkFor(share, grant.userId, now).viewers.add(viewer);
+    }
+    const role = share === null ? "owner" : "spectator";
+    log.info({ sessionId: grant.sessionId, role }, "live viewer connected");
 
     socket.on("close", () => {
-      state.viewers.delete(viewer);
-      state.touchedAt = this.now();
-      log.info({ sessionId: grant.sessionId }, "live viewer disconnected");
+      if (this.drop(viewer)) {
+        log.info(
+          { sessionId: grant.sessionId, role },
+          "live viewer disconnected",
+        );
+      }
     });
 
     for (const type of LATEST_TYPES) {
@@ -254,7 +308,20 @@ export class LiveHub {
         this.deliver(viewer, latest, type);
       }
     }
+    if (share === null) {
+      const watching = this.viewersMessage(grant.sessionId, state);
+      if (watching.payload.spectators > 0) {
+        this.deliver(viewer, watching, null);
+      }
+    } else {
+      this.notifyOwners(grant.sessionId, state);
+    }
     return true;
+  }
+
+  /** Closes the spectators of a revoked share link. */
+  disconnectShareLink(shareLinkId: string): void {
+    this.closeLink(shareLinkId, LIVE_CLOSE.shareRevoked, "share_revoked");
   }
 
   /** Closes a session's viewers and forgets it, for example once it is deleted. */
@@ -263,14 +330,14 @@ export class LiveHub {
     if (state === undefined) {
       return;
     }
-    this.sessions.delete(sessionId);
     for (const timer of state.timers.values()) {
       clearTimeout(timer);
     }
-    for (const viewer of state.viewers) {
+    for (const viewer of [...state.viewers]) {
+      this.drop(viewer);
       viewer.socket.close(LIVE_CLOSE.sessionEnded, "session_ended");
     }
-    state.viewers.clear();
+    this.sessions.delete(sessionId);
   }
 
   /** Closes every viewer and drops all state, for shutdown. */
@@ -283,7 +350,126 @@ export class LiveHub {
         viewer.socket.close(LIVE_CLOSE.goingAway, "server shutting down");
       }
     }
+    for (const link of this.links.values()) {
+      clearTimeout(link.expiry);
+    }
+    this.links.clear();
     this.sessions.clear();
+  }
+
+  private hasRoom(
+    state: SessionState,
+    grant: LiveGrant,
+    share: ShareGrant | null,
+  ): boolean {
+    if (share === null) {
+      let owners = 0;
+      for (const viewer of state.viewers) {
+        if (viewer.shareLinkId === null) {
+          owners += 1;
+        }
+      }
+      return owners < this.limits.maxViewersPerSession;
+    }
+    if (this.shareLinkViewerCount(share.id) >= share.maxViewers) {
+      return false;
+    }
+    let ownerSpectators = 0;
+    for (const link of this.links.values()) {
+      if (link.userId === grant.userId) {
+        ownerSpectators += link.viewers.size;
+      }
+    }
+    return ownerSpectators < this.limits.maxSpectatorsPerOwner;
+  }
+
+  private linkFor(share: ShareGrant, userId: string, now: number): LinkState {
+    let link = this.links.get(share.id);
+    if (link === undefined) {
+      const expiry = setTimeout(
+        () =>
+          this.closeLink(share.id, LIVE_CLOSE.shareExpired, "share_expired"),
+        Math.max(0, share.expiresAt - now),
+      );
+      expiry.unref?.();
+      link = { userId, viewers: new Set(), expiry };
+      this.links.set(share.id, link);
+    }
+    return link;
+  }
+
+  private closeLink(shareLinkId: string, code: number, reason: string): void {
+    const link = this.links.get(shareLinkId);
+    if (link === undefined) {
+      return;
+    }
+    for (const viewer of [...link.viewers]) {
+      this.drop(viewer);
+      viewer.socket.close(code, reason);
+    }
+  }
+
+  /**
+   * Forgets a viewer, once. The hub drops a viewer as soon as it closes it,
+   * rather than waiting for the close handshake, so it stops counting at once.
+   */
+  private drop(viewer: Viewer): boolean {
+    const state = this.sessions.get(viewer.sessionId);
+    if (state === undefined || !state.viewers.delete(viewer)) {
+      return false;
+    }
+    state.touchedAt = this.now();
+    if (viewer.shareLinkId !== null) {
+      const link = this.links.get(viewer.shareLinkId);
+      link?.viewers.delete(viewer);
+      if (link !== undefined && link.viewers.size === 0) {
+        clearTimeout(link.expiry);
+        this.links.delete(viewer.shareLinkId);
+      }
+      this.notifyOwners(viewer.sessionId, state);
+    }
+    return true;
+  }
+
+  private viewersMessage(
+    sessionId: string,
+    state: SessionState,
+  ): SessionViewersMessage {
+    const perLink = new Map<string, number>();
+    let spectators = 0;
+    for (const viewer of state.viewers) {
+      if (viewer.shareLinkId !== null) {
+        spectators += 1;
+        perLink.set(
+          viewer.shareLinkId,
+          (perLink.get(viewer.shareLinkId) ?? 0) + 1,
+        );
+      }
+    }
+    return {
+      version: CURRENT_PROTOCOL_VERSION,
+      type: "session.viewers",
+      streamId: LIVE_STREAM_ID,
+      sessionId,
+      seq: 0,
+      sentAt: new Date(this.now()).toISOString(),
+      payload: {
+        spectators,
+        links: [...perLink].map(([shareLinkId, viewers]) => ({
+          shareLinkId,
+          viewers,
+        })),
+      },
+    };
+  }
+
+  private notifyOwners(sessionId: string, state: SessionState): void {
+    const message = this.viewersMessage(sessionId, state);
+    for (const viewer of state.viewers) {
+      if (viewer.shareLinkId === null) {
+        this.deliver(viewer, message, null);
+      }
+    }
   }
 
   private stateFor(sessionId: string, now: number): SessionState {
@@ -346,6 +532,7 @@ export class LiveHub {
     }
     if (socket.bufferedAmount > this.limits.hardBufferedBytes) {
       this.counts.closedSlow += 1;
+      this.drop(viewer);
       socket.close(LIVE_CLOSE.tryAgainLater, "slow_consumer");
       return;
     }
@@ -395,7 +582,7 @@ export const LIVE_TICKET_TTL_MS = 30_000;
 export const LIVE_TICKET = /^plt_[A-Za-z0-9_-]{43}$/;
 
 interface StoredTicket extends LiveGrant {
-  expiresAt: number;
+  ticketExpiresAt: number;
 }
 
 /**
@@ -438,11 +625,7 @@ export class LiveTicketStore {
     }
     const ticket = `plt_${randomBytes(32).toString("base64url")}`;
     const expiresAt = now + this.ttlMs;
-    this.tickets.set(ticket, {
-      userId: grant.userId,
-      sessionId: grant.sessionId,
-      expiresAt,
-    });
+    this.tickets.set(ticket, { ...grant, ticketExpiresAt: expiresAt });
     return { ticket, expiresAt: new Date(expiresAt) };
   }
 
@@ -453,15 +636,16 @@ export class LiveTicketStore {
       return null;
     }
     this.tickets.delete(ticket);
-    if (stored.expiresAt <= this.now()) {
+    if (stored.ticketExpiresAt <= this.now()) {
       return null;
     }
-    return { userId: stored.userId, sessionId: stored.sessionId };
+    const { ticketExpiresAt: _, ...grant } = stored;
+    return grant;
   }
 
   private dropExpired(now: number): void {
     for (const [ticket, stored] of this.tickets) {
-      if (stored.expiresAt <= now) {
+      if (stored.ticketExpiresAt <= now) {
         this.tickets.delete(ticket);
       }
     }

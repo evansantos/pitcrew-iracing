@@ -5,18 +5,29 @@ import { z } from "zod";
 import { type AuthVerifier, bearerToken, InvalidTokenError } from "./auth.js";
 import type { AppDatabase } from "./db/client.js";
 import {
+  countActiveShareLinksForOwner,
   createPairingCode,
+  createShareLink,
   deleteSessionForOwner,
   findOrCreateUserBySubject,
   getSessionForOwner,
   listLapsForOwner,
   listRelayDevicesForOwner,
   listSessionsForOwner,
+  listShareLinksForOwner,
   revokeRelayDeviceForOwner,
+  revokeShareLinkForOwner,
   updateUserPreferences,
 } from "./db/records.js";
-import type { laps, relayDevices, sessions, users } from "./db/schema.js";
+import type {
+  laps,
+  relayDevices,
+  sessions,
+  shareLinks,
+  users,
+} from "./db/schema.js";
 import type { LiveGrant } from "./live.js";
+import { SHARE_LIMITS } from "./share-limits.js";
 
 export interface ApiRateLimit {
   /** Requests per window per client IP. */
@@ -40,6 +51,10 @@ export interface ApiDependencies {
   onSessionDeleted?: (sessionId: string) => void;
   /** Issues a ticket for the live socket. Without it, live tickets answer 404. */
   issueLiveTicket?: (grant: LiveGrant) => { ticket: string; expiresAt: Date };
+  /** Spectators watching through a share link right now. Zero when not given. */
+  shareLinkViewerCount?: (shareLinkId: string) => number;
+  /** Called after a share link is revoked, so its spectators can be closed. */
+  onShareLinkRevoked?: (shareLinkId: string) => void;
 }
 
 /** The caller's internal user row. Its `clerkSubject` never leaves the server. */
@@ -53,6 +68,7 @@ declare module "fastify" {
 
 const sessionParams = z.strictObject({ id: z.uuid() });
 const deviceParams = z.strictObject({ id: z.uuid() });
+const shareLinkParams = z.strictObject({ id: z.uuid() });
 const emptyObject = z.strictObject({});
 
 const preferencesBody = z
@@ -94,6 +110,25 @@ const lapResponse = z.object({
 const liveTicketResponse = z.object({
   ticket: z.string(),
   expiresAt: z.string(),
+});
+
+const createShareLinkBody = z.strictObject({
+  expiresInMinutes: z
+    .number()
+    .int()
+    .min(SHARE_LIMITS.minExpiresInMinutes)
+    .max(SHARE_LIMITS.maxExpiresInMinutes)
+    .optional(),
+  maxViewers: z.number().int().min(1).max(SHARE_LIMITS.maxViewers).optional(),
+});
+
+const shareLinkResponse = z.object({
+  id: z.uuid(),
+  sessionId: z.uuid(),
+  expiresAt: z.string(),
+  maxViewers: z.number().int(),
+  createdAt: z.string(),
+  revokedAt: z.string().nullable(),
 });
 
 const pairingCodeResponse = z.object({
@@ -313,6 +348,119 @@ export async function registerApi(
       );
 
       api.post(
+        "/sessions/:id/share-links",
+        {
+          config,
+          schema: {
+            params: sessionParams,
+            querystring: emptyObject,
+            body: createShareLinkBody.nullable().optional(),
+            response: {
+              201: shareLinkResponse.extend({ code: z.string() }),
+            },
+          },
+        },
+        async (request, reply) => {
+          const ownerUserId = requireUser(request).id;
+          const session = await getSessionForOwner(
+            deps.db,
+            ownerUserId,
+            request.params.id,
+          );
+          if (session === null) {
+            throw httpError(404);
+          }
+          if (
+            session.endedAt !== null ||
+            (await countActiveShareLinksForOwner(deps.db, ownerUserId)) >=
+              SHARE_LIMITS.maxActiveLinksPerOwner
+          ) {
+            throw httpError(409);
+          }
+          const minutes =
+            request.body?.expiresInMinutes ??
+            SHARE_LIMITS.defaultExpiresInMinutes;
+          const link = await createShareLink(deps.db, {
+            ownerUserId,
+            sessionId: session.id,
+            expiresAt: new Date(Date.now() + minutes * 60_000),
+            maxViewers:
+              request.body?.maxViewers ?? SHARE_LIMITS.defaultMaxViewers,
+          });
+          request.log.info({ shareLinkId: link.id }, "share link created");
+          // The code is shown this once. Only its hash is stored.
+          return reply
+            .code(201)
+            .header("cache-control", "no-store")
+            .send({ ...toShareLink(link), code: link.code });
+        },
+      );
+
+      api.get(
+        "/sessions/:id/share-links",
+        {
+          config,
+          schema: {
+            params: sessionParams,
+            querystring: emptyObject,
+            response: {
+              200: z.object({
+                links: z.array(
+                  shareLinkResponse.extend({ viewers: z.number().int() }),
+                ),
+              }),
+            },
+          },
+        },
+        async (request) => {
+          const ownerUserId = requireUser(request).id;
+          const session = await getSessionForOwner(
+            deps.db,
+            ownerUserId,
+            request.params.id,
+          );
+          if (session === null) {
+            throw httpError(404);
+          }
+          const rows = await listShareLinksForOwner(
+            deps.db,
+            ownerUserId,
+            session.id,
+          );
+          return {
+            links: rows.map((link) => ({
+              ...toShareLink(link),
+              viewers: deps.shareLinkViewerCount?.(link.id) ?? 0,
+            })),
+          };
+        },
+      );
+
+      api.delete(
+        "/share-links/:id",
+        {
+          config,
+          schema: {
+            params: shareLinkParams,
+            querystring: emptyObject,
+            body: z.null().optional(),
+          },
+        },
+        async (request, reply) => {
+          const revoked = await revokeShareLinkForOwner(
+            deps.db,
+            requireUser(request).id,
+            request.params.id,
+          );
+          if (revoked === null) {
+            throw httpError(404);
+          }
+          deps.onShareLinkRevoked?.(request.params.id);
+          return reply.code(204).send();
+        },
+      );
+
+      api.post(
         "/relay/pairing-codes",
         {
           config,
@@ -425,6 +573,18 @@ function toLap(lap: typeof laps.$inferSelect) {
     lapTimeSeconds: lap.lapTimeSeconds,
     fuelUsedLiters: lap.fuelUsedLiters,
     isValid: lap.isValid,
+  };
+}
+
+/** Never includes the code's hash. */
+function toShareLink(link: typeof shareLinks.$inferSelect) {
+  return {
+    id: link.id,
+    sessionId: link.sessionId,
+    expiresAt: link.expiresAt.toISOString(),
+    maxViewers: link.maxViewers,
+    createdAt: link.createdAt.toISOString(),
+    revokedAt: link.revokedAt?.toISOString() ?? null,
   };
 }
 

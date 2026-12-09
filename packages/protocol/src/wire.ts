@@ -13,6 +13,7 @@ import {
   inspectProtocolVersion,
   type RejectedVersionDecision,
 } from "./version.js";
+import { sessionViewersMessageSchema } from "./viewers.js";
 
 export const wireMessageSchema = z.discriminatedUnion("type", [
   relayRawFrameMessageSchema,
@@ -22,6 +23,7 @@ export const wireMessageSchema = z.discriminatedUnion("type", [
   pitEventMessageSchema,
   incidentEventMessageSchema,
   lapEventMessageSchema,
+  sessionViewersMessageSchema,
   protocolErrorMessageSchema,
 ]);
 

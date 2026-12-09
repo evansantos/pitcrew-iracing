@@ -71,5 +71,13 @@ export {
   CURRENT_PROTOCOL_VERSION,
   inspectProtocolVersion,
 } from "./version.js";
+export type {
+  SessionViewersMessage,
+  SessionViewersPayload,
+} from "./viewers.js";
+export {
+  sessionViewersMessageSchema,
+  sessionViewersPayloadSchema,
+} from "./viewers.js";
 export type { ParseWireMessageResult, WireMessage } from "./wire.js";
 export { parseWireMessage, wireMessageSchema } from "./wire.js";

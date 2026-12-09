@@ -337,6 +337,162 @@ describe("LiveHub", () => {
     expect(watcher.closedWith).toBeNull();
   });
 
+  describe("spectators", () => {
+    const inAnHour = () => Date.now() + 3_600_000;
+
+    function spectator(
+      live: LiveHub,
+      sessionId: string,
+      link: { id: string; maxViewers?: number; expiresAt?: number },
+      userId = "user-1",
+    ): FakeSocket {
+      const socket = new FakeSocket();
+      live.attach(
+        socket,
+        {
+          userId,
+          sessionId,
+          shareLink: {
+            id: link.id,
+            maxViewers: link.maxViewers ?? 10,
+            expiresAt: link.expiresAt ?? inAnHour(),
+          },
+        },
+        silentLog,
+      );
+      return socket;
+    }
+
+    function viewerCounts(socket: FakeSocket) {
+      return socket.sent
+        .filter((sent) => sent.type === "session.viewers")
+        .map((sent) => sent.payload);
+    }
+
+    it("sends spectators the session but never the viewer counts", () => {
+      const live = hub();
+      live.publish(message("sessionInfo", "session-a", 0));
+      const watcher = spectator(live, "session-a", { id: "link-1" });
+      spectator(live, "session-a", { id: "link-1" });
+      live.publish(message("pitEvent", "session-a", 1));
+
+      expect(watcher.types()).toEqual(["session.info", "event.pit"]);
+    });
+
+    it("tells the owner's tabs how many spectators watch, per link", () => {
+      const live = hub();
+      const owner = viewer(live, "session-a");
+      const first = spectator(live, "session-a", { id: "link-1" });
+      spectator(live, "session-a", { id: "link-2" });
+      spectator(live, "session-a", { id: "link-2" });
+      first.close();
+
+      expect(viewerCounts(owner)).toEqual([
+        { spectators: 1, links: [{ shareLinkId: "link-1", viewers: 1 }] },
+        {
+          spectators: 2,
+          links: [
+            { shareLinkId: "link-1", viewers: 1 },
+            { shareLinkId: "link-2", viewers: 1 },
+          ],
+        },
+        {
+          spectators: 3,
+          links: [
+            { shareLinkId: "link-1", viewers: 1 },
+            { shareLinkId: "link-2", viewers: 2 },
+          ],
+        },
+        { spectators: 2, links: [{ shareLinkId: "link-2", viewers: 2 }] },
+      ]);
+      expect(owner.sent.map((sent) => sent.seq)).toEqual([0, 1, 2, 3]);
+
+      const lateTab = viewer(live, "session-a");
+      expect(viewerCounts(lateTab)).toEqual([
+        { spectators: 2, links: [{ shareLinkId: "link-2", viewers: 2 }] },
+      ]);
+      expect(live.shareLinkViewerCount("link-2")).toBe(2);
+    });
+
+    it("caps spectators per link and per owner, apart from the owner's tabs", () => {
+      const live = hub({ maxViewersPerSession: 1, maxSpectatorsPerOwner: 3 });
+      viewer(live, "session-a");
+      spectator(live, "session-a", { id: "link-1", maxViewers: 2 });
+      spectator(live, "session-a", { id: "link-1", maxViewers: 2 });
+      const overLink = spectator(live, "session-a", {
+        id: "link-1",
+        maxViewers: 2,
+      });
+      spectator(live, "session-b", { id: "link-2" });
+      const overOwner = spectator(live, "session-b", { id: "link-2" });
+      const otherOwner = spectator(
+        live,
+        "session-c",
+        { id: "link-3" },
+        "user-2",
+      );
+
+      expect(overLink.closedWith).toEqual({
+        code: LIVE_CLOSE.tryAgainLater,
+        reason: "too_many_viewers",
+      });
+      expect(overOwner.closedWith?.code).toBe(LIVE_CLOSE.tryAgainLater);
+      expect(otherOwner.closedWith).toBeNull();
+      expect(live.metrics().refusedViewers).toBe(2);
+    });
+
+    it("closes a revoked link's spectators and nobody else", () => {
+      const live = hub();
+      const owner = viewer(live, "session-a");
+      const revoked = spectator(live, "session-a", { id: "link-1" });
+      const kept = spectator(live, "session-a", { id: "link-2" });
+
+      live.disconnectShareLink("link-1");
+
+      expect(revoked.closedWith).toEqual({
+        code: LIVE_CLOSE.shareRevoked,
+        reason: "share_revoked",
+      });
+      expect(kept.closedWith).toBeNull();
+      expect(owner.closedWith).toBeNull();
+      expect(live.shareLinkViewerCount("link-1")).toBe(0);
+      expect(viewerCounts(owner).at(-1)).toEqual({
+        spectators: 1,
+        links: [{ shareLinkId: "link-2", viewers: 1 }],
+      });
+    });
+
+    it("closes spectators when their link expires and refuses an expired link", () => {
+      const live = hub();
+      const expiresAt = Date.now() + 60_000;
+      const watcher = spectator(live, "session-a", { id: "link-1", expiresAt });
+
+      vi.advanceTimersByTime(59_999);
+      expect(watcher.closedWith).toBeNull();
+      vi.advanceTimersByTime(1);
+      expect(watcher.closedWith).toEqual({
+        code: LIVE_CLOSE.shareExpired,
+        reason: "share_expired",
+      });
+
+      const late = spectator(live, "session-a", { id: "link-1", expiresAt });
+      expect(late.closedWith?.code).toBe(LIVE_CLOSE.shareExpired);
+      expect(live.viewerCount("session-a")).toBe(0);
+    });
+
+    it("closes spectators with the owner's tabs when the session ends", () => {
+      const live = hub();
+      const owner = viewer(live, "session-a");
+      const watcher = spectator(live, "session-a", { id: "link-1" });
+
+      live.endSession("session-a");
+
+      expect(watcher.closedWith?.code).toBe(LIVE_CLOSE.sessionEnded);
+      expect(owner.closedWith?.code).toBe(LIVE_CLOSE.sessionEnded);
+      expect(live.shareLinkViewerCount("link-1")).toBe(0);
+    });
+  });
+
   it("only accepts a send rate within the ADR's 10 to 20 Hz", () => {
     expect(() => hub({ sendHz: 9 })).toThrow(RangeError);
     expect(() => hub({ sendHz: 21 })).toThrow(RangeError);
@@ -353,6 +509,16 @@ describe("LiveTicketStore", () => {
     const { ticket, expiresAt } = store.issue(grant);
     expect(ticket).toMatch(LIVE_TICKET);
     expect(expiresAt.getTime()).toBeGreaterThan(Date.now());
+  });
+
+  it("keeps a spectator's share link on the ticket", () => {
+    const store = new LiveTicketStore();
+    const spectatorGrant = {
+      ...grant,
+      shareLink: { id: "link-1", maxViewers: 5, expiresAt: 123 },
+    };
+    const { ticket } = store.issue(spectatorGrant);
+    expect(store.redeem(ticket)).toEqual(spectatorGrant);
   });
 
   it("redeems a ticket once", () => {

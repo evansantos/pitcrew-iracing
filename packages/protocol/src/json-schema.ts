@@ -9,6 +9,7 @@ import { relayRawFrameMessageSchema } from "./raw-frame.js";
 import { sessionInfoMessageSchema } from "./session-info.js";
 import { domainSnapshotMessageSchema } from "./snapshot.js";
 import { strategyMessageSchema } from "./strategy.js";
+import { sessionViewersMessageSchema } from "./viewers.js";
 import { wireMessageSchema } from "./wire.js";
 
 export const protocolJsonSchemas = {
@@ -20,5 +21,6 @@ export const protocolJsonSchemas = {
   pitEvent: z.toJSONSchema(pitEventMessageSchema),
   incidentEvent: z.toJSONSchema(incidentEventMessageSchema),
   lapEvent: z.toJSONSchema(lapEventMessageSchema),
+  sessionViewers: z.toJSONSchema(sessionViewersMessageSchema),
   error: z.toJSONSchema(protocolErrorMessageSchema),
 } as const;

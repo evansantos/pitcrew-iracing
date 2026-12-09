@@ -3,7 +3,7 @@ import type { ZodTypeProvider } from "fastify-type-provider-zod";
 import { z } from "zod";
 import { type ApiRateLimit, httpError } from "./api.js";
 import type { AppDatabase } from "./db/client.js";
-import { getSessionForOwner } from "./db/records.js";
+import { findActiveShareLinkById, getSessionForOwner } from "./db/records.js";
 import {
   LIVE_TICKET,
   type LiveGrant,
@@ -32,9 +32,10 @@ const liveQuery = z.strictObject({ ticket: z.string().regex(LIVE_TICKET) });
 /**
  * `GET /live?ticket=…` is the web app's socket for one live session (EVA-22).
  * The ticket comes from `POST /api/sessions/:id/live-ticket`, which checks the
- * caller owns the session. It works once, within 30 seconds, and only for the
- * session it was issued for. Ownership is checked again on connect, so a
- * session deleted in between is refused.
+ * caller owns the session, or from `POST /share/live-ticket`, which checks a
+ * share code (EVA-26). It works once, within 30 seconds, and only for the
+ * session it was issued for. Access is checked again on connect, so a session
+ * deleted, or a link revoked, in between is refused.
  */
 export async function registerLive(
   app: FastifyInstance,
@@ -67,15 +68,36 @@ export async function registerLive(
           if (grant === null) {
             throw httpError(401);
           }
-          const session = await getSessionForOwner(
+          if (grant.shareLink === undefined) {
+            const session = await getSessionForOwner(
+              deps.db,
+              grant.userId,
+              grant.sessionId,
+            );
+            if (session === null) {
+              throw httpError(404);
+            }
+            request.liveGrant = grant;
+            return;
+          }
+          // A spectator: the link may have been revoked, or the session
+          // ended, since the ticket was issued.
+          const link = await findActiveShareLinkById(
             deps.db,
-            grant.userId,
-            grant.sessionId,
+            grant.shareLink.id,
           );
-          if (session === null) {
+          if (link === null || link.sessionId !== grant.sessionId) {
             throw httpError(404);
           }
-          request.liveGrant = grant;
+          request.liveGrant = {
+            userId: link.ownerUserId,
+            sessionId: link.sessionId,
+            shareLink: {
+              id: link.id,
+              maxViewers: link.maxViewers,
+              expiresAt: link.expiresAt.getTime(),
+            },
+          };
         },
       },
       (socket, request) => {

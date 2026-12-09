@@ -27,6 +27,7 @@ import { IngestGateway, type IngestLimits } from "./ingest.js";
 import { LiveHub, LiveTicketStore } from "./live.js";
 import { registerLive } from "./live-socket.js";
 import { DEFAULT_RELAY_PAIR_RATE_LIMIT, registerRelay } from "./relay.js";
+import { DEFAULT_SHARE_JOIN_RATE_LIMIT, registerShare } from "./share.js";
 
 const REQUEST_ID = /^[A-Za-z0-9._-]{1,200}$/;
 
@@ -54,6 +55,7 @@ export interface BuildServerOptions {
   verifier?: AuthVerifier;
   apiRateLimit?: ApiRateLimit;
   relayPairRateLimit?: ApiRateLimit;
+  shareJoinRateLimit?: ApiRateLimit;
   /** Defaults to a gateway with DEFAULT_INGEST_LIMITS. */
   ingestGateway?: IngestGateway;
   ingestLimits?: IngestLimits;
@@ -210,6 +212,16 @@ export async function buildServer(
     onSessionDeleted: (sessionId) => {
       hub.endSession(sessionId);
     },
+    issueLiveTicket: (grant) => liveTickets.issue(grant),
+    shareLinkViewerCount: (shareLinkId) =>
+      hub.shareLinkViewerCount(shareLinkId),
+    onShareLinkRevoked: (shareLinkId) => {
+      hub.disconnectShareLink(shareLinkId);
+    },
+  });
+  await registerShare(app, {
+    db: database,
+    joinRateLimit: options.shareJoinRateLimit ?? DEFAULT_SHARE_JOIN_RATE_LIMIT,
     issueLiveTicket: (grant) => liveTickets.issue(grant),
   });
   await registerRelay(app, {
