@@ -22,6 +22,13 @@
       "when": 1796517486540,
       "tag": "0002_relay_pairing",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1796825687470,
+      "tag": "0003_share_link_limits",
+      "breakpoints": true
     }
   ]
 }

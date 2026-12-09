@@ -123,6 +123,15 @@ A signed-in owner asks `POST /api/sessions/<id>/live-ticket` for a ticket, then 
 - A backed-up viewer skips snapshots until it drains, and one far behind is closed (1013). Each session takes up to 8 viewers (1013 after that). Deleting the session closes its viewers (4004).
 - Today the relay's `session.info` reaches viewers. Snapshots arrive once raw frames are normalized (EVA-16), and strategy once the engine exists (EVA-18).
 
+### Sharing a live session
+
+An owner can let others watch a running session without an account (EVA-26).
+
+- `POST /api/sessions/<id>/share-links` makes a link with a 6-character code, such as `K7PM2X`. The code is in the response once; the server keeps only its hash. The body may set `maxViewers` (1–25, default 10) and `expiresInMinutes` (5–1440, default 240). An owner can have 10 links that still work; a session that has ended answers 409.
+- `GET /api/sessions/<id>/share-links` lists them, without codes, with how many spectators each has now. `DELETE /api/share-links/<id>` revokes one and closes its spectators (4005).
+- A spectator sends the code in the body of `POST /share/live-ticket` and gets a live ticket for `GET /live`. Codes are not case-sensitive. Unknown, revoked and expired codes, and codes of sessions that have ended, all answer 404. Each client IP can try 10 codes a minute.
+- Spectators get the same messages as the owner. When a link expires its spectators are closed (4006). The owner's tabs get `session.viewers` with the spectator count per link whenever someone joins or leaves. Spectators never see it, and the owner's tabs keep their own cap of 8.
+
 ### Database tests
 
 The server's database tests start a `postgres:16-alpine` container, so they need Docker. Without Docker, point `PITCREW_TEST_DATABASE_URL` at a Postgres 16 server where the tests may create and drop databases (for example `postgresql://pitcrew@127.0.0.1:5432/postgres`). Each test file makes its own database there and drops it afterwards.

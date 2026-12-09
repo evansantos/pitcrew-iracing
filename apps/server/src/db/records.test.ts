@@ -3,6 +3,7 @@ import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { AppDatabase } from "./client.js";
 import {
+  countActiveShareLinksForOwner,
   createIncident,
   createLap,
   createPitStop,
@@ -11,11 +12,13 @@ import {
   createShareLink,
   createStint,
   createUser,
-  findShareLinkByToken,
+  findActiveShareLinkByCode,
+  findActiveShareLinkById,
+  generateShareCode,
   getRecordingForOwner,
   getSessionForOwner,
   getShareLinkForOwner,
-  hashShareToken,
+  hashShareCode,
   listIncidentsForOwner,
   listLapsForOwner,
   listPitStopsForOwner,
@@ -23,6 +26,9 @@ import {
   listSessionsForOwner,
   listShareLinksForOwner,
   listStintsForOwner,
+  normalizeShareCode,
+  revokeShareLinkForOwner,
+  SHARE_CODE,
 } from "./records.js";
 import {
   incidents,
@@ -30,7 +36,6 @@ import {
   pitStops,
   relayDevices,
   sessions,
-  shareLinks,
   stints,
 } from "./schema.js";
 import { startTestDatabase } from "./test-database.js";
@@ -113,13 +118,19 @@ describe("owner-scoped records", () => {
       incidentType: "offtrack",
       occurredAt: startedAt,
     });
+    const linkLimits = {
+      expiresAt: new Date(Date.now() + 3_600_000),
+      maxViewers: 10,
+    };
     const aliceLink = await createShareLink(database, {
       ownerUserId: alice.id,
       sessionId: aliceSession.id,
+      ...linkLimits,
     });
     const bobLink = await createShareLink(database, {
       ownerUserId: bob.id,
       sessionId: bobSession.id,
+      ...linkLimits,
     });
 
     const aliceSessions = await listSessionsForOwner(database, alice.id);
@@ -151,9 +162,13 @@ describe("owner-scoped records", () => {
       (await listShareLinksForOwner(database, alice.id)).map((link) => link.id),
     ).toEqual([aliceLink.id]);
     const aliceLinks = await listShareLinksForOwner(database, alice.id);
-    expect(JSON.stringify(aliceLinks)).not.toContain(bobLink.token);
-    expect(aliceLinks[0]?.tokenHash).toBe(hashShareToken(aliceLink.token));
-    expect(aliceLinks[0]?.tokenHash).not.toBe(aliceLink.token);
+    expect(JSON.stringify(aliceLinks)).not.toContain(bobLink.code);
+    expect(aliceLinks[0]?.tokenHash).toBe(hashShareCode(aliceLink.code));
+    expect(aliceLinks[0]?.tokenHash).not.toBe(aliceLink.code);
+    expect(
+      await revokeShareLinkForOwner(database, alice.id, bobLink.id),
+    ).toBeNull();
+    expect(await findActiveShareLinkById(database, bobLink.id)).not.toBeNull();
     expect(await listRelayDevicesForOwner(database, alice.id)).toHaveLength(1);
     expect((await listRelayDevicesForOwner(database, alice.id))[0]?.label).toBe(
       "alice-rig",
@@ -248,38 +263,146 @@ describe("owner-scoped records", () => {
     ).rejects.toThrow();
   });
 
-  it("stores only the hash of a share-link token and looks it up by that hash", async () => {
-    const owner = await createUser(database, "clerk_share");
-    const session = await createSession(database, {
-      ownerUserId: owner.id,
-      relayDeviceId: null,
-      trackName: "Spa",
-      carName: "GT3",
-      sessionType: "race",
-      startedAt: new Date("2026-06-03T12:00:00.000Z"),
-      recordingObjectKey: null,
-    });
-    const created = await createShareLink(database, {
-      ownerUserId: owner.id,
-      sessionId: session.id,
-    });
-    const stored = await getShareLinkForOwner(database, owner.id, created.id);
+  describe("share links", () => {
+    async function ownerSession(subject: string) {
+      const owner = await createUser(database, subject);
+      const session = await createSession(database, {
+        ownerUserId: owner.id,
+        relayDeviceId: null,
+        trackName: "Spa",
+        carName: "GT3",
+        sessionType: "race",
+        startedAt: new Date("2026-06-03T12:00:00.000Z"),
+        recordingObjectKey: null,
+      });
+      return { owner, session };
+    }
 
-    expect(created.token).toHaveLength(43);
-    expect(stored?.tokenHash).toBe(
-      createHash("sha256").update(created.token).digest("hex"),
-    );
-    expect(JSON.stringify(stored)).not.toContain(created.token);
-    expect((await findShareLinkByToken(database, created.token))?.id).toBe(
-      created.id,
-    );
-    expect(await findShareLinkByToken(database, "not-the-token")).toBeNull();
+    const inAnHour = () => new Date(Date.now() + 3_600_000);
 
-    await database
-      .update(shareLinks)
-      .set({ revokedAt: new Date("2026-06-03T13:00:00.000Z") })
-      .where(eq(shareLinks.id, created.id));
-    expect(await findShareLinkByToken(database, created.token)).toBeNull();
+    it("makes legacy-style codes: 6 characters with no 0, O, 1 or I", () => {
+      const codes = Array.from({ length: 500 }, generateShareCode);
+      for (const code of codes) {
+        expect(code).toMatch(SHARE_CODE);
+        expect(code).not.toMatch(/[01IO]/);
+      }
+      expect(new Set(codes).size).toBeGreaterThan(490);
+      expect(normalizeShareCode(" ab2cd3 ")).toBe("AB2CD3");
+      expect(normalizeShareCode("AB0CD3")).toBeNull();
+      expect(normalizeShareCode("ABCDEFG")).toBeNull();
+    });
+
+    it("stores only the hash of a code and looks it up by that hash", async () => {
+      const { owner, session } = await ownerSession("clerk_share");
+      const created = await createShareLink(database, {
+        ownerUserId: owner.id,
+        sessionId: session.id,
+        expiresAt: inAnHour(),
+        maxViewers: 10,
+      });
+      const stored = await getShareLinkForOwner(database, owner.id, created.id);
+
+      expect(created.code).toMatch(SHARE_CODE);
+      expect(stored?.tokenHash).toBe(
+        createHash("sha256").update(created.code).digest("hex"),
+      );
+      expect(JSON.stringify(stored)).not.toContain(created.code);
+      expect(
+        (await findActiveShareLinkByCode(database, created.code))?.id,
+      ).toBe(created.id);
+      const other = created.code === "AAAAAA" ? "BBBBBB" : "AAAAAA";
+      expect(await findActiveShareLinkByCode(database, other)).toBeNull();
+    });
+
+    it("stops resolving a link once it is revoked, expired or its session ends", async () => {
+      const { owner, session } = await ownerSession("clerk_share_end");
+      const make = (expiresAt = inAnHour()) =>
+        createShareLink(database, {
+          ownerUserId: owner.id,
+          sessionId: session.id,
+          expiresAt,
+          maxViewers: 10,
+        });
+
+      const revoked = await make();
+      expect(
+        await revokeShareLinkForOwner(database, owner.id, revoked.id),
+      ).toBe("revoked");
+      expect(
+        await revokeShareLinkForOwner(database, owner.id, revoked.id),
+      ).toBe("already");
+      expect(
+        await findActiveShareLinkByCode(database, revoked.code),
+      ).toBeNull();
+      expect(await findActiveShareLinkById(database, revoked.id)).toBeNull();
+
+      const expired = await make(new Date(Date.now() - 1));
+      expect(
+        await findActiveShareLinkByCode(database, expired.code),
+      ).toBeNull();
+
+      const live = await make();
+      expect(await countActiveShareLinksForOwner(database, owner.id)).toBe(1);
+      await database
+        .update(sessions)
+        .set({ endedAt: new Date() })
+        .where(eq(sessions.id, session.id));
+      expect(await findActiveShareLinkByCode(database, live.code)).toBeNull();
+      expect(await findActiveShareLinkById(database, live.id)).toBeNull();
+      expect(await countActiveShareLinksForOwner(database, owner.id)).toBe(0);
+    });
+
+    it("keeps the viewer cap between 1 and 25", async () => {
+      const { owner, session } = await ownerSession("clerk_share_cap");
+      for (const maxViewers of [0, 26]) {
+        await expect(
+          createShareLink(database, {
+            ownerUserId: owner.id,
+            sessionId: session.id,
+            expiresAt: inAnHour(),
+            maxViewers,
+          }),
+        ).rejects.toThrow();
+      }
+    });
+
+    it("lists one session's links, newest first", async () => {
+      const { owner, session } = await ownerSession("clerk_share_list");
+      const other = await createSession(database, {
+        ownerUserId: owner.id,
+        relayDeviceId: null,
+        trackName: "Monza",
+        carName: "GT3",
+        sessionType: "race",
+        startedAt: new Date("2026-06-04T12:00:00.000Z"),
+        recordingObjectKey: null,
+      });
+      const first = await createShareLink(database, {
+        ownerUserId: owner.id,
+        sessionId: session.id,
+        expiresAt: inAnHour(),
+        maxViewers: 5,
+      });
+      await createShareLink(database, {
+        ownerUserId: owner.id,
+        sessionId: other.id,
+        expiresAt: inAnHour(),
+        maxViewers: 5,
+      });
+      const second = await createShareLink(database, {
+        ownerUserId: owner.id,
+        sessionId: session.id,
+        expiresAt: inAnHour(),
+        maxViewers: 5,
+      });
+
+      const links = await listShareLinksForOwner(
+        database,
+        owner.id,
+        session.id,
+      );
+      expect(links.map((link) => link.id)).toEqual([second.id, first.id]);
+    });
   });
 
   it("rejects lap, fuel, and stint values that break the checks", async () => {

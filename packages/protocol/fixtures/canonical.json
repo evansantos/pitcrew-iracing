@@ -242,6 +242,27 @@
       "sessionTimeSeconds": 760
     }
   },
+  "sessionViewers": {
+    "version": 1,
+    "type": "session.viewers",
+    "streamId": "live",
+    "sessionId": "session-1",
+    "seq": 8,
+    "sentAt": "2026-12-03T12:00:05.000Z",
+    "payload": {
+      "spectators": 3,
+      "links": [
+        {
+          "shareLinkId": "share-1",
+          "viewers": 2
+        },
+        {
+          "shareLinkId": "share-2",
+          "viewers": 1
+        }
+      ]
+    }
+  },
   "error": {
     "version": 1,
     "type": "error",
