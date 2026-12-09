@@ -111,7 +111,17 @@ With its token, the relay creates a session with `POST /relay/sessions` (`{ "tra
 - Limits per token: 40 messages a second with a burst of 40 (twice the ADR's provisional 20 Hz), 64 KiB per message (larger closes with 1009), and 4 streams per connection.
 - One live socket per token: a new connection closes the older one (4000), and revoking the device closes it (4001).
 
-The gateway keeps its state in memory, so it serves one server process. Sharing it across instances comes with fan-out (EVA-22) once hosting is chosen (EVA-7).
+The gateway keeps its state in memory, so it serves one server process. Sharing it across instances waits on the hosting choice (EVA-7).
+
+### Live sessions in the web app
+
+A signed-in owner asks `POST /api/sessions/<id>/live-ticket` for a ticket, then opens a WebSocket to `GET /live?ticket=<ticket>`. Browsers can't set headers on a WebSocket, so the ticket stands in for the Clerk token in the URL. It works once, for 30 seconds, for that one session. The URL's query is never logged.
+
+- Only the session's owner gets a ticket (404 otherwise). On connect the server checks the ticket (401), the page's origin against `CORS_ORIGINS` (403) and that the session still exists (404).
+- The server sends `session.info`, `domain.snapshot`, `strategy.recommendation` and `event.*` messages, each with the session's `sessionId`, on the viewer's own `live` stream with `seq` from 0.
+- Snapshots and strategy are latest-wins, at most 15 a second (ADR range 10–20 Hz). A viewer that connects or reconnects gets the latest session info, snapshot and strategy first. Events are sent once, in order, and never replayed. A message already sent is never sent again.
+- A backed-up viewer skips snapshots until it drains, and one far behind is closed (1013). Each session takes up to 8 viewers (1013 after that). Deleting the session closes its viewers (4004).
+- Today the relay's `session.info` reaches viewers. Snapshots arrive once raw frames are normalized (EVA-16), and strategy once the engine exists (EVA-18).
 
 ### Database tests
 

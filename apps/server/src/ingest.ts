@@ -116,8 +116,8 @@ const REJECT_REASONS: readonly IngestRejectReason[] = [
  * anything else sees it, and routes accepted messages to per-session
  * listeners. One live connection per relay token: the newest wins.
  *
- * State is in memory, so it covers one server process. Fan-out across
- * instances belongs to EVA-22 once EVA-7 picks the hosting.
+ * State is in memory, so it covers one server process. Fan-out to web
+ * viewers is LiveHub (EVA-22); across instances it waits on EVA-7's hosting.
  */
 export class IngestGateway {
   readonly limits: IngestLimits;
@@ -125,6 +125,7 @@ export class IngestGateway {
   private readonly byDevice = new Map<string, LiveConnection>();
   private readonly buckets = new Map<string, Bucket>();
   private readonly listeners = new Map<string, Set<IngestListener>>();
+  private readonly allListeners = new Set<IngestListener>();
   private readonly counts: Omit<IngestMetrics, "openConnections"> = {
     accepted: 0,
     rejected: Object.fromEntries(
@@ -156,6 +157,14 @@ export class IngestGateway {
       if (current?.size === 0) {
         this.listeners.delete(sessionId);
       }
+    };
+  }
+
+  /** Listens to every session's accepted messages. Returns the unsubscribe. */
+  onAccepted(listener: IngestListener): () => void {
+    this.allListeners.add(listener);
+    return () => {
+      this.allListeners.delete(listener);
     };
   }
 
@@ -326,8 +335,11 @@ export class IngestGateway {
     live.lastSeq.set(message.streamId, message.seq);
 
     this.counts.accepted += 1;
-    const listeners = this.listeners.get(live.sessionId);
-    if (listeners === undefined) {
+    const listeners = [
+      ...this.allListeners,
+      ...(this.listeners.get(live.sessionId) ?? []),
+    ];
+    if (listeners.length === 0) {
       return;
     }
     const ingested: IngestedMessage = {
