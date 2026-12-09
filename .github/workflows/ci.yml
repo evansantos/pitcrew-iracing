@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: read
+  actions: write
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -44,6 +45,45 @@ jobs:
 
       - name: Test
         run: pnpm test
+
+      - name: Coverage report for packages/core
+        run: |
+          pnpm --filter @pitcrew/core test:coverage
+          node --input-type=module <<'EOF'
+          import { appendFileSync, readFileSync } from "node:fs";
+
+          const summary = JSON.parse(
+            readFileSync("packages/core/coverage/coverage-summary.json", "utf8"),
+          );
+          const total = summary.total;
+          const row = (name) => {
+            const item = total[name];
+            return `| ${name} | ${item.pct}% | ${item.covered}/${item.total} |`;
+          };
+          const markdown = [
+            "### packages/core coverage",
+            "",
+            "| Metric | Covered | Count |",
+            "| --- | --- | --- |",
+            row("lines"),
+            row("statements"),
+            row("functions"),
+            row("branches"),
+            "",
+          ].join("\n");
+          console.log(markdown);
+          if (process.env.GITHUB_STEP_SUMMARY) {
+            appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${markdown}\n`);
+          }
+          EOF
+
+      - name: Publish packages/core coverage
+        uses: actions/upload-artifact@v4
+        with:
+          name: core-coverage
+          path: packages/core/coverage
+          retention-days: 14
+          if-no-files-found: error
 
       - name: Build
         run: pnpm build
