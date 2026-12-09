@@ -16,6 +16,7 @@ import {
   updateUserPreferences,
 } from "./db/records.js";
 import type { laps, relayDevices, sessions, users } from "./db/schema.js";
+import type { LiveGrant } from "./live.js";
 
 export interface ApiRateLimit {
   /** Requests per window per client IP. */
@@ -35,6 +36,10 @@ export interface ApiDependencies {
   rateLimit: ApiRateLimit;
   /** Called after a device is revoked, so its live socket can be closed. */
   onRelayDeviceRevoked?: (deviceId: string) => void;
+  /** Called after a session is deleted, so its live viewers can be closed. */
+  onSessionDeleted?: (sessionId: string) => void;
+  /** Issues a ticket for the live socket. Without it, live tickets answer 404. */
+  issueLiveTicket?: (grant: LiveGrant) => { ticket: string; expiresAt: Date };
 }
 
 /** The caller's internal user row. Its `clerkSubject` never leaves the server. */
@@ -84,6 +89,11 @@ const lapResponse = z.object({
   lapTimeSeconds: z.number(),
   fuelUsedLiters: z.number().nullable(),
   isValid: z.boolean(),
+});
+
+const liveTicketResponse = z.object({
+  ticket: z.string(),
+  expiresAt: z.string(),
 });
 
 const pairingCodeResponse = z.object({
@@ -265,7 +275,40 @@ export async function registerApi(
           if (!deleted) {
             throw httpError(404);
           }
+          deps.onSessionDeleted?.(request.params.id);
           return reply.code(204).send();
+        },
+      );
+
+      api.post(
+        "/sessions/:id/live-ticket",
+        {
+          config,
+          schema: {
+            params: sessionParams,
+            querystring: emptyObject,
+            body: z.null().optional(),
+            response: { 201: liveTicketResponse },
+          },
+        },
+        async (request, reply) => {
+          const userId = requireUser(request).id;
+          const session = await getSessionForOwner(
+            deps.db,
+            userId,
+            request.params.id,
+          );
+          if (session === null || deps.issueLiveTicket === undefined) {
+            throw httpError(404);
+          }
+          const { ticket, expiresAt } = deps.issueLiveTicket({
+            userId,
+            sessionId: session.id,
+          });
+          return reply
+            .code(201)
+            .header("cache-control", "no-store")
+            .send({ ticket, expiresAt: expiresAt.toISOString() });
         },
       );
 
