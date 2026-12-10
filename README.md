@@ -132,6 +132,15 @@ An owner can let others watch a running session without an account (EVA-26).
 - A spectator sends the code in the body of `POST /share/live-ticket` and gets a live ticket for `GET /live`. Codes are not case-sensitive. Unknown, revoked and expired codes, and codes of sessions that have ended, all answer 404. Each client IP can try 10 codes a minute.
 - Spectators get the same messages as the owner. When a link expires its spectators are closed (4006). The owner's tabs get `session.viewers` with the spectator count per link whenever someone joins or leaves. Spectators never see it, and the owner's tabs keep their own cap of 8.
 
+### Live data in the browser
+
+`apps/web/lib/live/` is the dashboard's side of the live socket (EVA-29). Wrap a page in `<LiveSessionProvider source={…} api={…}>` once, with `{ kind: "owner", sessionId }` or `{ kind: "share", code }`, and read values with `useLive(selectRpm)` and the other selectors in `selectors.ts`.
+
+- One socket per provider, on `webEnv.wsUrl`, so it follows the same config as the REST client. Each attempt asks for a fresh ticket.
+- Every message is checked with `@pitcrew/protocol`. Repeated or older `seq` values and other sessions' messages are dropped, so the view never shows the wrong racer.
+- Dropped sockets reconnect with backoff (0.5 s doubling to 15 s, at least 5 s after a 1013). Codes 4004, 4005 and 4006, a ticket answered 401, 403 or 404, and an `upgrade_required` stop for good and set `endReason`.
+- The state lives in a zustand store. Selectors return single values, so a gauge reading RPM does not re-render when only fuel changes.
+
 ### Database tests
 
 The server's database tests start a `postgres:16-alpine` container, so they need Docker. Without Docker, point `PITCREW_TEST_DATABASE_URL` at a Postgres 16 server where the tests may create and drop databases (for example `postgresql://pitcrew@127.0.0.1:5432/postgres`). Each test file makes its own database there and drops it afterwards.

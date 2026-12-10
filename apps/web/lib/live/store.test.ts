@@ -1,0 +1,193 @@
+import { describe, expect, it } from "vitest";
+import {
+  selectFuelLiters,
+  selectGear,
+  selectRpm,
+  selectSpectatorCount,
+  selectSpeedMps,
+} from "./selectors";
+import {
+  createLiveStore,
+  initialLiveState,
+  type LiveState,
+  MAX_LIVE_EVENTS,
+  reduceLive,
+} from "./store";
+import { live, SESSION, snapshotWith } from "./test-fixtures";
+
+function opened(sessionId: string | null = SESSION): LiveState {
+  return reduceLive(initialLiveState(sessionId), { type: "opened" });
+}
+
+describe("reduceLive", () => {
+  it("applies the latest-wins messages the server replays on connect", () => {
+    let state = opened();
+    for (const message of [
+      live("session.info", 0),
+      live("domain.snapshot", 1),
+      live("strategy.recommendation", 2),
+    ]) {
+      state = reduceLive(state, { type: "message", message });
+    }
+    expect(state.status).toBe("open");
+    expect(state.sessionInfo?.track.name).toBe("Summit Circuit");
+    expect(state.snapshot?.player.rpm).toBe(6400);
+    expect(state.strategy?.fuel.status).toBe("estimated");
+    expect(state.lastSeq).toBe(2);
+  });
+
+  it("drops duplicate and out-of-order frames", () => {
+    let state = reduceLive(opened(), {
+      type: "message",
+      message: snapshotWith(5, { rpm: 7000 }),
+    });
+    const before = state;
+    for (const seq of [5, 4, 0]) {
+      state = reduceLive(state, {
+        type: "message",
+        message: snapshotWith(seq, { rpm: 1 }),
+      });
+    }
+    expect(state).toBe(before);
+    expect(state.snapshot?.player.rpm).toBe(7000);
+  });
+
+  it("starts counting again on a new connection", () => {
+    let state = reduceLive(opened(), {
+      type: "message",
+      message: snapshotWith(40, { rpm: 7000 }),
+    });
+    state = reduceLive(state, { type: "connecting", reconnect: true });
+    expect(state.status).toBe("reconnecting");
+    // The last frame stays on screen while reconnecting.
+    expect(state.snapshot?.player.rpm).toBe(7000);
+    state = reduceLive(state, { type: "opened" });
+    state = reduceLive(state, {
+      type: "message",
+      message: snapshotWith(0, { rpm: 6900 }),
+    });
+    expect(state.snapshot?.player.rpm).toBe(6900);
+  });
+
+  it("never shows another session's racer", () => {
+    const state = opened("session-1");
+    const next = reduceLive(state, {
+      type: "message",
+      message: live("domain.snapshot", 0, { sessionId: "session-2" }),
+    });
+    expect(next).toBe(state);
+    expect(next.snapshot).toBeNull();
+  });
+
+  it("pins a spectator to the first session it hears from", () => {
+    let state = opened(null);
+    state = reduceLive(state, {
+      type: "message",
+      message: live("domain.snapshot", 0, { sessionId: "session-9" }),
+    });
+    expect(state.sessionId).toBe("session-9");
+    const pinned = state;
+    state = reduceLive(state, {
+      type: "message",
+      message: live("domain.snapshot", 1, { sessionId: "session-2" }),
+    });
+    expect(state).toBe(pinned);
+  });
+
+  it("keeps the newest events, bounded", () => {
+    let state = opened();
+    for (let seq = 0; seq < MAX_LIVE_EVENTS + 5; seq += 1) {
+      state = reduceLive(state, {
+        type: "message",
+        message: live("event.lap", seq),
+      });
+    }
+    expect(state.events).toHaveLength(MAX_LIVE_EVENTS);
+    expect(state.events.at(-1)?.seq).toBe(MAX_LIVE_EVENTS + 4);
+  });
+
+  it("records viewer counts for the owner", () => {
+    const state = reduceLive(opened(), {
+      type: "message",
+      message: live("session.viewers", 0),
+    });
+    expect(selectSpectatorCount(state)).toBe(3);
+  });
+
+  it("ignores raw relay frames", () => {
+    const state = opened();
+    expect(
+      reduceLive(state, {
+        type: "message",
+        message: live("relay.raw_frame", 0),
+      }),
+    ).toBe(state);
+  });
+
+  it("stays ended once the server says the session is over", () => {
+    let state = reduceLive(opened(), {
+      type: "ended",
+      reason: "session_ended",
+    });
+    state = reduceLive(state, { type: "connecting", reconnect: true });
+    state = reduceLive(state, { type: "opened" });
+    state = reduceLive(state, {
+      type: "message",
+      message: live("domain.snapshot", 0),
+    });
+    expect(state.status).toBe("ended");
+    expect(state.endReason).toBe("session_ended");
+    expect(state.snapshot).toBeNull();
+  });
+});
+
+describe("createLiveStore", () => {
+  it("does not wake subscribers for a dropped frame", () => {
+    const store = createLiveStore(SESSION);
+    store.dispatch({ type: "opened" });
+    store.dispatch({ type: "message", message: live("domain.snapshot", 3) });
+    let notified = 0;
+    store.subscribe(() => {
+      notified += 1;
+    });
+    store.dispatch({ type: "message", message: live("domain.snapshot", 3) });
+    store.dispatch({
+      type: "message",
+      message: live("domain.snapshot", 4, { sessionId: "session-2" }),
+    });
+    expect(notified).toBe(0);
+  });
+
+  it("keeps gauge values stable when only the fuel changes", () => {
+    // `useLive(selector)` re-renders only when the selected value changes
+    // (useSyncExternalStore compares with Object.is), so stable selector
+    // output means the RPM, gear and speed gauges skip a fuel-only frame.
+    const store = createLiveStore(SESSION);
+    store.dispatch({ type: "opened" });
+    store.dispatch({ type: "message", message: snapshotWith(0, {}) });
+
+    const gauges = [selectRpm, selectGear, selectSpeedMps];
+    const changed = new Map<unknown, number>();
+    for (const selector of [...gauges, selectFuelLiters]) {
+      let previous = selector(store.getState());
+      changed.set(selector, 0);
+      store.subscribe((state) => {
+        const next = selector(state);
+        if (!Object.is(next, previous)) {
+          changed.set(selector, (changed.get(selector) ?? 0) + 1);
+        }
+        previous = next;
+      });
+    }
+
+    store.dispatch({
+      type: "message",
+      message: snapshotWith(1, { fuelLiters: 40.9, fuelPct: 0.54 }),
+    });
+
+    expect(changed.get(selectFuelLiters)).toBe(1);
+    for (const selector of gauges) {
+      expect(changed.get(selector)).toBe(0);
+    }
+  });
+});

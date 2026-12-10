@@ -1,0 +1,229 @@
+import { parseWireMessage } from "@pitcrew/protocol";
+import { ApiError, ApiUnavailableError } from "../api";
+import type { LiveAction, LiveEndReason } from "./store";
+
+/** The parts of the browser `WebSocket` this client uses. */
+export interface LiveSocket {
+  onopen: (() => void) | null;
+  onmessage: ((event: { data: unknown }) => void) | null;
+  onclose: ((event: { code: number; reason: string }) => void) | null;
+  onerror: (() => void) | null;
+  close(code?: number, reason?: string): void;
+}
+
+export interface LiveConnectionOptions {
+  /** `webEnv.wsUrl`. Null means no socket URL is configured. */
+  wsUrl: string | null;
+  /** Asks the API for a fresh ticket. Called before every attempt. */
+  getTicket: () => Promise<string>;
+  dispatch: (action: LiveAction) => void;
+  createSocket?: (url: string) => LiveSocket;
+  setTimer?: (run: () => void, ms: number) => unknown;
+  clearTimer?: (timer: unknown) => void;
+  random?: () => number;
+}
+
+export interface LiveConnection {
+  /** Closes the socket and stops reconnecting. */
+  stop(): void;
+}
+
+/**
+ * Close codes after which reconnecting cannot help. Mirrors `LIVE_CLOSE` in
+ * apps/server. A 1008 (bad or expired ticket) is retried with a new ticket;
+ * if access is really gone, the ticket request itself fails with a 404.
+ */
+export const LIVE_CLOSE_REASONS: Readonly<Record<number, LiveEndReason>> = {
+  4004: "session_ended",
+  4005: "share_revoked",
+  4006: "share_expired",
+};
+
+/** 1013: too many viewers, or this client fell too far behind. */
+const TRY_AGAIN_LATER = 1013;
+
+export const LIVE_BACKOFF = {
+  baseMs: 500,
+  maxMs: 15_000,
+  /** Floor after a 1013, so a full session is not hammered. */
+  tryAgainLaterMs: 5_000,
+} as const;
+
+/**
+ * Exponential backoff with jitter: the delay for attempt n is between half
+ * and all of min(max, base * 2^(n - 1)).
+ */
+export function backoffDelay(
+  attempt: number,
+  random: () => number,
+  floorMs = 0,
+): number {
+  const ceiling = Math.min(
+    LIVE_BACKOFF.maxMs,
+    LIVE_BACKOFF.baseMs * 2 ** Math.max(0, attempt - 1),
+  );
+  const delay = ceiling / 2 + (random() * ceiling) / 2;
+  return Math.max(floorMs, Math.round(delay));
+}
+
+const defaultCreateSocket = (url: string): LiveSocket =>
+  new WebSocket(url) as unknown as LiveSocket;
+
+/**
+ * One live socket with reconnects. Each attempt gets a new ticket (tickets
+ * last 30 seconds and are single use), validates every message against the
+ * shared protocol and hands it to `dispatch`. It stops for good on the
+ * server's terminal close codes, and on a 401, 403 or 404 for the ticket.
+ */
+export function startLiveConnection(
+  options: LiveConnectionOptions,
+): LiveConnection {
+  const createSocket = options.createSocket ?? defaultCreateSocket;
+  const setTimer =
+    options.setTimer ?? ((run: () => void, ms: number) => setTimeout(run, ms));
+  const clearTimer =
+    options.clearTimer ??
+    ((timer: unknown) => clearTimeout(timer as ReturnType<typeof setTimeout>));
+  const random = options.random ?? Math.random;
+
+  let stopped = false;
+  let attempt = 0;
+  let opened = false;
+  let socket: LiveSocket | null = null;
+  let timer: unknown = null;
+
+  function end(reason: LiveEndReason): void {
+    stopped = true;
+    options.dispatch({ type: "ended", reason });
+  }
+
+  function retry(floorMs = 0): void {
+    if (stopped) {
+      return;
+    }
+    timer = setTimer(
+      () => {
+        timer = null;
+        void connect();
+      },
+      backoffDelay(attempt, random, floorMs),
+    );
+  }
+
+  async function connect(): Promise<void> {
+    if (stopped) {
+      return;
+    }
+    if (options.wsUrl === null) {
+      end("unavailable");
+      return;
+    }
+    options.dispatch({
+      type: "connecting",
+      reconnect: opened || attempt > 0,
+    });
+    attempt += 1;
+
+    let ticket: string;
+    try {
+      ticket = await options.getTicket();
+    } catch (error) {
+      if (stopped) {
+        return;
+      }
+      const reason = ticketEndReason(error);
+      if (reason !== null) {
+        end(reason);
+      } else {
+        retry();
+      }
+      return;
+    }
+    if (stopped) {
+      return;
+    }
+
+    const current = createSocket(
+      `${options.wsUrl}/live?ticket=${encodeURIComponent(ticket)}`,
+    );
+    socket = current;
+    current.onopen = () => {
+      if (socket !== current || stopped) {
+        return;
+      }
+      opened = true;
+      options.dispatch({ type: "opened" });
+    };
+    current.onmessage = (event) => {
+      if (socket !== current || stopped || typeof event.data !== "string") {
+        return;
+      }
+      let input: unknown;
+      try {
+        input = JSON.parse(event.data);
+      } catch {
+        return;
+      }
+      const parsed = parseWireMessage(input);
+      if (parsed.ok) {
+        // Backoff resets only once data flows, so a socket that opens and
+        // is closed at once still backs off.
+        attempt = 0;
+        options.dispatch({ type: "message", message: parsed.message });
+      } else if (parsed.code === "upgrade_required") {
+        // The server speaks a newer protocol than this page was built for.
+        current.close(1000, "upgrade_required");
+        socket = null;
+        end("upgrade_required");
+      }
+    };
+    current.onerror = () => {
+      // A close event always follows; reconnecting happens there.
+    };
+    current.onclose = (event) => {
+      if (socket !== current || stopped) {
+        return;
+      }
+      socket = null;
+      const reason = LIVE_CLOSE_REASONS[event.code];
+      if (reason !== undefined) {
+        end(reason);
+        return;
+      }
+      retry(event.code === TRY_AGAIN_LATER ? LIVE_BACKOFF.tryAgainLaterMs : 0);
+    };
+  }
+
+  void connect();
+
+  return {
+    stop() {
+      if (stopped && socket === null && timer === null) {
+        return;
+      }
+      stopped = true;
+      if (timer !== null) {
+        clearTimer(timer);
+        timer = null;
+      }
+      const open = socket;
+      socket = null;
+      open?.close(1000, "client closed");
+    },
+  };
+}
+
+function ticketEndReason(error: unknown): LiveEndReason | null {
+  if (error instanceof ApiUnavailableError) {
+    return "unavailable";
+  }
+  if (error instanceof ApiError) {
+    if (error.status === 404) {
+      return "not_found";
+    }
+    if (error.status === 401 || error.status === 403) {
+      return "unauthorized";
+    }
+  }
+  return null;
+}

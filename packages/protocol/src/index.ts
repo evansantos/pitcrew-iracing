@@ -14,21 +14,25 @@
 export type {
   ApiErrorBody,
   ApiLap,
+  ApiLiveTicket,
   ApiMe,
   ApiPairingCode,
   ApiRelayDevice,
   ApiSession,
+  ApiShareLiveTicket,
 } from "./api.js";
 export {
   apiErrorSchema,
   apiLapListSchema,
   apiLapSchema,
+  apiLiveTicketSchema,
   apiMeSchema,
   apiPairingCodeSchema,
   apiRelayDeviceListSchema,
   apiRelayDeviceSchema,
   apiSessionListSchema,
   apiSessionSchema,
+  apiShareLiveTicketSchema,
 } from "./api.js";
 export type { CarIdxArrays } from "./car-idx.js";
 export { carIdxLengthMismatch } from "./car-idx.js";

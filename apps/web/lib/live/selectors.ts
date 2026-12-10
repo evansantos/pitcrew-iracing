@@ -1,0 +1,48 @@
+import type { LiveState } from "./store";
+
+/**
+ * Per-field selectors. Each returns a primitive, or a reference the reducer
+ * only replaces when that part of the state changes, so a component that
+ * reads the RPM is not re-rendered when only the fuel moves.
+ *
+ * Snapshots are full replacements, so object-valued parts of a snapshot (such
+ * as `tires`) are new on every frame. Read their fields one by one, or use
+ * `useLiveShallow` with a selector that builds a flat object.
+ */
+
+export const selectStatus = (s: LiveState) => s.status;
+export const selectEndReason = (s: LiveState) => s.endReason;
+export const selectHasData = (s: LiveState) => s.snapshot !== null;
+
+export const selectSpeedMps = (s: LiveState) =>
+  s.snapshot?.player.speedMps ?? null;
+export const selectRpm = (s: LiveState) => s.snapshot?.player.rpm ?? null;
+export const selectGear = (s: LiveState) => s.snapshot?.player.gear ?? null;
+export const selectThrottle = (s: LiveState) =>
+  s.snapshot?.player.throttle ?? null;
+export const selectBrake = (s: LiveState) => s.snapshot?.player.brake ?? null;
+
+export const selectFuelLiters = (s: LiveState) =>
+  s.snapshot?.player.fuelLiters ?? null;
+export const selectFuelPct = (s: LiveState) =>
+  s.snapshot?.player.fuelPct ?? null;
+
+export const selectLap = (s: LiveState) => s.snapshot?.lap ?? null;
+export const selectPosition = (s: LiveState) =>
+  s.snapshot?.player.position ?? null;
+export const selectClassPosition = (s: LiveState) =>
+  s.snapshot?.player.classPosition ?? null;
+export const selectLastLapSeconds = (s: LiveState) =>
+  s.snapshot?.player.lastLapSeconds ?? null;
+export const selectBestLapSeconds = (s: LiveState) =>
+  s.snapshot?.player.bestLapSeconds ?? null;
+export const selectIncidentCount = (s: LiveState) =>
+  s.snapshot?.player.incidentCount ?? null;
+export const selectDriverName = (s: LiveState) =>
+  s.snapshot?.player.displayName ?? null;
+
+export const selectSessionInfo = (s: LiveState) => s.sessionInfo;
+export const selectStrategy = (s: LiveState) => s.strategy;
+export const selectEvents = (s: LiveState) => s.events;
+export const selectSpectatorCount = (s: LiveState) =>
+  s.viewers?.spectators ?? 0;
