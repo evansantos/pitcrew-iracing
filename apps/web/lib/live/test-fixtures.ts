@@ -1,0 +1,70 @@
+import { readFileSync } from "node:fs";
+import type { DomainSnapshotPayload, WireMessage } from "@pitcrew/protocol";
+
+/**
+ * Test helpers built on the protocol's canonical fixture, so the web tests
+ * fail when the wire contract changes. Not imported by app code.
+ */
+const canonical = JSON.parse(
+  readFileSync(
+    new URL(
+      "../../../../packages/protocol/fixtures/canonical.json",
+      import.meta.url,
+    ),
+    "utf8",
+  ),
+) as Record<string, WireMessage>;
+
+function fixture<T extends WireMessage["type"]>(
+  name: string,
+  type: T,
+): Extract<WireMessage, { type: T }> {
+  const message = canonical[name];
+  if (message?.type !== type) {
+    throw new Error(`canonical.json has no ${type} under ${name}`);
+  }
+  return message as Extract<WireMessage, { type: T }>;
+}
+
+export const SESSION = "session-1";
+
+/** The fixture restamped as the server sends it: stream "live", new seq. */
+export function live<T extends WireMessage["type"]>(
+  type: T,
+  seq: number,
+  overrides: { sessionId?: string } = {},
+): Extract<WireMessage, { type: T }> {
+  const names: Record<string, string> = {
+    "session.info": "sessionInfo",
+    "domain.snapshot": "domainSnapshot",
+    "strategy.recommendation": "strategy",
+    "event.pit": "pitEvent",
+    "event.incident": "incidentEvent",
+    "event.lap": "lapEvent",
+    "session.viewers": "sessionViewers",
+    "relay.raw_frame": "relayRawFrame",
+    error: "error",
+  };
+  const base = fixture(names[type] ?? type, type);
+  return {
+    ...structuredClone(base),
+    streamId: "live",
+    seq,
+    sessionId: overrides.sessionId ?? SESSION,
+  };
+}
+
+/** A snapshot message with some player fields changed. */
+export function snapshotWith(
+  seq: number,
+  player: Partial<DomainSnapshotPayload["player"]>,
+): Extract<WireMessage, { type: "domain.snapshot" }> {
+  const message = live("domain.snapshot", seq);
+  return {
+    ...message,
+    payload: {
+      ...message.payload,
+      player: { ...message.payload.player, ...player },
+    },
+  };
+}

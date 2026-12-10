@@ -62,6 +62,22 @@ export const apiPairingCodeSchema = z.object({
 });
 export type ApiPairingCode = z.infer<typeof apiPairingCodeSchema>;
 
+/**
+ * A 30-second ticket for `GET /live?ticket=…`. Owners get one from
+ * `POST /api/sessions/:id/live-ticket`.
+ */
+export const apiLiveTicketSchema = z.object({
+  ticket: z.string().min(1),
+  expiresAt: z.string(),
+});
+export type ApiLiveTicket = z.infer<typeof apiLiveTicketSchema>;
+
+/** `POST /share/live-ticket` trades a share code for a spectator ticket. */
+export const apiShareLiveTicketSchema = apiLiveTicketSchema.extend({
+  shareExpiresAt: z.string(),
+});
+export type ApiShareLiveTicket = z.infer<typeof apiShareLiveTicketSchema>;
+
 /** Every error the API sends. `requestId` matches the `x-request-id` header. */
 export const apiErrorSchema = z.object({
   error: z.enum(["request_error", "internal_error"]),

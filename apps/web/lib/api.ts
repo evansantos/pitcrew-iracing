@@ -1,16 +1,20 @@
 import {
   type ApiLap,
+  type ApiLiveTicket,
   type ApiMe,
   type ApiPairingCode,
   type ApiRelayDevice,
   type ApiSession,
+  type ApiShareLiveTicket,
   apiErrorSchema,
   apiLapListSchema,
+  apiLiveTicketSchema,
   apiMeSchema,
   apiPairingCodeSchema,
   apiRelayDeviceListSchema,
   apiSessionListSchema,
   apiSessionSchema,
+  apiShareLiveTicketSchema,
 } from "@pitcrew/protocol";
 
 export class ApiError extends Error {
@@ -45,6 +49,10 @@ export interface ApiClient {
   relayDevices(): Promise<ApiRelayDevice[]>;
   createPairingCode(): Promise<ApiPairingCode>;
   revokeRelayDevice(id: string): Promise<void>;
+  /** A 30-second ticket for the owner's live socket. */
+  liveTicket(sessionId: string): Promise<ApiLiveTicket>;
+  /** Trades a share code for a spectator ticket. Needs no sign-in. */
+  shareLiveTicket(code: string): Promise<ApiShareLiveTicket>;
 }
 
 /**
@@ -58,6 +66,7 @@ export function createApiClient(options: ApiClientOptions): ApiClient {
   async function request(
     method: "GET" | "POST" | "DELETE",
     path: string,
+    body?: unknown,
   ): Promise<Response> {
     if (options.baseUrl === null) {
       throw new ApiUnavailableError("NEXT_PUBLIC_API_URL is not set");
@@ -67,12 +76,17 @@ export function createApiClient(options: ApiClientOptions): ApiClient {
     if (token !== null) {
       headers.authorization = `Bearer ${token}`;
     }
-    const response = await send(`${options.baseUrl}${path}`, {
+    const init: RequestInit = {
       method,
       headers,
       cache: "no-store",
       redirect: "error",
-    });
+    };
+    if (body !== undefined) {
+      headers["content-type"] = "application/json";
+      init.body = JSON.stringify(body);
+    }
+    const response = await send(`${options.baseUrl}${path}`, init);
     if (!response.ok) {
       throw new ApiError(response.status, await requestIdOf(response));
     }
@@ -83,8 +97,9 @@ export function createApiClient(options: ApiClientOptions): ApiClient {
     method: "GET" | "POST",
     path: string,
     schema: { parse(value: unknown): T },
+    body?: unknown,
   ): Promise<T> {
-    const response = await request(method, path);
+    const response = await request(method, path, body);
     return schema.parse(await response.json());
   }
 
@@ -115,6 +130,14 @@ export function createApiClient(options: ApiClientOptions): ApiClient {
     revokeRelayDevice: async (deviceId) => {
       await request("DELETE", `/api/relay/devices/${id(deviceId)}`);
     },
+    liveTicket: (sessionId) =>
+      json(
+        "POST",
+        `/api/sessions/${id(sessionId)}/live-ticket`,
+        apiLiveTicketSchema,
+      ),
+    shareLiveTicket: (code) =>
+      json("POST", "/share/live-ticket", apiShareLiveTicketSchema, { code }),
   };
 }
 
