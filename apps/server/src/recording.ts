@@ -1,0 +1,535 @@
+import { gunzipSync, gzipSync } from "node:zlib";
+import type { SessionInfoPayload } from "@pitcrew/protocol";
+import type { FastifyBaseLogger } from "fastify";
+import type { AppDatabase } from "./db/client.js";
+import {
+  attachIracingSession,
+  clearRecording,
+  createLap,
+  createSession,
+  endOwnedSession,
+  findOwnedSessionByIracingKey,
+  getSessionForOwner,
+  listExpiredRecordings,
+  markRecording,
+} from "./db/records.js";
+import type { IngestedMessage } from "./ingest.js";
+import type { ObjectStore } from "./object-store.js";
+
+/** Uncompressed bytes per object. The next chunk starts after this. */
+export const RECORDING_CHUNK_BYTES = 64 * 1024;
+
+/**
+ * The wire session.info has track id, session number, and type.
+ * SessionUniqueID and SubSessionID are not on the protocol yet (EVA-10).
+ */
+export function iracingSessionKey(info: SessionInfoPayload): string {
+  return `${info.track.id}:${info.session.num}:${info.session.type}`;
+}
+
+export function recordingPrefix(
+  ownerUserId: string,
+  sessionId: string,
+): string {
+  return `${ownerUserId}/sessions/${sessionId}/`;
+}
+
+export function redactForViewer(message: unknown): unknown {
+  return redactValue(structuredClone(message));
+}
+
+export class SessionRecorder {
+  private readonly tail = new Map<string, Promise<void>>();
+  private readonly buffers = new Map<string, ChunkBuffer>();
+  private readonly socketRecording = new Map<string, string>();
+
+  constructor(
+    private readonly db: AppDatabase,
+    private readonly store: ObjectStore,
+    private readonly log: FastifyBaseLogger,
+    private readonly chunkBytes = RECORDING_CHUNK_BYTES,
+    private readonly now: () => Date = () => new Date(),
+  ) {}
+
+  /** Never throws. A store failure is logged and the ingest socket keeps going. */
+  accept(message: IngestedMessage): void {
+    const key = message.sessionId;
+    const previous = this.tail.get(key) ?? Promise.resolve();
+    const next = previous
+      .catch(() => undefined)
+      .then(() => this.handle(message));
+    this.tail.set(
+      key,
+      next.catch((error: unknown) => {
+        this.log.error(
+          { err: error, sessionId: message.sessionId },
+          "recording failed",
+        );
+      }),
+    );
+  }
+
+  async settled(): Promise<void> {
+    await Promise.all(
+      [...this.tail.values()].map((job) => job.catch(() => undefined)),
+    );
+  }
+
+  private async handle(message: IngestedMessage): Promise<void> {
+    if (message.message.type === "session.info") {
+      await this.onSessionInfo(message);
+      return;
+    }
+    if (message.message.type !== "relay.raw_frame") {
+      return;
+    }
+    const recordingId = this.socketRecording.get(socketKey(message));
+    if (recordingId === undefined) {
+      const pendingKey = `pending:${socketKey(message)}`;
+      const buffer = this.buffers.get(pendingKey) ?? emptyBuffer();
+      if (this.buffers.get(pendingKey) === undefined) {
+        const existing = await this.store.list(
+          `${recordingPrefix(message.ownerUserId, message.sessionId)}chunks/`,
+        );
+        buffer.index = existing.length;
+        buffer.ownerUserId = message.ownerUserId;
+        this.buffers.set(pendingKey, buffer);
+      }
+      pushLine(buffer, JSON.stringify(message.message));
+      return;
+    }
+    const line = JSON.stringify(message.message);
+    await this.append(message.ownerUserId, recordingId, line);
+    await this.noteLap(
+      message.ownerUserId,
+      recordingId,
+      message.message.payload,
+    );
+  }
+
+  private async onSessionInfo(message: IngestedMessage): Promise<void> {
+    if (message.message.type !== "session.info") {
+      return;
+    }
+    const info = message.message.payload;
+    const key = iracingSessionKey(info);
+    const recordingId = await this.recordingSession(message, info, key);
+    this.socketRecording.set(socketKey(message), recordingId);
+    const pending = this.buffers.get(`pending:${socketKey(message)}`);
+    if (pending !== undefined) {
+      for (const line of pending.lines) {
+        const text = line.endsWith("\n") ? line.slice(0, -1) : line;
+        await this.append(message.ownerUserId, recordingId, text);
+        const parsed = JSON.parse(text) as { type?: string; payload?: RawLap };
+        if (parsed.type === "relay.raw_frame" && parsed.payload !== undefined) {
+          await this.noteLap(message.ownerUserId, recordingId, parsed.payload);
+        }
+      }
+      this.buffers.delete(`pending:${socketKey(message)}`);
+    }
+    await this.append(
+      message.ownerUserId,
+      recordingId,
+      JSON.stringify(message.message),
+    );
+  }
+
+  private async recordingSession(
+    message: IngestedMessage,
+    info: SessionInfoPayload,
+    key: string,
+  ): Promise<string> {
+    const current = await getSessionForOwner(
+      this.db,
+      message.ownerUserId,
+      message.sessionId,
+    );
+    if (
+      current !== null &&
+      current.iracingSessionKey !== null &&
+      current.iracingSessionKey !== key
+    ) {
+      await this.flush(message.ownerUserId, current.id);
+      await endOwnedSession(
+        this.db,
+        message.ownerUserId,
+        current.id,
+        this.now(),
+      );
+    }
+
+    const existing = await findOwnedSessionByIracingKey(
+      this.db,
+      message.ownerUserId,
+      key,
+    );
+    if (existing !== null) {
+      if (
+        current !== null &&
+        current.id !== existing.id &&
+        current.endedAt === null &&
+        current.iracingSessionKey === null
+      ) {
+        await this.flush(message.ownerUserId, current.id);
+        await endOwnedSession(
+          this.db,
+          message.ownerUserId,
+          current.id,
+          this.now(),
+        );
+      }
+      await markRecording(
+        this.db,
+        message.ownerUserId,
+        existing.id,
+        recordingPrefix(message.ownerUserId, existing.id),
+      );
+      return existing.id;
+    }
+
+    if (
+      current !== null &&
+      (current.iracingSessionKey === null || current.iracingSessionKey === key)
+    ) {
+      if (current.iracingSessionKey === null) {
+        await attachIracingSession(
+          this.db,
+          message.ownerUserId,
+          current.id,
+          key,
+        );
+      }
+      await markRecording(
+        this.db,
+        message.ownerUserId,
+        current.id,
+        recordingPrefix(message.ownerUserId, current.id),
+      );
+      return current.id;
+    }
+    try {
+      const created = await createSession(this.db, {
+        ownerUserId: message.ownerUserId,
+        relayDeviceId: message.deviceId,
+        trackName: info.track.name,
+        carName: info.player.carScreenName,
+        sessionType: info.session.type,
+        startedAt: this.now(),
+        recordingObjectKey: null,
+        iracingSessionKey: key,
+      });
+      await markRecording(
+        this.db,
+        message.ownerUserId,
+        created.id,
+        recordingPrefix(message.ownerUserId, created.id),
+      );
+      return created.id;
+    } catch (error) {
+      const winner = await findOwnedSessionByIracingKey(
+        this.db,
+        message.ownerUserId,
+        key,
+      );
+      if (winner === null) {
+        throw error;
+      }
+      await markRecording(
+        this.db,
+        message.ownerUserId,
+        winner.id,
+        recordingPrefix(message.ownerUserId, winner.id),
+      );
+      return winner.id;
+    }
+  }
+
+  private async append(
+    ownerUserId: string,
+    sessionId: string,
+    line: string,
+  ): Promise<void> {
+    const buffer =
+      this.buffers.get(sessionId) ??
+      (await this.openBuffer(ownerUserId, sessionId));
+    pushLine(buffer, line);
+    if (buffer.bytes >= this.chunkBytes) {
+      await this.writeChunk(ownerUserId, sessionId, buffer);
+    }
+  }
+
+  private async openBuffer(
+    ownerUserId: string,
+    sessionId: string,
+  ): Promise<ChunkBuffer> {
+    const prefix = recordingPrefix(ownerUserId, sessionId);
+    const existing = await this.store.list(`${prefix}chunks/`);
+    const buffer = emptyBuffer();
+    buffer.index = existing.length;
+    buffer.ownerUserId = ownerUserId;
+    this.buffers.set(sessionId, buffer);
+    return buffer;
+  }
+
+  private async writeChunk(
+    ownerUserId: string,
+    sessionId: string,
+    buffer: ChunkBuffer,
+  ): Promise<void> {
+    if (buffer.lines.length === 0) {
+      return;
+    }
+    const body = gzipSync(Buffer.from(buffer.lines.join(""), "utf8"));
+    const key = `${recordingPrefix(ownerUserId, sessionId)}chunks/${String(buffer.index).padStart(6, "0")}.ndjson.gz`;
+    await this.store.put(key, new Uint8Array(body), "application/gzip");
+    buffer.index += 1;
+    buffer.lines = [];
+    buffer.bytes = 0;
+  }
+
+  async flush(ownerUserId: string, sessionId: string): Promise<void> {
+    const buffer = this.buffers.get(sessionId);
+    if (buffer === undefined) {
+      return;
+    }
+    await this.writeChunk(ownerUserId, sessionId, buffer);
+  }
+
+  /** Writes every open chunk, including frames still waiting for session.info. */
+  async flushAll(): Promise<void> {
+    await this.settled();
+    for (const [key, buffer] of this.buffers) {
+      const ownerUserId = buffer.ownerUserId;
+      if (ownerUserId === undefined || buffer.lines.length === 0) {
+        continue;
+      }
+      const sessionId = key.startsWith("pending:")
+        ? key.slice(key.lastIndexOf(":") + 1)
+        : key;
+      await this.writeChunk(ownerUserId, sessionId, buffer);
+    }
+  }
+
+  async closeOpen(ownerUserId: string, sessionId: string): Promise<void> {
+    await this.flush(ownerUserId, sessionId);
+    await endOwnedSession(this.db, ownerUserId, sessionId, this.now());
+  }
+
+  private async noteLap(
+    ownerUserId: string,
+    recordingId: string,
+    payload: RawLap,
+  ): Promise<void> {
+    const lap = payload.Lap;
+    const lapTime = payload.LapLastLapTime;
+    if (
+      lap === undefined ||
+      lapTime === undefined ||
+      lap <= 0 ||
+      lapTime <= 0
+    ) {
+      return;
+    }
+    const buffer = this.buffers.get(recordingId);
+    if (buffer === undefined || lap <= buffer.lastLap) {
+      return;
+    }
+    buffer.lastLap = lap;
+    await createLap(this.db, {
+      ownerUserId,
+      sessionId: recordingId,
+      lapNumber: lap,
+      lapTimeSeconds: lapTime,
+      fuelUsedLiters: null,
+    });
+  }
+}
+
+export async function readRecordingLines(
+  store: ObjectStore,
+  prefix: string,
+): Promise<string[]> {
+  const keys = (await store.list(`${prefix}chunks/`)).sort();
+  const lines: string[] = [];
+  for (const key of keys) {
+    const bytes = await store.get(key);
+    if (bytes === null) {
+      continue;
+    }
+    const text = gunzipSync(bytes).toString("utf8");
+    for (const line of text.split("\n")) {
+      if (line.length > 0) {
+        lines.push(line);
+      }
+    }
+  }
+  return lines;
+}
+
+export interface FramePageQuery {
+  fromLap?: number;
+  toLap?: number;
+  every: number;
+  limit: number;
+  cursor: string | null;
+}
+
+export async function pageFrames(
+  store: ObjectStore,
+  prefix: string,
+  query: FramePageQuery,
+): Promise<{ frames: unknown[]; nextCursor: string | null }> {
+  const keys = (await store.list(`${prefix}chunks/`)).sort();
+  let chunkIndex = 0;
+  let lineIndex = 0;
+  if (query.cursor !== null) {
+    const [chunk, line] = query.cursor.split(":");
+    chunkIndex = Number(chunk);
+    lineIndex = Number(line);
+  }
+  const frames: unknown[] = [];
+  let seen = 0;
+  let nextCursor: string | null = null;
+  for (let index = chunkIndex; index < keys.length; index += 1) {
+    const key = keys[index];
+    if (key === undefined) {
+      continue;
+    }
+    const bytes = await store.get(key);
+    if (bytes === null) {
+      continue;
+    }
+    const lines = gunzipSync(bytes)
+      .toString("utf8")
+      .split("\n")
+      .filter((line) => line.length > 0);
+    for (
+      let line = index === chunkIndex ? lineIndex : 0;
+      line < lines.length;
+      line += 1
+    ) {
+      const raw = lines[line];
+      if (raw === undefined) {
+        continue;
+      }
+      const message = JSON.parse(raw) as {
+        type?: string;
+        payload?: { Lap?: number };
+      };
+      const lap = message.payload?.Lap;
+      if (
+        query.fromLap !== undefined &&
+        (lap === undefined || lap < query.fromLap)
+      ) {
+        continue;
+      }
+      if (
+        query.toLap !== undefined &&
+        (lap === undefined || lap > query.toLap)
+      ) {
+        continue;
+      }
+      if (seen % query.every === 0) {
+        if (frames.length >= query.limit) {
+          nextCursor = `${index}:${line}`;
+          return { frames, nextCursor };
+        }
+        frames.push(redactForViewer(message));
+      }
+      seen += 1;
+    }
+  }
+  return { frames, nextCursor };
+}
+
+export async function applyRetention(
+  db: AppDatabase,
+  store: ObjectStore,
+  retentionDays: number,
+  now: Date,
+): Promise<number> {
+  const cutoff = new Date(now.getTime() - retentionDays * 24 * 60 * 60 * 1000);
+  const expired = await listExpiredRecordings(db, cutoff);
+  for (const session of expired) {
+    if (session.recordingObjectKey === null) {
+      continue;
+    }
+    const keys = await store.list(session.recordingObjectKey);
+    for (const key of keys) {
+      if (!key.startsWith(`${session.ownerUserId}/`)) {
+        continue;
+      }
+      await store.delete(key);
+    }
+    await clearRecording(db, session.ownerUserId, session.id);
+  }
+  return expired.length;
+}
+
+interface RawLap {
+  Lap?: number;
+  LapLastLapTime?: number;
+}
+
+interface ChunkBuffer {
+  lines: string[];
+  bytes: number;
+  index: number;
+  lastLap: number;
+  ownerUserId?: string;
+}
+
+function emptyBuffer(): ChunkBuffer {
+  return { lines: [], bytes: 0, index: 0, lastLap: 0 };
+}
+
+function pushLine(buffer: ChunkBuffer, line: string): void {
+  const text = `${line}\n`;
+  buffer.lines.push(text);
+  buffer.bytes += Buffer.byteLength(text);
+}
+
+function socketKey(message: IngestedMessage): string {
+  return `${message.ownerUserId}:${message.sessionId}`;
+}
+
+function redactValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => redactValue(item));
+  }
+  if (typeof value !== "object" || value === null) {
+    return value;
+  }
+  const record = value as Record<string, unknown>;
+  if (
+    record.type === "session.info" &&
+    record.payload &&
+    typeof record.payload === "object"
+  ) {
+    const payload = record.payload as {
+      drivers?: Array<Record<string, unknown>>;
+    };
+    if (Array.isArray(payload.drivers)) {
+      payload.drivers = payload.drivers.map((driver) => {
+        const carIdx = driver.carIdx;
+        const consented = driver.consent === true;
+        return {
+          ...driver,
+          displayName: consented ? driver.displayName : null,
+          carScreenName:
+            consented && typeof driver.carScreenName === "string"
+              ? driver.carScreenName
+              : `Driver ${String(carIdx)}`,
+        };
+      });
+    }
+  }
+  for (const key of Object.keys(record)) {
+    if (/user.?name|member.?id|cust.?id|user.?id/i.test(key)) {
+      delete record[key];
+      continue;
+    }
+    record[key] = redactValue(record[key]);
+  }
+  return record;
+}

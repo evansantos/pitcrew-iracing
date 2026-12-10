@@ -1,0 +1,2 @@
+ALTER TABLE "sessions" ADD COLUMN "iracing_session_key" text;--> statement-breakpoint
+CREATE UNIQUE INDEX "sessions_owner_iracing_key_uidx" ON "sessions" USING btree ("owner_user_id","iracing_session_key");

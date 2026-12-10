@@ -15,6 +15,8 @@ describe("loadConfig", () => {
       corsOrigins: [],
       databaseUrl,
       databasePoolMax: 10,
+      recordingRetentionDays: 30,
+      objectStorage: null,
       auth: null,
     });
   });
@@ -48,6 +50,8 @@ describe("loadConfig", () => {
       corsOrigins: ["https://pit.example", "http://localhost:3000"],
       databaseUrl,
       databasePoolMax: 10,
+      recordingRetentionDays: 30,
+      objectStorage: null,
       auth: null,
     });
   });

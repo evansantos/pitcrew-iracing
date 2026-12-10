@@ -147,6 +147,8 @@ export const sessions = pgTable(
     }).notNull(),
     endedAt: timestamp("ended_at", { withTimezone: true, mode: "date" }),
     recordingObjectKey: text("recording_object_key"),
+    /** track id, session number, and type from session.info. Not the socket. */
+    iracingSessionKey: text("iracing_session_key"),
     createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
       .notNull()
       .defaultNow(),
@@ -159,6 +161,10 @@ export const sessions = pgTable(
       foreignColumns: [relayDevices.id, relayDevices.ownerUserId],
     }).onDelete("set null"),
     index("sessions_owner_user_id_idx").on(table.ownerUserId),
+    uniqueIndex("sessions_owner_iracing_key_uidx").on(
+      table.ownerUserId,
+      table.iracingSessionKey,
+    ),
   ],
 );
 

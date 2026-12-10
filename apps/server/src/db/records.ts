@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomInt } from "node:crypto";
-import { and, asc, desc, eq, gt, isNotNull, isNull } from "drizzle-orm";
+import { and, asc, desc, eq, gt, isNotNull, isNull, lt } from "drizzle-orm";
 import type { AppDatabase } from "./client.js";
 import {
   incidents,
@@ -93,6 +93,7 @@ export async function createSession(
     sessionType: string;
     startedAt: Date;
     recordingObjectKey: string | null;
+    iracingSessionKey?: string | null;
   },
 ) {
   if (input.relayDeviceId !== null) {
@@ -114,6 +115,96 @@ export async function createSession(
     throw new Error("failed to create session");
   }
   return session;
+}
+
+export async function findOwnedSessionByIracingKey(
+  db: AppDatabase,
+  ownerUserId: string,
+  iracingSessionKey: string,
+) {
+  const [session] = await db
+    .select()
+    .from(sessions)
+    .where(
+      and(
+        eq(sessions.ownerUserId, ownerUserId),
+        eq(sessions.iracingSessionKey, iracingSessionKey),
+      ),
+    );
+  return session ?? null;
+}
+
+export async function attachIracingSession(
+  db: AppDatabase,
+  ownerUserId: string,
+  sessionId: string,
+  iracingSessionKey: string,
+) {
+  const [session] = await db
+    .update(sessions)
+    .set({ iracingSessionKey })
+    .where(
+      and(eq(sessions.ownerUserId, ownerUserId), eq(sessions.id, sessionId)),
+    )
+    .returning();
+  return session ?? null;
+}
+
+export async function markRecording(
+  db: AppDatabase,
+  ownerUserId: string,
+  sessionId: string,
+  recordingObjectKey: string,
+) {
+  await db
+    .update(sessions)
+    .set({ recordingObjectKey })
+    .where(
+      and(eq(sessions.ownerUserId, ownerUserId), eq(sessions.id, sessionId)),
+    );
+}
+
+export async function endOwnedSession(
+  db: AppDatabase,
+  ownerUserId: string,
+  sessionId: string,
+  endedAt: Date,
+) {
+  await db
+    .update(sessions)
+    .set({ endedAt })
+    .where(
+      and(eq(sessions.ownerUserId, ownerUserId), eq(sessions.id, sessionId)),
+    );
+}
+
+export async function listExpiredRecordings(
+  db: AppDatabase,
+  endedBefore: Date,
+) {
+  return db
+    .select()
+    .from(sessions)
+    .where(
+      and(
+        isNotNull(sessions.endedAt),
+        lt(sessions.endedAt, endedBefore),
+        isNotNull(sessions.recordingObjectKey),
+      ),
+    );
+}
+
+export async function clearRecording(
+  db: AppDatabase,
+  ownerUserId: string,
+  sessionId: string,
+) {
+  await db
+    .update(sessions)
+    .set({ recordingObjectKey: null })
+    .where(
+      and(eq(sessions.ownerUserId, ownerUserId), eq(sessions.id, sessionId)),
+    );
 }
 
 export async function createLap(
@@ -410,7 +501,7 @@ export async function listSessionsForOwner(
 /**
  * Deletes the session and, by cascade, its laps, stints, pit stops,
  * incidents and share links. Returns false when the caller does not own it.
- * The recording object in storage is not touched here (EVA-25).
+ * The API deletes the owner-prefixed recording objects before calling this.
  */
 export async function deleteSessionForOwner(
   db: AppDatabase,

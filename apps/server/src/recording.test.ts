@@ -1,0 +1,416 @@
+import { readFileSync } from "node:fs";
+import { gunzipSync, gzipSync } from "node:zlib";
+import { CURRENT_PROTOCOL_VERSION, parseWireMessage } from "@pitcrew/protocol";
+import type { FastifyBaseLogger } from "fastify";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { buildServer } from "./app.js";
+import type { AuthVerifier } from "./auth.js";
+import { InvalidTokenError } from "./auth.js";
+import { loadConfig } from "./config.js";
+import {
+  createRelayDevice,
+  createSession,
+  createUser,
+  endOwnedSession,
+  listLapsForOwner,
+  listSessionsForOwner,
+} from "./db/records.js";
+import { startTestDatabase, type TestDatabase } from "./db/test-database.js";
+import type { IngestedMessage, RelayMessage } from "./ingest.js";
+import { MemoryObjectStore } from "./object-store.js";
+import {
+  applyRetention,
+  iracingSessionKey,
+  pageFrames,
+  readRecordingLines,
+  recordingPrefix,
+  SessionRecorder,
+} from "./recording.js";
+
+const silentLog = {
+  error() {},
+  info() {},
+  warn() {},
+} as unknown as FastifyBaseLogger;
+
+const synthetic = (
+  JSON.parse(
+    readFileSync(
+      new URL(
+        "../../../packages/protocol/fixtures/synthetic/SYNTHETIC-race-lap-limited-64.json",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  ) as { message: { payload: Record<string, unknown> } }
+).message;
+
+const verifier: AuthVerifier = {
+  async verify(token) {
+    if (!token.startsWith("user.")) {
+      throw new InvalidTokenError("not a test token");
+    }
+    return { subject: token.slice("user.".length) };
+  },
+};
+
+function infoMessage(
+  sessionId: string,
+  seq: number,
+  trackId: number,
+  screenName = "Secret Name",
+): RelayMessage {
+  return {
+    version: CURRENT_PROTOCOL_VERSION,
+    type: "session.info" as const,
+    streamId: "relay-stream",
+    sessionId,
+    seq,
+    sentAt: "2026-06-01T12:00:00.000Z",
+    payload: {
+      track: {
+        name: trackId === 1 ? "Spa" : "Monza",
+        configName: "Grand Prix",
+        id: trackId,
+        lengthMeters: 7000,
+      },
+      session: {
+        num: 0,
+        type: "race" as const,
+        name: "Race",
+        laps: 20,
+        timeSeconds: null,
+      },
+      player: {
+        carIdx: 1,
+        carNumber: "7",
+        carScreenName: "GT3",
+        displayName: "Ada",
+      },
+      drivers: [
+        {
+          carIdx: 2,
+          carNumber: "11",
+          carClass: "GT3",
+          carScreenName: screenName,
+          consent: false as const,
+          displayName: null,
+        },
+      ],
+    },
+  } as RelayMessage;
+}
+
+function rawFrame(
+  sessionId: string,
+  seq: number,
+  lap: number,
+  lastLap: number,
+): RelayMessage {
+  return {
+    ...synthetic,
+    version: CURRENT_PROTOCOL_VERSION,
+    type: "relay.raw_frame",
+    streamId: "relay-stream",
+    sessionId,
+    seq,
+    sentAt: "2026-06-01T12:00:01.000Z",
+    payload: {
+      ...synthetic.payload,
+      Lap: lap,
+      LapLastLapTime: lastLap,
+    },
+  } as RelayMessage;
+}
+
+function sessionPayload(message: RelayMessage) {
+  if (message.type !== "session.info") {
+    throw new Error("expected session.info");
+  }
+  return message.payload;
+}
+
+function ingested(
+  ownerUserId: string,
+  deviceId: string,
+  message: RelayMessage,
+): IngestedMessage {
+  return {
+    ownerUserId,
+    deviceId,
+    sessionId: message.sessionId,
+    message,
+    receivedAt: 0,
+  };
+}
+
+describe("session recordings", () => {
+  let database: TestDatabase;
+
+  beforeAll(async () => {
+    database = await startTestDatabase();
+  }, 120_000);
+
+  afterAll(async () => {
+    await database?.close();
+  });
+
+  it("stores gzipped wire messages, real lap times, and replays them", async () => {
+    const owner = await createUser(database.db, "clerk_record");
+    const device = await createRelayDevice(database.db, owner.id, "rig");
+    const session = await createSession(database.db, {
+      ownerUserId: owner.id,
+      relayDeviceId: device.id,
+      trackName: "unknown",
+      carName: "unknown",
+      sessionType: "unknown",
+      startedAt: new Date("2026-06-01T12:00:00.000Z"),
+      recordingObjectKey: null,
+    });
+    const store = new MemoryObjectStore();
+    const recorder = new SessionRecorder(database.db, store, silentLog, 80);
+    const first = infoMessage(session.id, 0, 1);
+    await recorder.accept(ingested(owner.id, device.id, first));
+    await recorder.accept(
+      ingested(owner.id, device.id, rawFrame(session.id, 1, 1, 118.4)),
+    );
+    await recorder.settled();
+    await recorder.flush(owner.id, session.id);
+
+    const prefix = recordingPrefix(owner.id, session.id);
+    const keys = await store.list(`${prefix}chunks/`);
+    expect(keys.every((key) => key.startsWith(`${owner.id}/`))).toBe(true);
+    const bytes = await store.get(keys[0] ?? "");
+    expect(bytes).not.toBeNull();
+    const text = gunzipSync(bytes ?? new Uint8Array()).toString("utf8");
+    expect(text).toContain(JSON.stringify(first));
+
+    const lines = await readRecordingLines(store, prefix);
+    for (const line of lines) {
+      expect(parseWireMessage(JSON.parse(line)).ok).toBe(true);
+    }
+    const laps = await listLapsForOwner(database.db, owner.id, session.id);
+    expect(laps.map((lap) => lap.lapTimeSeconds)).toEqual([118.4]);
+
+    const page = await pageFrames(store, prefix, {
+      every: 1,
+      limit: 10,
+      cursor: null,
+    });
+    const served = JSON.stringify(page.frames);
+    expect(served).not.toContain("Secret Name");
+    expect(served).toContain("Driver 2");
+    expect(served).toContain("Ada");
+  });
+
+  it("ends a recording when the iRacing session identity changes and continues it on reconnect", async () => {
+    const owner = await createUser(database.db, "clerk_identity");
+    const device = await createRelayDevice(database.db, owner.id, "rig");
+    const session = await createSession(database.db, {
+      ownerUserId: owner.id,
+      relayDeviceId: device.id,
+      trackName: "unknown",
+      carName: "unknown",
+      sessionType: "unknown",
+      startedAt: new Date("2026-06-01T12:00:00.000Z"),
+      recordingObjectKey: null,
+    });
+    const store = new MemoryObjectStore();
+    const recorder = new SessionRecorder(database.db, store, silentLog);
+    const spa = infoMessage(session.id, 0, 1);
+    await recorder.accept(ingested(owner.id, device.id, spa));
+    await recorder.settled();
+    const again = new SessionRecorder(database.db, store, silentLog);
+    await again.accept(
+      ingested(owner.id, device.id, { ...spa, seq: 1 } as RelayMessage),
+    );
+    await again.settled();
+    const rows = await listSessionsForOwner(database.db, owner.id);
+    const spaRows = rows.filter(
+      (row) => row.iracingSessionKey === iracingSessionKey(sessionPayload(spa)),
+    );
+    expect(spaRows).toHaveLength(1);
+    expect(spaRows[0]?.endedAt).toBeNull();
+
+    const monza = infoMessage(session.id, 2, 2);
+    await again.accept(ingested(owner.id, device.id, monza));
+    await again.settled();
+    const after = await listSessionsForOwner(database.db, owner.id);
+    const closed = after.find(
+      (row) => row.iracingSessionKey === iracingSessionKey(sessionPayload(spa)),
+    );
+    const opened = after.find(
+      (row) =>
+        row.iracingSessionKey === iracingSessionKey(sessionPayload(monza)),
+    );
+    expect(closed?.endedAt).not.toBeNull();
+    expect(opened?.endedAt).toBeNull();
+    expect(opened?.id).not.toBe(closed?.id);
+
+    const reconnect = await createSession(database.db, {
+      ownerUserId: owner.id,
+      relayDeviceId: device.id,
+      trackName: "unknown",
+      carName: "unknown",
+      sessionType: "unknown",
+      startedAt: new Date("2026-06-01T13:00:00.000Z"),
+      recordingObjectKey: null,
+    });
+    const resumed = new SessionRecorder(database.db, store, silentLog);
+    await resumed.accept(
+      ingested(owner.id, device.id, infoMessage(reconnect.id, 0, 2)),
+    );
+    await resumed.settled();
+    const afterReconnect = await listSessionsForOwner(database.db, owner.id);
+    const placeholder = afterReconnect.find((row) => row.id === reconnect.id);
+    const stillOpen = afterReconnect.find((row) => row.id === opened?.id);
+    expect(placeholder?.endedAt).not.toBeNull();
+    expect(stillOpen?.endedAt).toBeNull();
+    expect(stillOpen?.iracingSessionKey).toBe(
+      iracingSessionKey(sessionPayload(monza)),
+    );
+  });
+
+  it("keeps ingest going when object storage fails", async () => {
+    const owner = await createUser(database.db, "clerk_fail");
+    const device = await createRelayDevice(database.db, owner.id, "rig");
+    const session = await createSession(database.db, {
+      ownerUserId: owner.id,
+      relayDeviceId: device.id,
+      trackName: "unknown",
+      carName: "unknown",
+      sessionType: "unknown",
+      startedAt: new Date("2026-06-01T12:00:00.000Z"),
+      recordingObjectKey: null,
+    });
+    const store = new MemoryObjectStore();
+    store.put = () => Promise.reject(new Error("disk full"));
+    const errors: unknown[] = [];
+    const recorder = new SessionRecorder(
+      database.db,
+      store,
+      {
+        error(payload: unknown) {
+          errors.push(payload);
+        },
+      } as unknown as FastifyBaseLogger,
+      1,
+    );
+    recorder.accept(
+      ingested(owner.id, device.id, infoMessage(session.id, 0, 9)),
+    );
+    await expect(recorder.settled()).resolves.toBeUndefined();
+    expect(errors.length).toBeGreaterThan(0);
+  });
+
+  it("drops finished recordings older than the configured retention", async () => {
+    const owner = await createUser(database.db, "clerk_retain");
+    const device = await createRelayDevice(database.db, owner.id, "rig");
+    const session = await createSession(database.db, {
+      ownerUserId: owner.id,
+      relayDeviceId: device.id,
+      trackName: "Spa",
+      carName: "GT3",
+      sessionType: "race",
+      startedAt: new Date("2020-01-01T00:00:00.000Z"),
+      recordingObjectKey: recordingPrefix(owner.id, "old"),
+    });
+    await endOwnedSession(
+      database.db,
+      owner.id,
+      session.id,
+      new Date("2020-01-02T00:00:00.000Z"),
+    );
+    const store = new MemoryObjectStore();
+    const key = `${recordingPrefix(owner.id, "old")}chunks/000000.ndjson.gz`;
+    await store.put(key, new Uint8Array([1]), "application/gzip");
+    const removed = await applyRetention(
+      database.db,
+      store,
+      30,
+      new Date("2026-06-01T00:00:00.000Z"),
+    );
+    expect(removed).toBe(1);
+    expect(await store.get(key)).toBeNull();
+  });
+
+  it("does not serve another user's frames", async () => {
+    const alice = await createUser(database.db, "clerk_frames_alice");
+    const bob = await createUser(database.db, "clerk_frames_bob");
+    const device = await createRelayDevice(database.db, alice.id, "rig");
+    const session = await createSession(database.db, {
+      ownerUserId: alice.id,
+      relayDeviceId: device.id,
+      trackName: "Spa",
+      carName: "GT3",
+      sessionType: "race",
+      startedAt: new Date("2026-06-01T12:00:00.000Z"),
+      recordingObjectKey: null,
+    });
+    const store = new MemoryObjectStore();
+    const recorder = new SessionRecorder(database.db, store, silentLog, 32);
+    await recorder.accept(
+      ingested(alice.id, device.id, infoMessage(session.id, 0, 4)),
+    );
+    await recorder.settled();
+    await recorder.flush(alice.id, session.id);
+    const app = await buildServer(
+      loadConfig({ NODE_ENV: "test", DATABASE_URL: database.databaseUrl }),
+      {
+        database: database.db,
+        verifier,
+        objectStore: store,
+      },
+    );
+    const denied = await app.inject({
+      method: "GET",
+      url: `/api/sessions/${session.id}/frames`,
+      headers: { authorization: "Bearer user.clerk_frames_bob" },
+    });
+    expect(denied.statusCode).toBe(404);
+    expect(JSON.stringify(denied.json())).not.toContain("Secret Name");
+    const allowed = await app.inject({
+      method: "GET",
+      url: `/api/sessions/${session.id}/frames?every=1&limit=10`,
+      headers: { authorization: "Bearer user.clerk_frames_alice" },
+    });
+    expect(allowed.statusCode).toBe(200);
+    expect(allowed.json().frames.length).toBeGreaterThan(0);
+    await app.close();
+    expect(bob.id).not.toBe(alice.id);
+  });
+
+  it("pages and downsamples without reading every later chunk", async () => {
+    const store = new MemoryObjectStore();
+    const prefix = "owner/sessions/paged/";
+    for (let index = 0; index < 5; index += 1) {
+      const line = JSON.stringify({
+        type: "relay.raw_frame",
+        payload: { Lap: index + 1, UserName: "Eve", MemberID: 99 },
+      });
+      await store.put(
+        `${prefix}chunks/${String(index).padStart(6, "0")}.ndjson.gz`,
+        new Uint8Array(gzipSync(Buffer.from(`${line}\n`))),
+        "application/gzip",
+      );
+    }
+    let gets = 0;
+    const original = store.get.bind(store);
+    store.get = (key) => {
+      gets += 1;
+      return original(key);
+    };
+    const page = await pageFrames(store, prefix, {
+      fromLap: 1,
+      toLap: 5,
+      every: 2,
+      limit: 1,
+      cursor: null,
+    });
+    expect(page.frames).toHaveLength(1);
+    expect(page.nextCursor).not.toBeNull();
+    expect(gets).toBeLessThan(5);
+    expect(JSON.stringify(page.frames)).not.toContain("Eve");
+    expect(JSON.stringify(page.frames)).not.toContain("MemberID");
+  });
+});
