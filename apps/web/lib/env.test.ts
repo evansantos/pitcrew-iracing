@@ -7,6 +7,7 @@ describe("readWebEnv", () => {
       apiUrl: DEV_API_URL,
       wsUrl: "ws://localhost:3001",
       clerkEnabled: false,
+      clerkFrontendHost: null,
     });
   });
 
@@ -15,6 +16,7 @@ describe("readWebEnv", () => {
       apiUrl: null,
       wsUrl: null,
       clerkEnabled: false,
+      clerkFrontendHost: null,
     });
   });
 
@@ -28,7 +30,20 @@ describe("readWebEnv", () => {
       apiUrl: "https://api.pit.example",
       wsUrl: "wss://api.pit.example",
       clerkEnabled: true,
+      clerkFrontendHost: null,
     });
+  });
+
+  it("reads the Clerk frontend host out of a publishable key", () => {
+    const host = "happy-panda-1.clerk.accounts.dev";
+    const key = `pk_test_${Buffer.from(`${host}$`).toString("base64url")}`;
+    expect(
+      readWebEnv({ NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: key }).clerkFrontendHost,
+    ).toBe(host);
+    expect(
+      readWebEnv({ NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: "pk_test_" })
+        .clerkFrontendHost,
+    ).toBe(null);
   });
 
   it("keeps an explicit socket URL", () => {
