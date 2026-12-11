@@ -161,10 +161,9 @@ export const sessions = pgTable(
       foreignColumns: [relayDevices.id, relayDevices.ownerUserId],
     }).onDelete("set null"),
     index("sessions_owner_user_id_idx").on(table.ownerUserId),
-    uniqueIndex("sessions_owner_iracing_key_uidx").on(
-      table.ownerUserId,
-      table.iracingSessionKey,
-    ),
+    uniqueIndex("sessions_owner_iracing_key_uidx")
+      .on(table.ownerUserId, table.iracingSessionKey)
+      .where(sql`${table.endedAt} is null`),
   ],
 );
 

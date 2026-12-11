@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomInt } from "node:crypto";
-import { and, asc, desc, eq, gt, isNotNull, isNull, lt } from "drizzle-orm";
+import { and, asc, desc, eq, gt, isNotNull, isNull, lt, or } from "drizzle-orm";
 import type { AppDatabase } from "./client.js";
 import {
   incidents,
@@ -129,6 +129,7 @@ export async function findOwnedSessionByIracingKey(
       and(
         eq(sessions.ownerUserId, ownerUserId),
         eq(sessions.iracingSessionKey, iracingSessionKey),
+        isNull(sessions.endedAt),
       ),
     );
   return session ?? null;
@@ -187,9 +188,11 @@ export async function listExpiredRecordings(
     .from(sessions)
     .where(
       and(
-        isNotNull(sessions.endedAt),
-        lt(sessions.endedAt, endedBefore),
         isNotNull(sessions.recordingObjectKey),
+        or(
+          and(isNotNull(sessions.endedAt), lt(sessions.endedAt, endedBefore)),
+          and(isNull(sessions.endedAt), lt(sessions.startedAt, endedBefore)),
+        ),
       ),
     );
 }

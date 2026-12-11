@@ -19,6 +19,9 @@ import type { ObjectStore } from "./object-store.js";
 /** Uncompressed bytes per object. The next chunk starts after this. */
 export const RECORDING_CHUNK_BYTES = 64 * 1024;
 
+/** Frames waiting for session.info. A relay that never sends one stops here. */
+export const PENDING_MAX_BYTES = 1024 * 1024;
+
 /**
  * The wire session.info has track id, session number, and type.
  * SessionUniqueID and SubSessionID are not on the protocol yet (EVA-10).
@@ -48,6 +51,7 @@ export class SessionRecorder {
     private readonly store: ObjectStore,
     private readonly log: FastifyBaseLogger,
     private readonly chunkBytes = RECORDING_CHUNK_BYTES,
+    private readonly pendingMaxBytes = PENDING_MAX_BYTES,
     private readonly now: () => Date = () => new Date(),
   ) {}
 
@@ -95,7 +99,18 @@ export class SessionRecorder {
         buffer.ownerUserId = message.ownerUserId;
         this.buffers.set(pendingKey, buffer);
       }
-      pushLine(buffer, JSON.stringify(message.message));
+      const line = JSON.stringify(message.message);
+      if (buffer.bytes + Buffer.byteLength(line) + 1 > this.pendingMaxBytes) {
+        if (!buffer.capped) {
+          buffer.capped = true;
+          this.log.warn(
+            { sessionId: message.sessionId },
+            "recording pending buffer full",
+          );
+        }
+        return;
+      }
+      pushLine(buffer, line);
       return;
     }
     const line = JSON.stringify(message.message);
@@ -149,13 +164,7 @@ export class SessionRecorder {
       current.iracingSessionKey !== null &&
       current.iracingSessionKey !== key
     ) {
-      await this.flush(message.ownerUserId, current.id);
-      await endOwnedSession(
-        this.db,
-        message.ownerUserId,
-        current.id,
-        this.now(),
-      );
+      await this.finish(message.ownerUserId, current.id);
     }
 
     const existing = await findOwnedSessionByIracingKey(
@@ -170,13 +179,7 @@ export class SessionRecorder {
         current.endedAt === null &&
         current.iracingSessionKey === null
       ) {
-        await this.flush(message.ownerUserId, current.id);
-        await endOwnedSession(
-          this.db,
-          message.ownerUserId,
-          current.id,
-          this.now(),
-        );
+        await this.finish(message.ownerUserId, current.id);
       }
       await markRecording(
         this.db,
@@ -311,8 +314,18 @@ export class SessionRecorder {
   }
 
   async closeOpen(ownerUserId: string, sessionId: string): Promise<void> {
+    await this.finish(ownerUserId, sessionId);
+  }
+
+  /** How many chunk buffers this process is still holding. */
+  bufferCount(): number {
+    return this.buffers.size;
+  }
+
+  private async finish(ownerUserId: string, sessionId: string): Promise<void> {
     await this.flush(ownerUserId, sessionId);
     await endOwnedSession(this.db, ownerUserId, sessionId, this.now());
+    this.buffers.delete(sessionId);
   }
 
   private async noteLap(
@@ -451,6 +464,9 @@ export async function applyRetention(
   const cutoff = new Date(now.getTime() - retentionDays * 24 * 60 * 60 * 1000);
   const expired = await listExpiredRecordings(db, cutoff);
   for (const session of expired) {
+    if (session.endedAt === null) {
+      await endOwnedSession(db, session.ownerUserId, session.id, now);
+    }
     if (session.recordingObjectKey === null) {
       continue;
     }
@@ -477,6 +493,7 @@ interface ChunkBuffer {
   index: number;
   lastLap: number;
   ownerUserId?: string;
+  capped?: boolean;
 }
 
 function emptyBuffer(): ChunkBuffer {
@@ -511,15 +528,10 @@ function redactValue(value: unknown): unknown {
     };
     if (Array.isArray(payload.drivers)) {
       payload.drivers = payload.drivers.map((driver) => {
-        const carIdx = driver.carIdx;
         const consented = driver.consent === true;
         return {
           ...driver,
           displayName: consented ? driver.displayName : null,
-          carScreenName:
-            consented && typeof driver.carScreenName === "string"
-              ? driver.carScreenName
-              : `Driver ${String(carIdx)}`,
         };
       });
     }

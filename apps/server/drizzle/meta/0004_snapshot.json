@@ -636,6 +636,7 @@
             }
           ],
           "isUnique": true,
+          "where": "\"sessions\".\"ended_at\" is null",
           "concurrently": false,
           "method": "btree",
           "with": {}

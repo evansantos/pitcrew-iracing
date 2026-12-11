@@ -24,6 +24,7 @@ import {
   pageFrames,
   readRecordingLines,
   recordingPrefix,
+  redactForViewer,
   SessionRecorder,
 } from "./recording.js";
 
@@ -58,7 +59,7 @@ function infoMessage(
   sessionId: string,
   seq: number,
   trackId: number,
-  screenName = "Secret Name",
+  screenName = "Ferrari 296",
 ): RelayMessage {
   return {
     version: CURRENT_PROTOCOL_VERSION,
@@ -198,9 +199,24 @@ describe("session recordings", () => {
       cursor: null,
     });
     const served = JSON.stringify(page.frames);
-    expect(served).not.toContain("Secret Name");
-    expect(served).toContain("Driver 2");
+    expect(served).toContain("Ferrari 296");
     expect(served).toContain("Ada");
+    const redacted = redactForViewer({
+      type: "session.info",
+      payload: {
+        drivers: [
+          {
+            carIdx: 2,
+            carScreenName: "Ferrari 296",
+            consent: false,
+            displayName: "Secret Name",
+          },
+        ],
+      },
+    });
+    const redactedText = JSON.stringify(redacted);
+    expect(redactedText).toContain("Ferrari 296");
+    expect(redactedText).not.toContain("Secret Name");
   });
 
   it("ends a recording when the iRacing session identity changes and continues it on reconnect", async () => {
@@ -412,5 +428,129 @@ describe("session recordings", () => {
     expect(gets).toBeLessThan(5);
     expect(JSON.stringify(page.frames)).not.toContain("Eve");
     expect(JSON.stringify(page.frames)).not.toContain("MemberID");
+  });
+
+  it("records a later race at the same track as a new session", async () => {
+    const owner = await createUser(database.db, "clerk_same_key");
+    const device = await createRelayDevice(database.db, owner.id, "rig");
+    const first = await createSession(database.db, {
+      ownerUserId: owner.id,
+      relayDeviceId: device.id,
+      trackName: "unknown",
+      carName: "unknown",
+      sessionType: "unknown",
+      startedAt: new Date("2026-06-01T12:00:00.000Z"),
+      recordingObjectKey: null,
+    });
+    const store = new MemoryObjectStore();
+    const recorder = new SessionRecorder(database.db, store, silentLog, 32);
+    const spa = infoMessage(first.id, 0, 1);
+    await recorder.accept(ingested(owner.id, device.id, spa));
+    await recorder.settled();
+    await recorder.closeOpen(owner.id, first.id);
+    expect(recorder.bufferCount()).toBe(0);
+
+    const later = await createSession(database.db, {
+      ownerUserId: owner.id,
+      relayDeviceId: device.id,
+      trackName: "unknown",
+      carName: "unknown",
+      sessionType: "unknown",
+      startedAt: new Date("2026-06-08T12:00:00.000Z"),
+      recordingObjectKey: null,
+    });
+    const again = new SessionRecorder(database.db, store, silentLog, 32);
+    await again.accept(
+      ingested(owner.id, device.id, infoMessage(later.id, 0, 1)),
+    );
+    await again.accept(
+      ingested(owner.id, device.id, rawFrame(later.id, 1, 1, 90.2)),
+    );
+    await again.settled();
+    await again.flush(owner.id, later.id);
+
+    const rows = await listSessionsForOwner(database.db, owner.id);
+    const sameKey = rows.filter(
+      (row) => row.iracingSessionKey === iracingSessionKey(sessionPayload(spa)),
+    );
+    expect(sameKey).toHaveLength(2);
+    expect(sameKey.find((row) => row.id === first.id)?.endedAt).not.toBeNull();
+    expect(sameKey.find((row) => row.id === later.id)?.endedAt).toBeNull();
+    const oldLines = await readRecordingLines(
+      store,
+      recordingPrefix(owner.id, first.id),
+    );
+    const newLines = await readRecordingLines(
+      store,
+      recordingPrefix(owner.id, later.id),
+    );
+    expect(oldLines.some((line) => line.includes("90.2"))).toBe(false);
+    expect(newLines.some((line) => line.includes("90.2"))).toBe(true);
+  });
+
+  it("drops frames that arrive before session.info once the pending cap is full", async () => {
+    const owner = await createUser(database.db, "clerk_pending");
+    const device = await createRelayDevice(database.db, owner.id, "rig");
+    const session = await createSession(database.db, {
+      ownerUserId: owner.id,
+      relayDeviceId: device.id,
+      trackName: "unknown",
+      carName: "unknown",
+      sessionType: "unknown",
+      startedAt: new Date("2026-06-01T12:00:00.000Z"),
+      recordingObjectKey: null,
+    });
+    const store = new MemoryObjectStore();
+    const recorder = new SessionRecorder(
+      database.db,
+      store,
+      silentLog,
+      64 * 1024,
+      80,
+    );
+    for (let seq = 1; seq <= 10; seq += 1) {
+      recorder.accept(
+        ingested(owner.id, device.id, rawFrame(session.id, seq, 0, 0)),
+      );
+    }
+    await recorder.settled();
+    await recorder.accept(
+      ingested(owner.id, device.id, infoMessage(session.id, 11, 3)),
+    );
+    await recorder.settled();
+    await recorder.flush(owner.id, session.id);
+    const lines = await readRecordingLines(
+      store,
+      recordingPrefix(owner.id, session.id),
+    );
+    expect(lines.length).toBeLessThan(11);
+    expect(lines.some((line) => line.includes("session.info"))).toBe(true);
+  });
+
+  it("ends an open recording that started before the retention window", async () => {
+    const owner = await createUser(database.db, "clerk_stale");
+    const device = await createRelayDevice(database.db, owner.id, "rig");
+    const session = await createSession(database.db, {
+      ownerUserId: owner.id,
+      relayDeviceId: device.id,
+      trackName: "Spa",
+      carName: "GT3",
+      sessionType: "race",
+      startedAt: new Date("2020-01-01T00:00:00.000Z"),
+      recordingObjectKey: recordingPrefix(owner.id, "stale"),
+    });
+    const store = new MemoryObjectStore();
+    const key = `${recordingPrefix(owner.id, "stale")}chunks/000000.ndjson.gz`;
+    await store.put(key, new Uint8Array([1]), "application/gzip");
+    const removed = await applyRetention(
+      database.db,
+      store,
+      30,
+      new Date("2026-06-01T00:00:00.000Z"),
+    );
+    expect(removed).toBe(1);
+    expect(await store.get(key)).toBeNull();
+    const rows = await listSessionsForOwner(database.db, owner.id);
+    expect(rows.find((row) => row.id === session.id)?.endedAt).not.toBeNull();
   });
 });
