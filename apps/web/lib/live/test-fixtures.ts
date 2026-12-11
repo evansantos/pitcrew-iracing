@@ -1,15 +1,19 @@
 import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { DomainSnapshotPayload, WireMessage } from "@pitcrew/protocol";
 
 /**
  * Test helpers built on the protocol's canonical fixture, so the web tests
  * fail when the wire contract changes. Not imported by app code.
  */
+// A path, not a URL object: under jsdom the global URL is jsdom's, which
+// readFileSync does not accept.
 const canonical = JSON.parse(
   readFileSync(
-    new URL(
+    resolve(
+      dirname(fileURLToPath(import.meta.url)),
       "../../../../packages/protocol/fixtures/canonical.json",
-      import.meta.url,
     ),
     "utf8",
   ),
