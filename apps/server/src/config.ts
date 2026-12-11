@@ -1,4 +1,5 @@
 import { type ZodError, z } from "zod";
+import type { S3ObjectStorageConfig } from "./object-store.js";
 
 const NODE_ENVS = ["development", "production", "test"] as const;
 const LOG_LEVELS = [
@@ -22,6 +23,10 @@ export interface ServerConfig {
   corsOrigins: string[];
   databaseUrl: string;
   databasePoolMax: number;
+  /** Days to keep a finished recording. Not 90; EVA-7 has not measured frame size. */
+  recordingRetentionDays: number;
+  /** Null uses in-memory storage outside production. Production requires this. */
+  objectStorage: S3ObjectStorageConfig | null;
   /** Null when sign-in is not configured. buildServer refuses that in production. */
   auth: AuthConfig | null;
 }
@@ -52,6 +57,12 @@ const KNOWN_ENV = [
   "AUTH_ISSUER",
   "AUTH_JWKS_URL",
   "AUTH_AUTHORIZED_PARTIES",
+  "RECORDING_RETENTION_DAYS",
+  "OBJECT_STORAGE_BUCKET",
+  "OBJECT_STORAGE_REGION",
+  "OBJECT_STORAGE_ENDPOINT",
+  "OBJECT_STORAGE_ACCESS_KEY_ID",
+  "OBJECT_STORAGE_SECRET_ACCESS_KEY",
 ] as const;
 
 /**
@@ -128,6 +139,27 @@ const envSchema = z.object({
       }
     })
     .transform((value) => Number(value)),
+  RECORDING_RETENTION_DAYS: z
+    .string()
+    .default("30")
+    .superRefine((value, ctx) => {
+      if (
+        !/^[0-9]+$/.test(value) ||
+        Number(value) < 1 ||
+        Number(value) > 3650
+      ) {
+        ctx.addIssue({
+          code: "custom",
+          message: "must be a whole number of days from 1 to 3650",
+        });
+      }
+    })
+    .transform((value) => Number(value)),
+  OBJECT_STORAGE_BUCKET: z.string().min(1).optional(),
+  OBJECT_STORAGE_REGION: z.string().min(1).default("us-east-1"),
+  OBJECT_STORAGE_ENDPOINT: z.string().optional(),
+  OBJECT_STORAGE_ACCESS_KEY_ID: z.string().min(1).optional(),
+  OBJECT_STORAGE_SECRET_ACCESS_KEY: z.string().min(1).optional(),
   AUTH_ISSUER: httpsUrl().optional(),
   AUTH_JWKS_URL: httpsUrl().optional(),
   AUTH_AUTHORIZED_PARTIES: z
@@ -162,7 +194,58 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     corsOrigins: parsed.data.CORS_ORIGINS,
     databaseUrl: parsed.data.DATABASE_URL,
     databasePoolMax: parsed.data.DATABASE_POOL_MAX,
+    recordingRetentionDays: parsed.data.RECORDING_RETENTION_DAYS,
+    objectStorage: objectStorageConfig(parsed.data),
     auth,
+  };
+}
+
+function objectStorageConfig(data: {
+  OBJECT_STORAGE_BUCKET?: string | undefined;
+  OBJECT_STORAGE_REGION: string;
+  OBJECT_STORAGE_ENDPOINT?: string | undefined;
+  OBJECT_STORAGE_ACCESS_KEY_ID?: string | undefined;
+  OBJECT_STORAGE_SECRET_ACCESS_KEY?: string | undefined;
+}): S3ObjectStorageConfig | null {
+  const bucket = data.OBJECT_STORAGE_BUCKET;
+  const accessKeyId = data.OBJECT_STORAGE_ACCESS_KEY_ID;
+  const secretAccessKey = data.OBJECT_STORAGE_SECRET_ACCESS_KEY;
+  if (
+    bucket === undefined &&
+    accessKeyId === undefined &&
+    secretAccessKey === undefined
+  ) {
+    return null;
+  }
+  const problems: string[] = [];
+  if (bucket === undefined) {
+    problems.push(
+      "- OBJECT_STORAGE_BUCKET: is required when object storage is configured",
+    );
+  }
+  if (accessKeyId === undefined) {
+    problems.push(
+      "- OBJECT_STORAGE_ACCESS_KEY_ID: is required when object storage is configured",
+    );
+  }
+  if (secretAccessKey === undefined) {
+    problems.push(
+      "- OBJECT_STORAGE_SECRET_ACCESS_KEY: is required when object storage is configured",
+    );
+  }
+  if (
+    bucket === undefined ||
+    accessKeyId === undefined ||
+    secretAccessKey === undefined
+  ) {
+    throw new ConfigError(`Invalid server config:\n${problems.join("\n")}`);
+  }
+  return {
+    bucket,
+    region: data.OBJECT_STORAGE_REGION,
+    endpoint: data.OBJECT_STORAGE_ENDPOINT ?? null,
+    accessKeyId,
+    secretAccessKey,
   };
 }
 

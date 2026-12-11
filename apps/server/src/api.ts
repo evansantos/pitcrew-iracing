@@ -27,6 +27,8 @@ import type {
   users,
 } from "./db/schema.js";
 import type { LiveGrant } from "./live.js";
+import type { ObjectStore } from "./object-store.js";
+import { pageFrames } from "./recording.js";
 import { SHARE_LIMITS } from "./share-limits.js";
 
 export interface ApiRateLimit {
@@ -55,6 +57,8 @@ export interface ApiDependencies {
   shareLinkViewerCount?: (shareLinkId: string) => number;
   /** Called after a share link is revoked, so its spectators can be closed. */
   onShareLinkRevoked?: (shareLinkId: string) => void;
+  /** Owner-prefixed recordings. Without it, frame reads answer 404. */
+  objectStore?: ObjectStore;
 }
 
 /** The caller's internal user row. Its `clerkSubject` never leaves the server. */
@@ -290,6 +294,52 @@ export async function registerApi(
         },
       );
 
+      api.get(
+        "/sessions/:id/frames",
+        {
+          config,
+          schema: {
+            params: sessionParams,
+            querystring: z.object({
+              fromLap: z.coerce.number().int().nonnegative().optional(),
+              toLap: z.coerce.number().int().nonnegative().optional(),
+              every: z.coerce.number().int().min(1).max(1000).default(1),
+              limit: z.coerce.number().int().min(1).max(5000).default(500),
+              cursor: z.string().min(1).optional(),
+            }),
+          },
+        },
+        async (request) => {
+          const ownerUserId = requireUser(request).id;
+          const session = await getSessionForOwner(
+            deps.db,
+            ownerUserId,
+            request.params.id,
+          );
+          if (
+            session?.recordingObjectKey == null ||
+            deps.objectStore === undefined
+          ) {
+            throw httpError(404);
+          }
+          if (!session.recordingObjectKey.startsWith(`${ownerUserId}/`)) {
+            throw httpError(404);
+          }
+          const page = await pageFrames(
+            deps.objectStore,
+            session.recordingObjectKey,
+            {
+              fromLap: request.query.fromLap,
+              toLap: request.query.toLap,
+              every: request.query.every,
+              limit: request.query.limit,
+              cursor: request.query.cursor ?? null,
+            },
+          );
+          return page;
+        },
+      );
+
       api.delete(
         "/sessions/:id",
         {
@@ -302,9 +352,29 @@ export async function registerApi(
           },
         },
         async (request, reply) => {
+          const ownerUserId = requireUser(request).id;
+          const session = await getSessionForOwner(
+            deps.db,
+            ownerUserId,
+            request.params.id,
+          );
+          if (
+            session?.recordingObjectKey != null &&
+            deps.objectStore !== undefined &&
+            session.recordingObjectKey.startsWith(`${ownerUserId}/`)
+          ) {
+            const keys = await deps.objectStore.list(
+              session.recordingObjectKey,
+            );
+            for (const key of keys) {
+              if (key.startsWith(`${ownerUserId}/`)) {
+                await deps.objectStore.delete(key);
+              }
+            }
+          }
           const deleted = await deleteSessionForOwner(
             deps.db,
-            requireUser(request).id,
+            ownerUserId,
             request.params.id,
           );
           if (!deleted) {

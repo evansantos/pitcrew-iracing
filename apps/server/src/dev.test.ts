@@ -34,6 +34,8 @@ describe("withDevNodeEnv", () => {
       corsOrigins: [],
       databaseUrl,
       databasePoolMax: 10,
+      recordingRetentionDays: 30,
+      objectStorage: null,
       auth: null,
     });
   });

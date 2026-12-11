@@ -26,6 +26,12 @@ import { type AppDatabase, openDatabase } from "./db/client.js";
 import { IngestGateway, type IngestLimits } from "./ingest.js";
 import { LiveHub, LiveTicketStore } from "./live.js";
 import { registerLive } from "./live-socket.js";
+import {
+  MemoryObjectStore,
+  type ObjectStore,
+  S3ObjectStore,
+} from "./object-store.js";
+import { applyRetention, SessionRecorder } from "./recording.js";
 import { DEFAULT_RELAY_PAIR_RATE_LIMIT, registerRelay } from "./relay.js";
 import { DEFAULT_SHARE_JOIN_RATE_LIMIT, registerShare } from "./share.js";
 
@@ -62,6 +68,8 @@ export interface BuildServerOptions {
   /** Defaults to a hub with DEFAULT_LIVE_LIMITS. */
   liveHub?: LiveHub;
   liveTickets?: LiveTicketStore;
+  /** Defaults to S3 from config, or memory outside production. */
+  objectStore?: ObjectStore;
 }
 
 export async function buildServer(
@@ -174,6 +182,11 @@ export async function buildServer(
 
   const gateway =
     options.ingestGateway ?? new IngestGateway(options.ingestLimits);
+  const objectStore = objectStoreFor(config, options.objectStore);
+  const recorder = new SessionRecorder(database, objectStore, app.log);
+  gateway.onAccepted((message) => {
+    recorder.accept(message);
+  });
   const hub = options.liveHub ?? new LiveHub();
   const liveTickets = options.liveTickets ?? new LiveTicketStore();
   // Session info goes straight to viewers. Raw frames wait for EVA-16 to turn
@@ -218,6 +231,7 @@ export async function buildServer(
     onShareLinkRevoked: (shareLinkId) => {
       hub.disconnectShareLink(shareLinkId);
     },
+    objectStore,
   });
   await registerShare(app, {
     db: database,
@@ -230,6 +244,25 @@ export async function buildServer(
     pairRateLimit: options.relayPairRateLimit ?? DEFAULT_RELAY_PAIR_RATE_LIMIT,
     gateway,
   });
+  const retention = setInterval(
+    () => {
+      void applyRetention(
+        database,
+        objectStore,
+        config.recordingRetentionDays,
+        new Date(),
+      ).catch((error: unknown) => {
+        app.log.error({ err: error }, "recording retention failed");
+      });
+    },
+    60 * 60 * 1000,
+  );
+  retention.unref();
+  app.addHook("onClose", async () => {
+    clearInterval(retention);
+    await recorder.flushAll();
+  });
+
   await registerLive(app, {
     db: database,
     hub,
@@ -250,6 +283,24 @@ export async function buildServer(
   });
 
   return app;
+}
+
+function objectStoreFor(
+  config: ServerConfig,
+  override: ObjectStore | undefined,
+): ObjectStore {
+  if (override !== undefined) {
+    return override;
+  }
+  if (config.objectStorage !== null) {
+    return new S3ObjectStore(config.objectStorage);
+  }
+  if (config.nodeEnv === "production") {
+    throw new ConfigError(
+      "Invalid server config:\n- OBJECT_STORAGE_BUCKET, OBJECT_STORAGE_ACCESS_KEY_ID, and OBJECT_STORAGE_SECRET_ACCESS_KEY are required in production",
+    );
+  }
+  return new MemoryObjectStore();
 }
 
 function verifierFor(config: ServerConfig): AuthVerifier {
