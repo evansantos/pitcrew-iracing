@@ -187,6 +187,9 @@ export async function buildServer(
   gateway.onAccepted((message) => {
     recorder.accept(message);
   });
+  gateway.onClosed((connection) => {
+    recorder.release(connection.ownerUserId, connection.sessionId);
+  });
   const hub = options.liveHub ?? new LiveHub();
   const liveTickets = options.liveTickets ?? new LiveTicketStore();
   // Session info goes straight to viewers. Raw frames wait for EVA-16 to turn

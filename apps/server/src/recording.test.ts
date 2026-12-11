@@ -553,4 +553,56 @@ describe("session recordings", () => {
     const rows = await listSessionsForOwner(database.db, owner.id);
     expect(rows.find((row) => row.id === session.id)?.endedAt).not.toBeNull();
   });
+
+  it("frees a pending buffer when the relay disconnects without session.info", async () => {
+    const owner = await createUser(database.db, "clerk_disconnect");
+    const device = await createRelayDevice(database.db, owner.id, "rig");
+    const session = await createSession(database.db, {
+      ownerUserId: owner.id,
+      relayDeviceId: device.id,
+      trackName: "unknown",
+      carName: "unknown",
+      sessionType: "unknown",
+      startedAt: new Date("2026-06-01T12:00:00.000Z"),
+      recordingObjectKey: null,
+    });
+    const store = new MemoryObjectStore();
+    const recorder = new SessionRecorder(database.db, store, silentLog);
+    recorder.accept(
+      ingested(owner.id, device.id, rawFrame(session.id, 1, 0, 0)),
+    );
+    await recorder.settled();
+    expect(recorder.bufferCount()).toBe(1);
+    expect(recorder.socketCount()).toBe(0);
+
+    recorder.release(owner.id, session.id);
+    await recorder.settled();
+    expect(recorder.bufferCount()).toBe(0);
+    expect(recorder.socketCount()).toBe(0);
+    expect(await store.list(recordingPrefix(owner.id, session.id))).toEqual([]);
+  });
+
+  it("drops the socket's recording when the session ends", async () => {
+    const owner = await createUser(database.db, "clerk_socket_end");
+    const device = await createRelayDevice(database.db, owner.id, "rig");
+    const session = await createSession(database.db, {
+      ownerUserId: owner.id,
+      relayDeviceId: device.id,
+      trackName: "unknown",
+      carName: "unknown",
+      sessionType: "unknown",
+      startedAt: new Date("2026-06-01T12:00:00.000Z"),
+      recordingObjectKey: null,
+    });
+    const store = new MemoryObjectStore();
+    const recorder = new SessionRecorder(database.db, store, silentLog);
+    await recorder.accept(
+      ingested(owner.id, device.id, infoMessage(session.id, 0, 5)),
+    );
+    await recorder.settled();
+    expect(recorder.socketCount()).toBe(1);
+    await recorder.closeOpen(owner.id, session.id);
+    expect(recorder.socketCount()).toBe(0);
+    expect(recorder.bufferCount()).toBe(0);
+  });
 });
