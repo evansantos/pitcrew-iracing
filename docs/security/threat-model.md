@@ -1,6 +1,6 @@
 # Threat model
 
-- **Status:** Reviewed against `v2` at the EVA-41 change. Recordings are called out separately because EVA-25 is not merged.
+- **Status:** Reviewed against `v2` after EVA-25 merged (`229f5fd`). Recordings below match that code.
 - **Ticket:** [EVA-41](https://linear.app/evandros-madness/issue/EVA-41/d-03-security-hardening-review)
 - **Scope:** The v2 tree in this repository. `main` and the `legacy-final` tag are not rewritten. The legacy relay zip and `.claude/settings.local.json` stay with the legacy repo until [EVA-44](https://linear.app/evandros-madness/issue/EVA-44/m-03-cutover-switch-dns-retire-legacy-relay-and-repo).
 
@@ -22,6 +22,7 @@ browser (live ticket)    --WSS---->  Fastify /live
 spectator (share code)   --HTTPS-->  POST /share/live-ticket, then /live
 desktop relay (device token) --WSS->  /relay/ingest
 Fastify                  --SQL---->  Postgres (owner id on every row)
+Fastify                  --HTTPS-->  S3-compatible object storage (owner-prefixed keys)
 ```
 
 The relay and the browser are different callers. A relay token is not a Clerk token, and a share code is not either. Fan-out across server processes waits on EVA-7. Until then, live state and ingest limits are per process.
@@ -36,7 +37,7 @@ Every `/api` route requires a Clerk bearer token (`apps/server/src/api.ts`). The
 | `GET /relay/ingest` | Not publish into the first user's session                   | Device token hash, then `canRelayPublishToSession`. A foreign session is 404                                              |
 | `GET /live`         | Not attach to a session they do not own                     | Single-use ticket issued only after an owner check or a live share link. Connect checks the session or the link again     |
 | Share link          | Watch one live session until the link expires or is revoked | Code is hashed. Unknown, expired, revoked, and ended sessions all answer 404. Spectators do not receive `session.viewers` |
-| Recordings          | See the recordings section. Not on `v2` yet                 | Owner-prefixed keys and an owner-only frames route, recheck after merge                                                   |
+| Recordings          | Not read another driver's frames or objects                 | Owner-prefixed keys. `GET /api/sessions/:id/frames` is owner-only and refuses a key outside that prefix                    |
 
 The ingest gateway stamps `ownerUserId`, `deviceId`, and `sessionId` from the socket, not from the message (`apps/server/src/ingest.ts`). A message whose `sessionId` does not match the socket is rejected. `LiveHub.publish` delivers only to viewers attached to `message.sessionId`. `LiveHub.attach` does not look up a different session than the grant.
 
@@ -93,16 +94,16 @@ Clerk session tokens are RS256, exact issuer, `azp` in `AUTH_AUTHORIZED_PARTIES`
 - `Cross-Origin-Opener-Policy` is `same-origin`, or `same-origin-allow-popups` when Clerk is on, so an OAuth popup can still close.
 - `Strict-Transport-Security` is sent only when `NODE_ENV` is `production`. Browsers ignore it on plain HTTP.
 
-## Recordings (recheck after EVA-25 merges)
+## Recordings
 
-EVA-25 is [PR #25](https://github.com/evansantos/pitcrew-iracing/pull/25) and is not on `v2` yet. This section describes that design. Recheck it against the merged code before calling recordings covered.
+Checked against the merged EVA-25 code (`229f5fd`, [PR #25](https://github.com/evansantos/pitcrew-iracing/pull/25)).
 
-- Object keys are `{ownerUserId}/sessions/{sessionId}/chunks/…`. The owner id is the internal user id, not the Clerk subject.
-- `GET /api/sessions/:id/frames` loads the session with `getSessionForOwner`. Another user's id is 404. The handler also refuses a stored key that does not start with `{ownerUserId}/`.
-- The session id in the route is a UUID. The object key is taken from the row, not concatenated from a free-form path, so there is no path traversal into another prefix.
-- Deleting a session lists and deletes only keys under that owner prefix.
-- Served frames redact other drivers (no display name without consent; screen name becomes `Driver {carIdx}`) and drop keys that look like a user name or member id. The racer's own name may remain. Raw gzip chunks are not a download route.
-- Retention is `RECORDING_RETENTION_DAYS` (default 30, not 90) and skips keys outside the owner's prefix.
+- Chunks are gzipped NDJSON of the wire message, at `{ownerUserId}/sessions/{sessionId}/chunks/`. The owner id is the internal user id, not the Clerk subject. The store signs S3-compatible HTTP itself (`apps/server/src/object-store.ts`). There is no AWS SDK. A custom endpoint uses path-style URLs. Credentials stay in the process environment and are not logged.
+- The iRacing identity is `track.id:session.num:session.type` (`SessionUniqueID` is still not on the wire). `findOwnedSessionByIracingKey` matches only a row with `ended_at` null. The unique index is partial on that same condition, so a later race at the same track is a new session and does not append to last week's objects.
+- `GET /api/sessions/:id/frames` loads the session with `getSessionForOwner`. Another user's id is 404. The handler refuses a stored key that does not start with `{ownerUserId}/`. The session id in the route is a UUID. The object key comes from the row, not from a path built out of the request, so there is no path traversal into another prefix. Pages use `fromLap`, `toLap`, `every`, `limit`, and `cursor`.
+- Deleting a session lists and deletes only keys under that owner prefix. Retention (`RECORDING_RETENTION_DAYS`, default 30, not 90) does the same, and also closes an open recording whose `started_at` is older than the window before deleting its objects.
+- Served frames null a driver's `displayName` unless `consent` is true, and drop keys that look like a user name or member id. `carScreenName` stays: it is the car, not the driver. The racer's own name may remain. Raw gzip chunks are not a download route.
+- Frames that arrive before `session.info` sit in a pending buffer capped at 1 MiB. That buffer is not freed when the socket closes without `session.info`, and `socketRecording` is not dropped on close. That leak is [EVA-52](https://linear.app/evandros-madness/issue/EVA-52/s-09-free-recording-buffers-for-relays-that-never-send-sessioninfo), not part of this review.
 
 ## Dependency audit and secrets
 
@@ -112,7 +113,7 @@ CI runs gitleaks 8.30.1 over the full git history (`gitleaks detect`), without r
 
 ## Follow-ups
 
-- Recheck the recordings section when EVA-25 merges.
+- Free a pending recording buffer when its relay socket closes without `session.info` ([EVA-52](https://linear.app/evandros-madness/issue/EVA-52/s-09-free-recording-buffers-for-relays-that-never-send-sessioninfo)). The cap is already 1 MiB.
 - Pepper share-code hashes, or lengthen the code, so a database copy is not an offline search of 2^30 values.
 - Set `trustProxy` only after EVA-7 names the proxy. Do not trust `X-Forwarded-For` before that.
 - Bump the moderate `esbuild`, `minimatch`, and `glob` advisories via Renovate.
