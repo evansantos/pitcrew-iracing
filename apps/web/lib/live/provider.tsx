@@ -81,6 +81,20 @@ function LiveSession({
     return () => connection.stop();
   }, [store, wsUrl]);
 
+  return <LiveStoreProvider store={store}>{children}</LiveStoreProvider>;
+}
+
+/**
+ * Hands an existing store to `useLive` without opening a socket. Tests and
+ * previews use it with a store they drive by hand.
+ */
+export function LiveStoreProvider({
+  store,
+  children,
+}: {
+  store: LiveStore;
+  children: ReactNode;
+}) {
   return <LiveStoreContext value={store}>{children}</LiveStoreContext>;
 }
 

@@ -7,6 +7,7 @@ import {
   getTranslations,
   setRequestLocale,
 } from "next-intl/server";
+import { Link } from "@/i18n/navigation";
 import { routing } from "@/i18n/routing";
 import { ApiUnavailableError } from "@/lib/api";
 import { serverApi } from "@/lib/server-api";
@@ -84,6 +85,14 @@ export default async function SessionsPage({
                   })}
                 </dd>
               </dl>
+              {session.endedAt === null && (
+                <Link
+                  href={`/sessions/${session.id}/live`}
+                  className="mt-3 inline-block text-sm font-medium underline-offset-4 hover:underline"
+                >
+                  {t("watchLive")}
+                </Link>
+              )}
               {session.hasRecording && (
                 <p className="mt-2 text-sm text-muted-foreground">
                   {t("recording")}

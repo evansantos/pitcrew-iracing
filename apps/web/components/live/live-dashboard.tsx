@@ -1,0 +1,79 @@
+"use client";
+
+import type { UnitSystem } from "@pitcrew/core";
+import { useTranslations } from "next-intl";
+import { DEFAULT_REDLINE_RPM } from "@/lib/live/dashboard";
+import { useLive } from "@/lib/live/provider";
+import {
+  selectEndReason,
+  selectHasData,
+  selectStatus,
+} from "@/lib/live/selectors";
+import { DamageIndicator } from "./damage-indicator";
+import { LapTimes } from "./lap-times";
+import { LiveGauges } from "./live-gauges";
+import { SessionInfo } from "./session-info";
+
+export interface LiveDashboardProps {
+  units: UnitSystem;
+  /** The protocol has no redline yet; see `DEFAULT_REDLINE_RPM`. */
+  redlineRpm?: number;
+}
+
+/**
+ * The live dashboard's top rows: damage across the top when there is some,
+ * then gauges, lap times and session info. Render it inside a live provider.
+ */
+export function LiveDashboard({
+  units,
+  redlineRpm = DEFAULT_REDLINE_RPM,
+}: LiveDashboardProps) {
+  return (
+    <div className="flex flex-col gap-4">
+      <LiveStatusBanner />
+      <DamageIndicator />
+      <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+        <LiveGauges units={units} redlineRpm={redlineRpm} />
+        <LapTimes />
+        <SessionInfo units={units} />
+      </div>
+    </div>
+  );
+}
+
+/** Says why there is nothing to show yet, or why the view stopped. */
+export function LiveStatusBanner() {
+  const t = useTranslations("live");
+  const status = useLive(selectStatus);
+  const endReason = useLive(selectEndReason);
+  const hasData = useLive(selectHasData);
+
+  let message: string | null = null;
+  let alert = false;
+  if (status === "ended" && endReason !== null) {
+    message = t(`ended.${endReason}`);
+    alert = endReason !== "session_ended";
+  } else if (status === "reconnecting") {
+    message = t("status.reconnecting");
+  } else if (status === "connecting" || status === "idle") {
+    message = hasData ? null : t("status.connecting");
+  } else if (status === "open" && !hasData) {
+    message = t("status.waiting");
+  }
+
+  // One live region that stays mounted, so changes are announced once.
+  return (
+    <p
+      role={alert ? "alert" : "status"}
+      className={
+        message === null
+          ? "sr-only"
+          : alert
+            ? "rounded-lg border border-destructive px-4 py-2 text-sm text-destructive"
+            : "rounded-lg border px-4 py-2 text-sm text-muted-foreground"
+      }
+    >
+      {message}
+    </p>
+  );
+}

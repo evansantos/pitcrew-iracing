@@ -141,6 +141,15 @@ An owner can let others watch a running session without an account (EVA-26).
 - Dropped sockets reconnect with backoff (0.5 s doubling to 15 s, at least 5 s after a 1013). Codes 4004, 4005 and 4006, a ticket answered 401, 403 or 404, and an `upgrade_required` stop for good and set `endReason`.
 - The state lives in a zustand store. Selectors return single values, so a gauge reading RPM does not re-render when only fuel changes.
 
+The live dashboard (EVA-30) is at `/<locale>/sessions/<id>/live`, and the sessions list links to it while a session is open. Its parts are in `apps/web/components/live/`:
+
+- `LiveGauges`: speed and RPM dials, gear, shift lights, throttle and brake. Each part subscribes to its own rounded value.
+- `LapTimes`, `SessionInfo` and `DamageIndicator` (hidden until a corner reaches 10% damage).
+- `ArcGauge` draws on a canvas from a `requestAnimationFrame` loop that runs only while the needle moves. It never sets React state per frame, and the canvas is resized only when its box changes.
+- The protocol has no redline yet, so shift lights use 9000 rpm (`DEFAULT_REDLINE_RPM`).
+
+Component tests use Testing Library and run in jsdom; put `// @vitest-environment jsdom` at the top of a `components/**/*.test.tsx` file. Use `LiveStoreProvider` with a store you drive by hand.
+
 ### Database tests
 
 The server's database tests start a `postgres:16-alpine` container, so they need Docker. Without Docker, point `PITCREW_TEST_DATABASE_URL` at a Postgres 16 server where the tests may create and drop databases (for example `postgresql://pitcrew@127.0.0.1:5432/postgres`). Each test file makes its own database there and drops it afterwards.

@@ -46,9 +46,85 @@
     "car": "Carro",
     "type": "Tipo",
     "started": "Início",
-    "recording": "Gravação salva"
+    "recording": "Gravação salva",
+    "watchLive": "Assistir ao vivo"
   },
   "footer": {
     "disclaimer": "O PitCrew não é afiliado nem endossado pela iRacing.com Motorsport Simulations. iRacing é uma marca da iRacing.com Motorsport Simulations."
+  },
+  "live": {
+    "metaTitle": "Ao vivo · PitCrew",
+    "title": "Sessão ao vivo",
+    "back": "Todas as sessões",
+    "signInRequired": "Entre para acompanhar sua sessão ao vivo.",
+    "gauges": "Instrumentos",
+    "speed": "Velocidade",
+    "rpm": "RPM",
+    "rpmUnit": "rpm",
+    "gear": "Marcha",
+    "gearValue": "Marcha {gear}",
+    "shiftLights": "Luzes de troca",
+    "throttle": "Acelerador",
+    "brake": "Freio",
+    "noValue": "—",
+    "lapTimes": "Tempos de volta",
+    "lap": "Volta",
+    "position": "Posição",
+    "classPosition": "Classe",
+    "incidents": "Incidentes",
+    "incidentCount": "{count}x",
+    "lastLap": "Última volta",
+    "bestLap": "Melhor volta",
+    "personalBest": "MV",
+    "personalBestLabel": "Melhor volta pessoal",
+    "deltaToBest": "Diferença para a melhor",
+    "lapProgress": "Progresso da volta",
+    "noLapTime": "--:--.---",
+    "session": "Sessão",
+    "track": "Pista",
+    "car": "Carro",
+    "sessionType": "Tipo",
+    "remaining": "Restante",
+    "lapsRemaining": "{count, plural, one {# volta} other {# voltas}}",
+    "trackTemp": "Temp. da pista",
+    "airTemp": "Temp. do ar",
+    "types": {
+      "practice": "Treino",
+      "qualify": "Classificação",
+      "race": "Corrida",
+      "warmup": "Aquecimento",
+      "testing": "Teste",
+      "unknown": "Sessão"
+    },
+    "damage": "Danos",
+    "damageWarning": "Danos registrados. Verifique o carro antes do próximo stint.",
+    "damageCritical": "Danos graves. Considere ir aos boxes.",
+    "corners": {
+      "lf": "Dianteira esquerda",
+      "rf": "Dianteira direita",
+      "lr": "Traseira esquerda",
+      "rr": "Traseira direita"
+    },
+    "damageLevels": {
+      "ok": "OK",
+      "minor": "Leve",
+      "moderate": "Moderado",
+      "severe": "Grave",
+      "critical": "Crítico"
+    },
+    "status": {
+      "connecting": "Conectando à sua sessão…",
+      "reconnecting": "Conexão perdida. Reconectando…",
+      "waiting": "Conectado. Aguardando dados do relay…"
+    },
+    "ended": {
+      "session_ended": "Esta sessão terminou.",
+      "share_revoked": "O dono parou de compartilhar esta sessão.",
+      "share_expired": "Este link de compartilhamento expirou.",
+      "not_found": "Esta sessão não foi encontrada.",
+      "unauthorized": "Você não tem acesso a esta sessão.",
+      "upgrade_required": "Esta página está desatualizada. Recarregue para continuar acompanhando.",
+      "unavailable": "O endereço do servidor PitCrew não está definido, então os dados ao vivo não carregam."
+    }
   }
 }
