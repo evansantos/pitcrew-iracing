@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 import { protocolErrorMessageSchema } from "@pitcrew/protocol";
-import type { FastifyInstance } from "fastify";
+import type { FastifyBaseLogger, FastifyInstance } from "fastify";
 import {
   afterAll,
   afterEach,
@@ -580,5 +580,83 @@ describe("relay ingest gateway", () => {
         Object.values(gateway.metrics().rejected).reduce((a, b) => a + b, 0),
       ).toBe(0);
     }, 30_000);
+  });
+});
+
+describe("ingest socket close", () => {
+  const log = {
+    info() {},
+    error() {},
+    warn() {},
+  } as unknown as FastifyBaseLogger;
+
+  function fakeSocket() {
+    const handlers = new Map<string, Array<(...args: unknown[]) => void>>();
+    const socket = {
+      on(event: string, handler: (...args: unknown[]) => void) {
+        const list = handlers.get(event) ?? [];
+        list.push(handler);
+        handlers.set(event, list);
+      },
+      close(code = 1000) {
+        for (const handler of handlers.get("close") ?? []) {
+          handler(code);
+        }
+      },
+    };
+    return socket as unknown as WebSocket;
+  }
+
+  it("reports a disconnect, and not a replacement of the same session", () => {
+    const gateway = new IngestGateway();
+    const closed: string[] = [];
+    gateway.onClosed((connection) => {
+      closed.push(connection.sessionId);
+    });
+    const first = fakeSocket();
+    gateway.attach(
+      first,
+      { ownerUserId: "owner", deviceId: "device", sessionId: "session-a" },
+      log,
+    );
+    first.close();
+    expect(closed).toEqual(["session-a"]);
+
+    const older = fakeSocket();
+    const newer = fakeSocket();
+    gateway.attach(
+      older,
+      { ownerUserId: "owner", deviceId: "device", sessionId: "session-b" },
+      log,
+    );
+    gateway.attach(
+      newer,
+      { ownerUserId: "owner", deviceId: "device", sessionId: "session-b" },
+      log,
+    );
+    expect(closed).toEqual(["session-a"]);
+    newer.close();
+    expect(closed).toEqual(["session-a", "session-b"]);
+  });
+
+  it("reports the old session when the replacement is a different one", () => {
+    const gateway = new IngestGateway();
+    const closed: string[] = [];
+    gateway.onClosed((connection) => {
+      closed.push(connection.sessionId);
+    });
+    const older = fakeSocket();
+    const newer = fakeSocket();
+    gateway.attach(
+      older,
+      { ownerUserId: "owner", deviceId: "device", sessionId: "old" },
+      log,
+    );
+    gateway.attach(
+      newer,
+      { ownerUserId: "owner", deviceId: "device", sessionId: "new" },
+      log,
+    );
+    expect(closed).toEqual(["old"]);
   });
 });
