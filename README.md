@@ -20,6 +20,7 @@ packages/setup-parser   placeholder until the setup fixture work
 - Node.js 24 (see `.nvmrc`)
 - pnpm 10 (see `packageManager` in `package.json`)
 - Postgres 16 or newer, local, for `pnpm dev`
+- Optional S3-compatible object storage (`OBJECT_STORAGE_*` in `.env.example`). Production requires it. Recordings are kept for `RECORDING_RETENTION_DAYS` (default 30, not 90).
 
 The server reads the process environment only. It does not load a `.env` file. `.env.example` lists the variables. `DATABASE_URL` is required in every environment, including dev. Production startup (`pnpm --filter @pitcrew/server start`, and the container) also requires `NODE_ENV`. `pnpm dev` sets `NODE_ENV=development` only when it is unset. Host, port, log level, and CORS stay on the Zod defaults. Turbo passes `NODE_ENV`, `HOST`, `PORT`, `LOG_LEVEL`, `CORS_ORIGINS`, `DATABASE_URL`, `DATABASE_POOL_MAX`, and the `AUTH_*` variables through to that dev task when they are already set.
 

@@ -29,6 +29,13 @@
       "when": 1796825687470,
       "tag": "0003_share_link_limits",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1796914452842,
+      "tag": "0004_session_recording",
+      "breakpoints": true
     }
   ]
 }
