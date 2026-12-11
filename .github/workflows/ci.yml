@@ -44,6 +44,10 @@ jobs:
         run: pnpm lint
 
       - name: Test
+        env:
+          # Ryuk is only a container reaper. The job VM is discarded, and
+          # pulling it was failing on Docker Hub auth 500/504.
+          TESTCONTAINERS_RYUK_DISABLED: true
         run: pnpm test
 
       - name: Coverage report for packages/core
