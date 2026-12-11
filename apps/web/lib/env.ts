@@ -18,6 +18,8 @@ export interface WebEnv {
   wsUrl: string | null;
   /** Sign-in is on only when a Clerk publishable key is set. */
   clerkEnabled: boolean;
+  /** Frontend API host encoded in the publishable key, or null. */
+  clerkFrontendHost: string | null;
 }
 
 /** The server's development default (apps/server PORT). */
@@ -38,7 +40,53 @@ export function readWebEnv(source: WebEnvSource): WebEnv {
     baseUrl("NEXT_PUBLIC_WS_URL", source.NEXT_PUBLIC_WS_URL, ["ws:", "wss:"]) ??
     (apiUrl === null ? null : apiUrl.replace(/^http/, "ws"));
   const key = source.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY?.trim() ?? "";
-  return { apiUrl, wsUrl, clerkEnabled: key.length > 0 };
+  return {
+    apiUrl,
+    wsUrl,
+    clerkEnabled: key.length > 0,
+    clerkFrontendHost: clerkFrontendHost(key),
+  };
+}
+
+/**
+ * Clerk publishable keys end in the frontend API host, base64-encoded, with a
+ * trailing `$`. A key we cannot decode leaves the host null; sign-in still
+ * turns on from the key being present.
+ */
+export function clerkFrontendHost(publishableKey: string): string | null {
+  const marker = publishableKey.startsWith("pk_live_")
+    ? "pk_live_"
+    : publishableKey.startsWith("pk_test_")
+      ? "pk_test_"
+      : null;
+  if (marker === null) {
+    return null;
+  }
+  const encoded = publishableKey.slice(marker.length);
+  if (encoded.length === 0) {
+    return null;
+  }
+  let decoded: string;
+  try {
+    decoded = decodeBase64(encoded);
+  } catch {
+    return null;
+  }
+  const host = decoded.endsWith("$") ? decoded.slice(0, -1) : decoded;
+  if (!/^[A-Za-z0-9.-]+$/.test(host) || !host.includes(".")) {
+    return null;
+  }
+  if (host.startsWith(".") || host.endsWith(".") || host.includes("..")) {
+    return null;
+  }
+  return host;
+}
+
+function decodeBase64(value: string): string {
+  const normalized = value.replace(/-/g, "+").replace(/_/g, "/");
+  const pad =
+    normalized.length % 4 === 0 ? "" : "=".repeat(4 - (normalized.length % 4));
+  return atob(normalized + pad);
 }
 
 function baseUrl(

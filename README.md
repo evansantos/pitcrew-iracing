@@ -1,6 +1,6 @@
 # PitCrew v2
 
-Noncommercial iRacing companion. Decisions for the rebuild are in [docs/adr/0001-rebuild.md](docs/adr/0001-rebuild.md). The legacy app is frozen on `main` and tagged `legacy-final`.
+Noncommercial iRacing companion. Decisions for the rebuild are in [docs/adr/0001-rebuild.md](docs/adr/0001-rebuild.md). The security review is in [docs/security/threat-model.md](docs/security/threat-model.md). The legacy app is frozen on `main` and tagged `legacy-final`.
 
 There is no `apps/relay` in this skeleton. The relay runtime is chosen in EVA-7, and the relay package is created after that.
 
