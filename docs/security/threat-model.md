@@ -37,7 +37,7 @@ Every `/api` route requires a Clerk bearer token (`apps/server/src/api.ts`). The
 | `GET /relay/ingest` | Not publish into the first user's session                   | Device token hash, then `canRelayPublishToSession`. A foreign session is 404                                              |
 | `GET /live`         | Not attach to a session they do not own                     | Single-use ticket issued only after an owner check or a live share link. Connect checks the session or the link again     |
 | Share link          | Watch one live session until the link expires or is revoked | Code is hashed. Unknown, expired, revoked, and ended sessions all answer 404. Spectators do not receive `session.viewers` |
-| Recordings          | Not read another driver's frames or objects                 | Owner-prefixed keys. `GET /api/sessions/:id/frames` is owner-only and refuses a key outside that prefix                    |
+| Recordings          | Not read another driver's frames or objects                 | Owner-prefixed keys. `GET /api/sessions/:id/frames` is owner-only and refuses a key outside that prefix                   |
 
 The ingest gateway stamps `ownerUserId`, `deviceId`, and `sessionId` from the socket, not from the message (`apps/server/src/ingest.ts`). A message whose `sessionId` does not match the socket is rejected. `LiveHub.publish` delivers only to viewers attached to `message.sessionId`. `LiveHub.attach` does not look up a different session than the grant.
 
