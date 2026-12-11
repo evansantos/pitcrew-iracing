@@ -14,21 +14,25 @@
 export type {
   ApiErrorBody,
   ApiLap,
+  ApiLiveTicket,
   ApiMe,
   ApiPairingCode,
   ApiRelayDevice,
   ApiSession,
+  ApiShareLiveTicket,
 } from "./api.js";
 export {
   apiErrorSchema,
   apiLapListSchema,
   apiLapSchema,
+  apiLiveTicketSchema,
   apiMeSchema,
   apiPairingCodeSchema,
   apiRelayDeviceListSchema,
   apiRelayDeviceSchema,
   apiSessionListSchema,
   apiSessionSchema,
+  apiShareLiveTicketSchema,
 } from "./api.js";
 export type { CarIdxArrays } from "./car-idx.js";
 export { carIdxLengthMismatch } from "./car-idx.js";
@@ -71,5 +75,13 @@ export {
   CURRENT_PROTOCOL_VERSION,
   inspectProtocolVersion,
 } from "./version.js";
+export type {
+  SessionViewersMessage,
+  SessionViewersPayload,
+} from "./viewers.js";
+export {
+  sessionViewersMessageSchema,
+  sessionViewersPayloadSchema,
+} from "./viewers.js";
 export type { ParseWireMessageResult, WireMessage } from "./wire.js";
 export { parseWireMessage, wireMessageSchema } from "./wire.js";

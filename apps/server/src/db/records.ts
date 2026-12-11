@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomInt } from "node:crypto";
 import { and, asc, desc, eq, gt, isNotNull, isNull } from "drizzle-orm";
 import type { AppDatabase } from "./client.js";
 import {
@@ -216,13 +216,52 @@ export async function createIncident(
   return incident;
 }
 
-export function hashShareToken(token: string): string {
-  return createHash("sha256").update(token).digest("hex");
+/** Legacy share-code alphabet: 32 characters, no 0/O or 1/I. */
+export const SHARE_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+export const SHARE_CODE = /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{6}$/;
+
+/** Six characters from SHARE_CODE_ALPHABET, as the legacy registry made them. */
+export function generateShareCode(): string {
+  let code = "";
+  for (let index = 0; index < 6; index += 1) {
+    code += SHARE_CODE_ALPHABET[randomInt(SHARE_CODE_ALPHABET.length)];
+  }
+  return code;
 }
 
+/** Upper-cases a typed code. Null when it can't be a share code. */
+export function normalizeShareCode(input: string): string | null {
+  const code = input.trim().toUpperCase();
+  return SHARE_CODE.test(code) ? code : null;
+}
+
+export function hashShareCode(code: string): string {
+  return createHash("sha256").update(code).digest("hex");
+}
+
+function isUniqueViolation(error: unknown): boolean {
+  let current: unknown = error;
+  while (typeof current === "object" && current !== null) {
+    if ("code" in current && current.code === "23505") {
+      return true;
+    }
+    current = "cause" in current ? current.cause : undefined;
+  }
+  return false;
+}
+
+/**
+ * Creates a share link for one of the owner's sessions. The code is returned
+ * once and only its hash is stored. Throws when the owner has no such session.
+ */
 export async function createShareLink(
   db: AppDatabase,
-  input: { ownerUserId: string; sessionId: string },
+  input: {
+    ownerUserId: string;
+    sessionId: string;
+    expiresAt: Date;
+    maxViewers: number;
+  },
 ) {
   const session = await getSessionForOwner(
     db,
@@ -232,34 +271,128 @@ export async function createShareLink(
   if (session === null) {
     throw new Error("session not found");
   }
-  const token = randomBytes(32).toString("base64url");
-  const tokenHash = hashShareToken(token);
-  const [link] = await db
-    .insert(shareLinks)
-    .values({
-      ownerUserId: input.ownerUserId,
-      sessionId: input.sessionId,
-      tokenHash,
-    })
-    .returning();
-  if (link === undefined) {
-    throw new Error("failed to create share link");
+  // 32^6 codes, so a clash is rare. Codes of revoked and expired links stay
+  // taken, which keeps an old link from ever pointing at a new session.
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const code = generateShareCode();
+    try {
+      const [link] = await db
+        .insert(shareLinks)
+        .values({
+          ownerUserId: input.ownerUserId,
+          sessionId: input.sessionId,
+          tokenHash: hashShareCode(code),
+          expiresAt: input.expiresAt,
+          maxViewers: input.maxViewers,
+        })
+        .returning();
+      if (link === undefined) {
+        throw new Error("failed to create share link");
+      }
+      return { ...link, code };
+    } catch (error) {
+      if (!isUniqueViolation(error)) {
+        throw error;
+      }
+    }
   }
-  return { ...link, token };
+  throw new Error("could not find a free share code");
 }
 
-/** Public lookup. A revoked link no longer resolves. */
-export async function findShareLinkByToken(db: AppDatabase, token: string) {
-  const [link] = await db
-    .select()
+function activeShareLinkWhere(now: Date) {
+  return and(
+    isNull(shareLinks.revokedAt),
+    gt(shareLinks.expiresAt, now),
+    isNull(sessions.endedAt),
+  );
+}
+
+async function findActiveShareLink(
+  db: AppDatabase,
+  match: ReturnType<typeof eq>,
+  now: Date,
+) {
+  const [row] = await db
+    .select({ link: shareLinks })
     .from(shareLinks)
+    .innerJoin(
+      sessions,
+      and(
+        eq(sessions.id, shareLinks.sessionId),
+        eq(sessions.ownerUserId, shareLinks.ownerUserId),
+      ),
+    )
+    .where(and(match, activeShareLinkWhere(now)));
+  return row?.link ?? null;
+}
+
+/** Links someone could still join: not revoked, not expired, session running. */
+export async function countActiveShareLinksForOwner(
+  db: AppDatabase,
+  ownerUserId: string,
+  now: Date = new Date(),
+): Promise<number> {
+  const rows = await db
+    .select({ id: shareLinks.id })
+    .from(shareLinks)
+    .innerJoin(sessions, eq(sessions.id, shareLinks.sessionId))
+    .where(
+      and(eq(shareLinks.ownerUserId, ownerUserId), activeShareLinkWhere(now)),
+    );
+  return rows.length;
+}
+
+/**
+ * Public lookup by code. Null unless the link is unrevoked, unexpired and
+ * its session has not ended.
+ */
+export async function findActiveShareLinkByCode(
+  db: AppDatabase,
+  code: string,
+  now: Date = new Date(),
+) {
+  return findActiveShareLink(
+    db,
+    eq(shareLinks.tokenHash, hashShareCode(code)),
+    now,
+  );
+}
+
+/** The same check by link id, for a spectator that is about to connect. */
+export async function findActiveShareLinkById(
+  db: AppDatabase,
+  shareLinkId: string,
+  now: Date = new Date(),
+) {
+  return findActiveShareLink(db, eq(shareLinks.id, shareLinkId), now);
+}
+
+/**
+ * Revokes one of the owner's links. "revoked" when this call revoked it,
+ * "already" when it was revoked before, null when the owner has no such link.
+ */
+export async function revokeShareLinkForOwner(
+  db: AppDatabase,
+  ownerUserId: string,
+  shareLinkId: string,
+  now: Date = new Date(),
+): Promise<"revoked" | "already" | null> {
+  const revoked = await db
+    .update(shareLinks)
+    .set({ revokedAt: now })
     .where(
       and(
-        eq(shareLinks.tokenHash, hashShareToken(token)),
+        eq(shareLinks.ownerUserId, ownerUserId),
+        eq(shareLinks.id, shareLinkId),
         isNull(shareLinks.revokedAt),
       ),
-    );
-  return link ?? null;
+    )
+    .returning({ id: shareLinks.id });
+  if (revoked.length > 0) {
+    return "revoked";
+  }
+  const existing = await getShareLinkForOwner(db, ownerUserId, shareLinkId);
+  return existing === null ? null : "already";
 }
 
 /** Newest first. */
@@ -333,14 +466,24 @@ export async function getRecordingForOwner(
   return { sessionId: session.id, objectKey: session.recordingObjectKey };
 }
 
+/** Newest first, optionally for one session. */
 export async function listShareLinksForOwner(
   db: AppDatabase,
   ownerUserId: string,
+  sessionId?: string,
 ) {
   return db
     .select()
     .from(shareLinks)
-    .where(eq(shareLinks.ownerUserId, ownerUserId));
+    .where(
+      and(
+        eq(shareLinks.ownerUserId, ownerUserId),
+        sessionId === undefined
+          ? undefined
+          : eq(shareLinks.sessionId, sessionId),
+      ),
+    )
+    .orderBy(desc(shareLinks.createdAt), desc(shareLinks.id));
 }
 
 export async function getShareLinkForOwner(

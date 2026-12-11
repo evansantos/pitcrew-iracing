@@ -14,6 +14,7 @@ interface CanonicalFixture {
   pitEvent: unknown;
   incidentEvent: unknown;
   lapEvent: unknown;
+  sessionViewers: unknown;
   error: unknown;
   rejectedOldVersion: unknown;
 }
@@ -36,6 +37,7 @@ const cases = [
   ["pitEvent", protocolJsonSchemas.pitEvent],
   ["incidentEvent", protocolJsonSchemas.incidentEvent],
   ["lapEvent", protocolJsonSchemas.lapEvent],
+  ["sessionViewers", protocolJsonSchemas.sessionViewers],
   ["error", protocolJsonSchemas.error],
 ] as const;
 

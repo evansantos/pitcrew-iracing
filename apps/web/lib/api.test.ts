@@ -121,4 +121,39 @@ describe("createApiClient", () => {
     await expect(api.me()).rejects.toBeInstanceOf(ApiUnavailableError);
     expect(calls).toHaveLength(0);
   });
+
+  it("asks for live tickets for an owner and for a share code", async () => {
+    const { fetch, calls } = fakeFetch((url) =>
+      json(
+        201,
+        url.endsWith("/share/live-ticket")
+          ? {
+              ticket: "plt_spectator",
+              expiresAt: "2026-12-10T00:00:30.000Z",
+              shareExpiresAt: "2026-12-10T04:00:00.000Z",
+            }
+          : { ticket: "plt_owner", expiresAt: "2026-12-10T00:00:30.000Z" },
+      ),
+    );
+    const api = createApiClient({
+      baseUrl: "https://api.pit.example",
+      getToken: async () => null,
+      fetch,
+    });
+    expect((await api.liveTicket("a/b")).ticket).toBe("plt_owner");
+    expect(calls[0]?.url).toBe(
+      "https://api.pit.example/api/sessions/a%2Fb/live-ticket",
+    );
+    expect(calls[0]?.init.method).toBe("POST");
+    expect(calls[0]?.init.body).toBeUndefined();
+
+    expect((await api.shareLiveTicket("ABCD-2345")).ticket).toBe(
+      "plt_spectator",
+    );
+    expect(calls[1]?.url).toBe("https://api.pit.example/share/live-ticket");
+    expect(calls[1]?.init.body).toBe(JSON.stringify({ code: "ABCD-2345" }));
+    expect(calls[1]?.init.headers).toMatchObject({
+      "content-type": "application/json",
+    });
+  });
 });

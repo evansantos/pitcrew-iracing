@@ -304,12 +304,21 @@ export const shareLinks = pgTable(
       .references(() => users.id, { onDelete: "cascade" }),
     sessionId: uuid("session_id").notNull(),
     tokenHash: text("token_hash").notNull().unique(),
+    expiresAt: timestamp("expires_at", {
+      withTimezone: true,
+      mode: "date",
+    }).notNull(),
+    maxViewers: integer("max_viewers").notNull(),
     createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
       .notNull()
       .defaultNow(),
     revokedAt: timestamp("revoked_at", { withTimezone: true, mode: "date" }),
   },
   (table) => [
+    check(
+      "share_links_max_viewers_range",
+      sql`${table.maxViewers} between 1 and 25`,
+    ),
     foreignKey({
       name: "share_links_session_owner_fk",
       columns: [table.sessionId, table.ownerUserId],

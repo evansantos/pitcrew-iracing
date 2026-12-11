@@ -24,7 +24,10 @@ import {
 import { ConfigError, type ServerConfig } from "./config.js";
 import { type AppDatabase, openDatabase } from "./db/client.js";
 import { IngestGateway, type IngestLimits } from "./ingest.js";
+import { LiveHub, LiveTicketStore } from "./live.js";
+import { registerLive } from "./live-socket.js";
 import { DEFAULT_RELAY_PAIR_RATE_LIMIT, registerRelay } from "./relay.js";
+import { DEFAULT_SHARE_JOIN_RATE_LIMIT, registerShare } from "./share.js";
 
 const REQUEST_ID = /^[A-Za-z0-9._-]{1,200}$/;
 
@@ -52,9 +55,13 @@ export interface BuildServerOptions {
   verifier?: AuthVerifier;
   apiRateLimit?: ApiRateLimit;
   relayPairRateLimit?: ApiRateLimit;
+  shareJoinRateLimit?: ApiRateLimit;
   /** Defaults to a gateway with DEFAULT_INGEST_LIMITS. */
   ingestGateway?: IngestGateway;
   ingestLimits?: IngestLimits;
+  /** Defaults to a hub with DEFAULT_LIVE_LIMITS. */
+  liveHub?: LiveHub;
+  liveTickets?: LiveTicketStore;
 }
 
 export async function buildServer(
@@ -167,6 +174,15 @@ export async function buildServer(
 
   const gateway =
     options.ingestGateway ?? new IngestGateway(options.ingestLimits);
+  const hub = options.liveHub ?? new LiveHub();
+  const liveTickets = options.liveTickets ?? new LiveTicketStore();
+  // Session info goes straight to viewers. Raw frames wait for EVA-16 to turn
+  // them into domain snapshots.
+  gateway.onAccepted(({ message }) => {
+    if (message.type === "session.info") {
+      hub.publish(message);
+    }
+  });
   await app.register(websocket, {
     options: { maxPayload: gateway.limits.maxMessageBytes },
     errorHandler(error, socket, request) {
@@ -176,6 +192,7 @@ export async function buildServer(
     },
     preClose(done) {
       gateway.closeAll();
+      hub.closeAll();
       for (const client of this.websocketServer.clients) {
         client.close(1001, "server shutting down");
       }
@@ -192,12 +209,33 @@ export async function buildServer(
     onRelayDeviceRevoked: (deviceId) => {
       gateway.disconnectDevice(deviceId);
     },
+    onSessionDeleted: (sessionId) => {
+      hub.endSession(sessionId);
+    },
+    issueLiveTicket: (grant) => liveTickets.issue(grant),
+    shareLinkViewerCount: (shareLinkId) =>
+      hub.shareLinkViewerCount(shareLinkId),
+    onShareLinkRevoked: (shareLinkId) => {
+      hub.disconnectShareLink(shareLinkId);
+    },
+  });
+  await registerShare(app, {
+    db: database,
+    joinRateLimit: options.shareJoinRateLimit ?? DEFAULT_SHARE_JOIN_RATE_LIMIT,
+    issueLiveTicket: (grant) => liveTickets.issue(grant),
   });
   await registerRelay(app, {
     db: database,
     rateLimit: apiRateLimit,
     pairRateLimit: options.relayPairRateLimit ?? DEFAULT_RELAY_PAIR_RATE_LIMIT,
     gateway,
+  });
+  await registerLive(app, {
+    db: database,
+    hub,
+    tickets: liveTickets,
+    rateLimit: apiRateLimit,
+    allowedOrigins: config.corsOrigins,
   });
 
   app.get("/healthz", { schema: noInputSchema }, async () => {

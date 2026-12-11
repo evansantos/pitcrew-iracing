@@ -46,9 +46,85 @@
     "car": "Car",
     "type": "Type",
     "started": "Started",
-    "recording": "Recording saved"
+    "recording": "Recording saved",
+    "watchLive": "Watch live"
   },
   "footer": {
     "disclaimer": "PitCrew is not affiliated with or endorsed by iRacing.com Motorsport Simulations. iRacing is a trademark of iRacing.com Motorsport Simulations."
+  },
+  "live": {
+    "metaTitle": "Live · PitCrew",
+    "title": "Live session",
+    "back": "All sessions",
+    "signInRequired": "Sign in to watch your live session.",
+    "gauges": "Gauges",
+    "speed": "Speed",
+    "rpm": "RPM",
+    "rpmUnit": "rpm",
+    "gear": "Gear",
+    "gearValue": "Gear {gear}",
+    "shiftLights": "Shift lights",
+    "throttle": "Throttle",
+    "brake": "Brake",
+    "noValue": "—",
+    "lapTimes": "Lap times",
+    "lap": "Lap",
+    "position": "Position",
+    "classPosition": "Class",
+    "incidents": "Incidents",
+    "incidentCount": "{count}x",
+    "lastLap": "Last lap",
+    "bestLap": "Best lap",
+    "personalBest": "PB",
+    "personalBestLabel": "Personal best",
+    "deltaToBest": "Delta to best",
+    "lapProgress": "Lap progress",
+    "noLapTime": "--:--.---",
+    "session": "Session",
+    "track": "Track",
+    "car": "Car",
+    "sessionType": "Type",
+    "remaining": "Remaining",
+    "lapsRemaining": "{count, plural, one {# lap} other {# laps}}",
+    "trackTemp": "Track temp",
+    "airTemp": "Air temp",
+    "types": {
+      "practice": "Practice",
+      "qualify": "Qualifying",
+      "race": "Race",
+      "warmup": "Warmup",
+      "testing": "Testing",
+      "unknown": "Session"
+    },
+    "damage": "Damage",
+    "damageWarning": "Damage reported. Check the car before the next stint.",
+    "damageCritical": "Heavy damage. Consider pitting.",
+    "corners": {
+      "lf": "Left front",
+      "rf": "Right front",
+      "lr": "Left rear",
+      "rr": "Right rear"
+    },
+    "damageLevels": {
+      "ok": "OK",
+      "minor": "Minor",
+      "moderate": "Moderate",
+      "severe": "Severe",
+      "critical": "Critical"
+    },
+    "status": {
+      "connecting": "Connecting to your session…",
+      "reconnecting": "Connection lost. Reconnecting…",
+      "waiting": "Connected. Waiting for data from the relay…"
+    },
+    "ended": {
+      "session_ended": "This session has ended.",
+      "share_revoked": "The owner stopped sharing this session.",
+      "share_expired": "This share link has expired.",
+      "not_found": "This session wasn't found.",
+      "unauthorized": "You don't have access to this session.",
+      "upgrade_required": "This page is out of date. Reload to keep watching.",
+      "unavailable": "The PitCrew server address isn't set, so live data can't load."
+    }
   }
 }
