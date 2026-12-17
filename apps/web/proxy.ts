@@ -1,4 +1,5 @@
 import { clerkMiddleware } from "@clerk/nextjs/server";
+import type { NextRequest } from "next/server";
 import createMiddleware from "next-intl/middleware";
 import { routing } from "./i18n/routing";
 import {
@@ -8,8 +9,17 @@ import {
   signUpPath,
 } from "./lib/auth-routes";
 import { webEnv } from "./lib/env";
+import { securityHeaders } from "./lib/security-headers";
 
 const intl = createMiddleware(routing);
+
+function withSecurityHeaders(request: NextRequest) {
+  const response = intl(request);
+  for (const [name, value] of Object.entries(securityHeaders(webEnv))) {
+    response.headers.set(name, value);
+  }
+  return response;
+}
 
 /**
  * Locale routing always runs. Clerk runs only when a publishable key is set,
@@ -23,14 +33,14 @@ export default webEnv.clerkEnabled
         if (isProtectedPath(request.nextUrl.pathname)) {
           await auth.protect();
         }
-        return intl(request);
+        return withSecurityHeaders(request);
       },
       (request) => {
         const locale = localeOfPath(request.nextUrl.pathname);
         return { signInUrl: signInPath(locale), signUpUrl: signUpPath(locale) };
       },
     )
-  : intl;
+  : withSecurityHeaders;
 
 export const config = {
   matcher: "/((?!api|trpc|_next|_vercel|.*\\..*).*)",
