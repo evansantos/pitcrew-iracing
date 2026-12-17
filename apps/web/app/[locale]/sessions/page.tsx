@@ -86,12 +86,20 @@ export default async function SessionsPage({
                 </dd>
               </dl>
               {session.endedAt === null && (
-                <Link
-                  href={`/sessions/${session.id}/live`}
-                  className="mt-3 inline-block text-sm font-medium underline-offset-4 hover:underline"
-                >
-                  {t("watchLive")}
-                </Link>
+                <p className="mt-3 flex gap-4 text-sm font-medium">
+                  <Link
+                    href={`/sessions/${session.id}/live`}
+                    className="underline-offset-4 hover:underline"
+                  >
+                    {t("watchLive")}
+                  </Link>
+                  <Link
+                    href={`/sessions/${session.id}/glance`}
+                    className="underline-offset-4 hover:underline"
+                  >
+                    {t("glance")}
+                  </Link>
+                </p>
               )}
               {session.hasRecording && (
                 <p className="mt-2 text-sm text-muted-foreground">

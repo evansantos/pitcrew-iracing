@@ -29,7 +29,8 @@
   "nav": {
     "label": "Principal",
     "home": "Início",
-    "sessions": "Sessões"
+    "sessions": "Sessões",
+    "relay": "Relay"
   },
   "auth": {
     "signIn": "Entrar",
@@ -47,7 +48,8 @@
     "type": "Tipo",
     "started": "Início",
     "recording": "Gravação salva",
-    "watchLive": "Assistir ao vivo"
+    "watchLive": "Assistir ao vivo",
+    "glance": "Relance"
   },
   "footer": {
     "disclaimer": "O PitCrew não é afiliado nem endossado pela iRacing.com Motorsport Simulations. iRacing é uma marca da iRacing.com Motorsport Simulations."
@@ -126,5 +128,45 @@
       "upgrade_required": "Esta página está desatualizada. Recarregue para continuar acompanhando.",
       "unavailable": "O endereço do servidor PitCrew não está definido, então os dados ao vivo não carregam."
     }
+  },
+  "glance": {
+    "metaTitle": "Relance · PitCrew",
+    "title": "Relance",
+    "label": "Relance",
+    "back": "Todas as sessões",
+    "signInRequired": "Entre para abrir o relance da sua sessão.",
+    "you": "Você",
+    "others": "Outros pilotos",
+    "noOthers": "Nenhum outro piloto neste instante.",
+    "readOnly": "Somente leitura. Você está assistindo por um link.",
+    "driver": "Piloto {carIdx}"
+  },
+  "spectator": {
+    "metaTitle": "Assistir · PitCrew",
+    "title": "Sessão compartilhada"
+  },
+  "share": {
+    "label": "Links de compartilhamento",
+    "title": "Compartilhar esta sessão",
+    "create": "Criar link",
+    "empty": "Nenhum link ainda.",
+    "codeOnce": "Passe este código a quem vai assistir. Ele aparece só agora:",
+    "copy": "Copiar",
+    "copied": "Copiado",
+    "revoke": "Revogar",
+    "revoked": "Revogado",
+    "viewers": "{count, plural, one {# espectador} other {# espectadores}}"
+  },
+  "relay": {
+    "metaTitle": "Relay · PitCrew",
+    "label": "Dispositivos do relay",
+    "title": "Relay",
+    "signInRequired": "Entre para parear um relay.",
+    "hint": "O relay no computador troca este código de uso único por um token do dispositivo. O token fica naquele computador.",
+    "pair": "Novo código de pareamento",
+    "codeOnce": "Digite este código no relay. Ele aparece só agora:",
+    "empty": "Nenhum relay pareado ainda.",
+    "revoke": "Revogar",
+    "revoked": "Revogado"
   }
 }

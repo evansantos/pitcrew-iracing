@@ -156,4 +156,36 @@ describe("createApiClient", () => {
       "content-type": "application/json",
     });
   });
+
+  it("creates a share link with a null body and revokes by id", async () => {
+    const link = {
+      id: ID,
+      sessionId: ID,
+      expiresAt: "2026-12-10T04:00:00.000Z",
+      maxViewers: 10,
+      createdAt: "2026-12-10T00:00:00.000Z",
+      revokedAt: null,
+      code: "AB23CD",
+    };
+    const { fetch, calls } = fakeFetch((_url, init) => {
+      if (init.method === "POST") {
+        return json(201, link);
+      }
+      if (init.method === "DELETE") {
+        return new Response(null, { status: 204 });
+      }
+      return json(200, { links: [{ ...link, viewers: 1 }] });
+    });
+    const api = createApiClient({
+      baseUrl: "https://api.pit.example",
+      getToken: async () => "t",
+      fetch,
+    });
+    expect((await api.createShareLink(ID)).code).toBe("AB23CD");
+    expect(calls[0]?.init.method).toBe("POST");
+    expect(calls[0]?.init.body).toBe("null");
+    await api.revokeShareLink(ID);
+    expect(calls[1]?.init.method).toBe("DELETE");
+    expect(calls[1]?.url).toContain(`/api/share-links/${ID}`);
+  });
 });

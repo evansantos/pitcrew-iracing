@@ -1,0 +1,112 @@
+"use client";
+
+import type { UnitSystem } from "@pitcrew/core";
+import { useTranslations } from "next-intl";
+import { otherDriverLabel } from "@/lib/live/drivers";
+import { useLive } from "@/lib/live/provider";
+import { selectSessionInfo } from "@/lib/live/selectors";
+import { displaySpeed } from "@/lib/units";
+import { LiveStatusBanner } from "./live-dashboard";
+
+/**
+ * A large, phone-first read of one session. The store is created for that
+ * session, and it drops messages for any other one, so this view cannot
+ * follow whichever relay wrote last.
+ */
+export function GlanceView({
+  units,
+  readOnly = false,
+}: {
+  units: UnitSystem;
+  readOnly?: boolean;
+}) {
+  const t = useTranslations("glance");
+  const live = useTranslations("live");
+  const info = useLive(selectSessionInfo);
+  const snapshot = useLive((state) => state.snapshot);
+  const sessionId = useLive((state) => state.sessionId);
+  const none = live("noValue");
+  const speed =
+    snapshot === null
+      ? none
+      : (() => {
+          const shown = displaySpeed(snapshot.player.speedMps, units);
+          return `${Math.round(shown.value)} ${shown.unit}`;
+        })();
+
+  return (
+    <section
+      aria-label={t("label")}
+      className="flex flex-col gap-4"
+      data-session={sessionId ?? ""}
+    >
+      {readOnly ? (
+        <p className="text-sm text-muted-foreground">{t("readOnly")}</p>
+      ) : null}
+      <LiveStatusBanner />
+      <header>
+        <p className="text-sm text-muted-foreground">{t("you")}</p>
+        <h2 className="text-3xl font-semibold tracking-tight">
+          {info?.player.displayName ?? none}
+        </h2>
+        <p className="text-sm text-muted-foreground">
+          {info === null
+            ? none
+            : `${info.track.name} · ${info.player.carScreenName}`}
+        </p>
+      </header>
+      <div className="grid grid-cols-2 gap-3">
+        <Stat label={live("speed")} value={speed} />
+        <Stat
+          label={live("gear")}
+          value={snapshot === null ? none : String(snapshot.player.gear)}
+        />
+        <Stat
+          label={live("lap")}
+          value={snapshot === null ? none : String(snapshot.lap)}
+        />
+        <Stat
+          label={live("position")}
+          value={
+            snapshot?.player.position == null
+              ? none
+              : `P${snapshot.player.position}`
+          }
+        />
+      </div>
+      <div>
+        <h3 className="mb-2 text-sm font-medium">{t("others")}</h3>
+        {snapshot === null || snapshot.opponents.length === 0 ? (
+          <p className="text-sm text-muted-foreground">{t("noOthers")}</p>
+        ) : (
+          <ul className="grid gap-2">
+            {snapshot.opponents.map((driver) => (
+              <li
+                key={driver.carIdx}
+                className="flex items-baseline justify-between rounded-lg border px-3 py-2"
+              >
+                <span>
+                  {otherDriverLabel(driver, (carIdx) =>
+                    t("driver", { carIdx }),
+                  )}
+                </span>
+                <span className="text-sm text-muted-foreground">
+                  {driver.carIdx}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </section>
+  );
+}
+
+function Stat({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="rounded-lg border px-3 py-3">
+      <dt className="text-xs text-muted-foreground">{label}</dt>
+      <dd className="text-2xl font-semibold tabular-nums">{value}</dd>
+    </div>
+  );
+}
