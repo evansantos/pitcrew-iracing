@@ -322,10 +322,47 @@ export class SessionRecorder {
     return this.buffers.size;
   }
 
+  /**
+   * Drops in-memory state for a relay socket. Frames still waiting for
+   * session.info are discarded. A recording that already has an identity
+   * flushes its open chunk first.
+   */
+  release(ownerUserId: string, sessionId: string): void {
+    const key = socketKeyOf(ownerUserId, sessionId);
+    const previous = this.tail.get(sessionId) ?? Promise.resolve();
+    const next = previous
+      .catch(() => undefined)
+      .then(async () => {
+        const recordingId = this.socketRecording.get(key);
+        this.socketRecording.delete(key);
+        this.buffers.delete(`pending:${key}`);
+        if (recordingId !== undefined) {
+          await this.flush(ownerUserId, recordingId);
+          this.buffers.delete(recordingId);
+        }
+      });
+    this.tail.set(
+      sessionId,
+      next.catch((error: unknown) => {
+        this.log.error({ err: error, sessionId }, "recording release failed");
+      }),
+    );
+  }
+
+  /** How many relay sockets still point at a recording. */
+  socketCount(): number {
+    return this.socketRecording.size;
+  }
+
   private async finish(ownerUserId: string, sessionId: string): Promise<void> {
     await this.flush(ownerUserId, sessionId);
     await endOwnedSession(this.db, ownerUserId, sessionId, this.now());
     this.buffers.delete(sessionId);
+    for (const [key, recordingId] of this.socketRecording) {
+      if (recordingId === sessionId) {
+        this.socketRecording.delete(key);
+      }
+    }
   }
 
   private async noteLap(
@@ -507,7 +544,11 @@ function pushLine(buffer: ChunkBuffer, line: string): void {
 }
 
 function socketKey(message: IngestedMessage): string {
-  return `${message.ownerUserId}:${message.sessionId}`;
+  return socketKeyOf(message.ownerUserId, message.sessionId);
+}
+
+function socketKeyOf(ownerUserId: string, sessionId: string): string {
+  return `${ownerUserId}:${sessionId}`;
 }
 
 function redactValue(value: unknown): unknown {

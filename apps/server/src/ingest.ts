@@ -52,6 +52,9 @@ export interface IngestedMessage {
 
 export type IngestListener = (ingested: IngestedMessage) => void;
 
+/** A relay socket closed. The connection is the one that just went away. */
+export type IngestCloseListener = (connection: IngestConnection) => void;
+
 export type IngestRejectReason =
   | "binary"
   | "rate_limited"
@@ -126,6 +129,7 @@ export class IngestGateway {
   private readonly buckets = new Map<string, Bucket>();
   private readonly listeners = new Map<string, Set<IngestListener>>();
   private readonly allListeners = new Set<IngestListener>();
+  private readonly closeListeners = new Set<IngestCloseListener>();
   private readonly counts: Omit<IngestMetrics, "openConnections"> = {
     accepted: 0,
     rejected: Object.fromEntries(
@@ -165,6 +169,17 @@ export class IngestGateway {
     this.allListeners.add(listener);
     return () => {
       this.allListeners.delete(listener);
+    };
+  }
+
+  /**
+   * Fires when a relay socket closes and nothing newer is still using that
+   * owner and session. A replaced socket for the same session does not fire.
+   */
+  onClosed(listener: IngestCloseListener): () => void {
+    this.closeListeners.add(listener);
+    return () => {
+      this.closeListeners.delete(listener);
     };
   }
 
@@ -227,9 +242,20 @@ export class IngestGateway {
     });
 
     socket.on("close", (code) => {
+      const current = this.byDevice.get(connection.deviceId);
+      const wasCurrent = current === live;
       // A stale socket must not evict the newer connection that replaced it.
-      if (this.byDevice.get(connection.deviceId) === live) {
+      if (wasCurrent) {
         this.byDevice.delete(connection.deviceId);
+      }
+      const replacement = this.byDevice.get(connection.deviceId);
+      const continued =
+        !wasCurrent &&
+        replacement !== undefined &&
+        replacement.ownerUserId === connection.ownerUserId &&
+        replacement.sessionId === connection.sessionId;
+      if (!continued) {
+        this.notifyClosed(connection, log);
       }
       log.info(
         {
@@ -256,6 +282,20 @@ export class IngestGateway {
     this.counts.revokedConnections += 1;
     live.socket.close(INGEST_CLOSE.revoked, "revoked");
     return true;
+  }
+
+  private notifyClosed(
+    connection: IngestConnection,
+    log: FastifyBaseLogger,
+  ): void {
+    for (const listener of this.closeListeners) {
+      try {
+        listener(connection);
+      } catch (error) {
+        // A listener must not keep the socket from finishing its close.
+        log.error({ err: error }, "ingest close listener failed");
+      }
+    }
   }
 
   /** Closes every relay socket, for shutdown. */
