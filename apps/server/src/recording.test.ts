@@ -20,12 +20,16 @@ import type { IngestedMessage, RelayMessage } from "./ingest.js";
 import { MemoryObjectStore } from "./object-store.js";
 import {
   applyRetention,
+  BOOT_TIME_WIDTH,
+  chunkFileName,
+  compareChunkKeys,
   iracingSessionKey,
   pageFrames,
   readRecordingLines,
   recordingPrefix,
   redactForViewer,
   SessionRecorder,
+  sortChunkKeys,
 } from "./recording.js";
 
 const silentLog = {
@@ -144,6 +148,31 @@ function ingested(
     receivedAt: 0,
   };
 }
+
+describe("chunk key order", () => {
+  it("orders an older boot before a newer one across a base36 digit boundary", () => {
+    const older = chunkFileName(2, { startedAtMs: 35, id: "blueblueblueblue" });
+    const newer = chunkFileName(2, { startedAtMs: 36, id: "greengreengreen" });
+    expect(older.split("-")[1]).toHaveLength(BOOT_TIME_WIDTH);
+    expect(newer.split("-")[1]).toHaveLength(BOOT_TIME_WIDTH);
+    expect(older < newer).toBe(true);
+    expect(compareChunkKeys(`chunks/${older}`, `chunks/${newer}`)).toBeLessThan(
+      0,
+    );
+  });
+
+  it("reads a legacy chunk name before a unique name at the same index", () => {
+    const legacy = "owner/sessions/s/chunks/000000.ndjson.gz";
+    const stamped = `owner/sessions/s/chunks/${chunkFileName(0, { startedAtMs: 1_000, id: "abcdabcdabcdabcd" })}`;
+    const next = "owner/sessions/s/chunks/000001.ndjson.gz";
+    expect(sortChunkKeys([stamped, next, legacy])).toEqual([
+      legacy,
+      stamped,
+      next,
+    ]);
+    expect([stamped, legacy].sort()).toEqual([stamped, legacy]);
+  });
+});
 
 describe("session recordings", () => {
   let database: TestDatabase;
@@ -604,5 +633,87 @@ describe("session recordings", () => {
     await recorder.closeOpen(owner.id, session.id);
     expect(recorder.socketCount()).toBe(0);
     expect(recorder.bufferCount()).toBe(0);
+  });
+
+  it("gives two processes different chunk keys and reads the older boot first", async () => {
+    const owner = await createUser(database.db, "clerk_bluegreen");
+    const device = await createRelayDevice(database.db, owner.id, "rig");
+    const session = await createSession(database.db, {
+      ownerUserId: owner.id,
+      relayDeviceId: device.id,
+      trackName: "unknown",
+      carName: "unknown",
+      sessionType: "unknown",
+      startedAt: new Date("2026-06-01T12:00:00.000Z"),
+      recordingObjectKey: null,
+    });
+    const store = new MemoryObjectStore();
+    const blue = new SessionRecorder(
+      database.db,
+      store,
+      silentLog,
+      1024 * 1024,
+      1024 * 1024,
+      () => new Date("2026-06-01T12:00:00.000Z"),
+      { startedAtMs: 1_000, id: "blueblueblueblue" },
+    );
+    const green = new SessionRecorder(
+      database.db,
+      store,
+      silentLog,
+      1024 * 1024,
+      1024 * 1024,
+      () => new Date("2026-06-01T12:00:01.000Z"),
+      { startedAtMs: 2_000, id: "greengreengreen" },
+    );
+    const blueInfo = infoMessage(session.id, 0, 8);
+    const greenInfo = infoMessage(session.id, 1, 8);
+    await blue.accept(ingested(owner.id, device.id, blueInfo));
+    await green.accept(ingested(owner.id, device.id, greenInfo));
+    await blue.settled();
+    await green.settled();
+    await blue.flush(owner.id, session.id);
+    await green.flush(owner.id, session.id);
+
+    const keys = await store.list(
+      `${recordingPrefix(owner.id, session.id)}chunks/`,
+    );
+    expect(new Set(keys).size).toBe(keys.length);
+    expect(keys).toHaveLength(2);
+    const lines = await readRecordingLines(
+      store,
+      recordingPrefix(owner.id, session.id),
+    );
+    expect(lines[0]).toBe(JSON.stringify(blueInfo));
+    expect(lines[1]).toBe(JSON.stringify(greenInfo));
+  });
+
+  it("reads legacy chunk names in index order, including beside a later boot", async () => {
+    const store = new MemoryObjectStore();
+    const prefix = "owner/sessions/legacy/";
+    const first = `${JSON.stringify({ type: "relay.raw_frame", payload: { Lap: 1, seq: "legacy-0" } })}\n`;
+    const second = `${JSON.stringify({ type: "relay.raw_frame", payload: { Lap: 2, seq: "legacy-1" } })}\n`;
+    const handoff = `${JSON.stringify({ type: "relay.raw_frame", payload: { Lap: 3, seq: "green" } })}\n`;
+    await store.put(
+      `${prefix}chunks/000000.ndjson.gz`,
+      new Uint8Array(gzipSync(Buffer.from(first))),
+      "application/gzip",
+    );
+    await store.put(
+      `${prefix}chunks/000001.ndjson.gz`,
+      new Uint8Array(gzipSync(Buffer.from(second))),
+      "application/gzip",
+    );
+    await store.put(
+      `${prefix}chunks/${chunkFileName(1, { startedAtMs: 5_000, id: "greengreengreen" })}`,
+      new Uint8Array(gzipSync(Buffer.from(handoff))),
+      "application/gzip",
+    );
+    const lines = await readRecordingLines(store, prefix);
+    expect(lines.map((line) => JSON.parse(line).payload.seq)).toEqual([
+      "legacy-0",
+      "legacy-1",
+      "green",
+    ]);
   });
 });

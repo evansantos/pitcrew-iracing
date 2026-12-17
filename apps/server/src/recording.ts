@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { gunzipSync, gzipSync } from "node:zlib";
 import type { SessionInfoPayload } from "@pitcrew/protocol";
 import type { FastifyBaseLogger } from "fastify";
@@ -23,6 +24,23 @@ export const RECORDING_CHUNK_BYTES = 64 * 1024;
 export const PENDING_MAX_BYTES = 1024 * 1024;
 
 /**
+ * Fixed width so `z` sorts before `10` in base36. Twelve characters cover
+ * every millisecond JavaScript can represent.
+ */
+export const BOOT_TIME_WIDTH = 12;
+
+export interface RecordingBoot {
+  startedAtMs: number;
+  id: string;
+}
+
+/** One identity for this process. Two processes never share it. */
+export const processBoot: RecordingBoot = {
+  startedAtMs: Date.now(),
+  id: randomBytes(8).toString("hex"),
+};
+
+/**
  * The wire session.info has track id, session number, and type.
  * SessionUniqueID and SubSessionID are not on the protocol yet (EVA-10).
  */
@@ -35,6 +53,59 @@ export function recordingPrefix(
   sessionId: string,
 ): string {
   return `${ownerUserId}/sessions/${sessionId}/`;
+}
+
+/** `000000.ndjson.gz` (older deploys) or `000000-{bootTime}-{bootId}.ndjson.gz`. */
+export function chunkFileName(index: number, boot: RecordingBoot): string {
+  const indexPart = String(index).padStart(6, "0");
+  const bootPart = boot.startedAtMs.toString(36).padStart(BOOT_TIME_WIDTH, "0");
+  return `${indexPart}-${bootPart}-${boot.id}.ndjson.gz`;
+}
+
+/**
+ * Read order is the chunk index, then older boots before newer ones.
+ * A legacy name with no boot sorts before a unique name at the same index,
+ * because that object was written by a process that did not yet stamp a boot.
+ * Raw string order does not do this: `-` sorts before `.`.
+ */
+export function compareChunkKeys(left: string, right: string): number {
+  const a = chunkSortParts(left);
+  const b = chunkSortParts(right);
+  if (a.index !== b.index) {
+    return a.index < b.index ? -1 : 1;
+  }
+  if (a.boot !== b.boot) {
+    return a.boot < b.boot ? -1 : 1;
+  }
+  if (a.id !== b.id) {
+    return a.id < b.id ? -1 : 1;
+  }
+  return 0;
+}
+
+export function sortChunkKeys(keys: readonly string[]): string[] {
+  return [...keys].sort(compareChunkKeys);
+}
+
+function chunkSortParts(key: string): {
+  index: string;
+  boot: string;
+  id: string;
+} {
+  const name = key.slice(key.lastIndexOf("/") + 1);
+  const legacy = /^(\d{6})\.ndjson\.gz$/.exec(name);
+  if (legacy?.[1] !== undefined) {
+    return { index: legacy[1], boot: "", id: "" };
+  }
+  const stamped = /^(\d{6})-([0-9a-z]+)-([0-9a-z]+)\.ndjson\.gz$/.exec(name);
+  if (
+    stamped?.[1] !== undefined &&
+    stamped[2] !== undefined &&
+    stamped[3] !== undefined
+  ) {
+    return { index: stamped[1], boot: stamped[2], id: stamped[3] };
+  }
+  return { index: name, boot: "", id: "" };
 }
 
 export function redactForViewer(message: unknown): unknown {
@@ -53,6 +124,7 @@ export class SessionRecorder {
     private readonly chunkBytes = RECORDING_CHUNK_BYTES,
     private readonly pendingMaxBytes = PENDING_MAX_BYTES,
     private readonly now: () => Date = () => new Date(),
+    private readonly boot: RecordingBoot = processBoot,
   ) {}
 
   /** Never throws. A store failure is logged and the ingest socket keeps going. */
@@ -283,7 +355,7 @@ export class SessionRecorder {
       return;
     }
     const body = gzipSync(Buffer.from(buffer.lines.join(""), "utf8"));
-    const key = `${recordingPrefix(ownerUserId, sessionId)}chunks/${String(buffer.index).padStart(6, "0")}.ndjson.gz`;
+    const key = `${recordingPrefix(ownerUserId, sessionId)}chunks/${chunkFileName(buffer.index, this.boot)}`;
     await this.store.put(key, new Uint8Array(body), "application/gzip");
     buffer.index += 1;
     buffer.lines = [];
@@ -399,7 +471,7 @@ export async function readRecordingLines(
   store: ObjectStore,
   prefix: string,
 ): Promise<string[]> {
-  const keys = (await store.list(`${prefix}chunks/`)).sort();
+  const keys = sortChunkKeys(await store.list(`${prefix}chunks/`));
   const lines: string[] = [];
   for (const key of keys) {
     const bytes = await store.get(key);
@@ -429,7 +501,7 @@ export async function pageFrames(
   prefix: string,
   query: FramePageQuery,
 ): Promise<{ frames: unknown[]; nextCursor: string | null }> {
-  const keys = (await store.list(`${prefix}chunks/`)).sort();
+  const keys = sortChunkKeys(await store.list(`${prefix}chunks/`));
   let chunkIndex = 0;
   let lineIndex = 0;
   if (query.cursor !== null) {

@@ -79,7 +79,7 @@ That `db:migrate` script is not what deploy runs. The production image has no `t
 node dist/db/migrate-cli.js
 ```
 
-That process needs `NODE_ENV` and `DATABASE_URL`. The image sets `NODE_ENV=production`. It does not choose a database host.
+That process needs `NODE_ENV` and `DATABASE_URL`. Set `MIGRATION_DATABASE_URL` when migrations should use a direct connection and the app should keep a pooler URL in `DATABASE_URL`. Unset, the CLI uses `DATABASE_URL`. The image sets `NODE_ENV=production`. It does not choose a database host.
 
 ### Sign-in
 
