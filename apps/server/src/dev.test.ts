@@ -33,6 +33,7 @@ describe("withDevNodeEnv", () => {
       logLevel: "info",
       corsOrigins: [],
       databaseUrl,
+      migrationDatabaseUrl: null,
       databasePoolMax: 10,
       recordingRetentionDays: 30,
       objectStorage: null,

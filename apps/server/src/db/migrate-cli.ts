@@ -1,5 +1,5 @@
-import { loadConfig } from "../config.js";
+import { databaseUrlForMigration, loadConfig } from "../config.js";
 import { migrateDatabase } from "./migrate.js";
 
 const config = loadConfig();
-await migrateDatabase(config.databaseUrl);
+await migrateDatabase(databaseUrlForMigration(config));

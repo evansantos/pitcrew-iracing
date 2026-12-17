@@ -22,6 +22,8 @@ export interface ServerConfig {
   logLevel: LogLevel;
   corsOrigins: string[];
   databaseUrl: string;
+  /** Direct URL for migrations. Null means use `databaseUrl`. */
+  migrationDatabaseUrl: string | null;
   databasePoolMax: number;
   /** Days to keep a finished recording. Not 90; EVA-7 has not measured frame size. */
   recordingRetentionDays: number;
@@ -53,6 +55,7 @@ const KNOWN_ENV = [
   "LOG_LEVEL",
   "CORS_ORIGINS",
   "DATABASE_URL",
+  "MIGRATION_DATABASE_URL",
   "DATABASE_POOL_MAX",
   "AUTH_ISSUER",
   "AUTH_JWKS_URL",
@@ -72,7 +75,8 @@ const KNOWN_ENV = [
  * PORT defaults to 3001, LOG_LEVEL to info, CORS_ORIGINS to an empty
  * allowlist, and DATABASE_POOL_MAX to 10. The container image sets
  * HOST=0.0.0.0 and does not choose a database host. Migrations use one
- * connection and ignore the pool size.
+ * connection and ignore the pool size. MIGRATION_DATABASE_URL, when set,
+ * is the direct URL the migration CLI uses instead of DATABASE_URL.
  *
  * Sign-in: AUTH_ISSUER is the Clerk Frontend API URL (https). AUTH_JWKS_URL
  * defaults to the issuer's /.well-known/jwks.json. AUTH_AUTHORIZED_PARTIES is
@@ -119,6 +123,14 @@ const envSchema = z.object({
       ctx.addIssue({ code: "custom", message: "must be a postgres URL" });
     }
   }),
+  MIGRATION_DATABASE_URL: z
+    .string()
+    .optional()
+    .superRefine((value, ctx) => {
+      if (value !== undefined && !isPostgresUrl(value)) {
+        ctx.addIssue({ code: "custom", message: "must be a postgres URL" });
+      }
+    }),
   DATABASE_POOL_MAX: z
     .string()
     .default("10")
@@ -179,6 +191,11 @@ const envSchema = z.object({
     ),
 });
 
+/** Direct migration URL when set, otherwise the application URL. */
+export function databaseUrlForMigration(config: ServerConfig): string {
+  return config.migrationDatabaseUrl ?? config.databaseUrl;
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
   const parsed = envSchema.safeParse(knownEnv(env));
   if (!parsed.success) {
@@ -193,6 +210,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     logLevel: parsed.data.LOG_LEVEL,
     corsOrigins: parsed.data.CORS_ORIGINS,
     databaseUrl: parsed.data.DATABASE_URL,
+    migrationDatabaseUrl: parsed.data.MIGRATION_DATABASE_URL ?? null,
     databasePoolMax: parsed.data.DATABASE_POOL_MAX,
     recordingRetentionDays: parsed.data.RECORDING_RETENTION_DAYS,
     objectStorage: objectStorageConfig(parsed.data),
