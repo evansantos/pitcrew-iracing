@@ -10,3 +10,6 @@ coverage/
 .DS_Store
 *.log
 .vercel
+
+# Recreated by `next dev` beside the app. Not project instructions.
+apps/web/AGENTS.md

@@ -18,6 +18,7 @@ export async function SiteHeader() {
       <nav aria-label={nav("label")} className="flex gap-4 text-sm">
         <Link href="/">{nav("home")}</Link>
         <Link href="/sessions">{nav("sessions")}</Link>
+        <Link href="/relay">{nav("relay")}</Link>
       </nav>
       <nav
         aria-label={language("label")}

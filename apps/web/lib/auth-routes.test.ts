@@ -19,12 +19,14 @@ describe("auth routes", () => {
     expect(signUpPath("en")).toBe("/en/sign-up");
   });
 
-  it("protects the sessions pages only", () => {
+  it("protects sessions and relay, and leaves the spectator view public", () => {
     for (const path of [
       "/sessions",
       "/en/sessions",
       "/pt-BR/sessions/",
       "/en/sessions/6f1c2a8e-3b4d-4e5f-8a9b-0c1d2e3f4a5b",
+      "/en/relay",
+      "/pt-BR/relay",
     ]) {
       expect(isProtectedPath(path), path).toBe(true);
     }
@@ -34,6 +36,9 @@ describe("auth routes", () => {
       "/pt-BR/sign-in",
       "/en/sessionsx",
       "/en/about/sessions",
+      "/en/view",
+      "/pt-BR/view",
+      "/view",
     ]) {
       expect(isProtectedPath(path), path).toBe(false);
     }

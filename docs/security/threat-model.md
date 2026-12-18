@@ -51,7 +51,7 @@ The device token is `pcr_` plus 32 random bytes, base64url. It is returned once.
 
 ## Share-link abuse
 
-Codes are 6 characters from a 32-letter alphabet (about 2^30 values), returned once, stored as SHA-256 (`hashShareCode`). The code travels in the JSON body, not the path, so access logs do not contain it (`apps/server/src/share.ts`). `POST /share/live-ticket` allows 10 tries a minute per IP.
+Codes are 6 characters from a 32-letter alphabet (about 2^30 values), returned once, stored as SHA-256 (`hashShareCode`). The code travels in the JSON body, not the path, so access logs do not contain it (`apps/server/src/share.ts`). The spectator page is `/[locale]/view`. The code is only in the fragment (`#CODE`), which the browser does not send, so the web host's request log does not contain it either. The page reads `location.hash` and posts that code in the body of `POST /share/live-ticket`. A missing or empty fragment ends the view as not found and does not call the API. `POST /share/live-ticket` allows 10 tries a minute per IP.
 
 A correct code becomes a 30-second, single-use live ticket (`plt_` plus 32 random bytes) bound to that link and session. The ticket is in the socket query because a browser cannot set headers on a WebSocket. The server's request log strips the query (`pathWithoutQuery`). On connect, a revoked, expired, or ended link is refused and the hub closes spectators of a revoked link.
 

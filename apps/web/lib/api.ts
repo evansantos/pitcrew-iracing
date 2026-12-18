@@ -5,6 +5,8 @@ import {
   type ApiPairingCode,
   type ApiRelayDevice,
   type ApiSession,
+  type ApiShareLink,
+  type ApiShareLinkCreated,
   type ApiShareLiveTicket,
   apiErrorSchema,
   apiLapListSchema,
@@ -14,6 +16,8 @@ import {
   apiRelayDeviceListSchema,
   apiSessionListSchema,
   apiSessionSchema,
+  apiShareLinkCreatedSchema,
+  apiShareLinkListSchema,
   apiShareLiveTicketSchema,
 } from "@pitcrew/protocol";
 
@@ -53,6 +57,10 @@ export interface ApiClient {
   liveTicket(sessionId: string): Promise<ApiLiveTicket>;
   /** Trades a share code for a spectator ticket. Needs no sign-in. */
   shareLiveTicket(code: string): Promise<ApiShareLiveTicket>;
+  shareLinks(sessionId: string): Promise<ApiShareLink[]>;
+  /** The code is returned only from this call. */
+  createShareLink(sessionId: string): Promise<ApiShareLinkCreated>;
+  revokeShareLink(id: string): Promise<void>;
 }
 
 /**
@@ -138,6 +146,24 @@ export function createApiClient(options: ApiClientOptions): ApiClient {
       ),
     shareLiveTicket: (code) =>
       json("POST", "/share/live-ticket", apiShareLiveTicketSchema, { code }),
+    shareLinks: async (sessionId) =>
+      (
+        await json(
+          "GET",
+          `/api/sessions/${id(sessionId)}/share-links`,
+          apiShareLinkListSchema,
+        )
+      ).links,
+    createShareLink: (sessionId) =>
+      json(
+        "POST",
+        `/api/sessions/${id(sessionId)}/share-links`,
+        apiShareLinkCreatedSchema,
+        null,
+      ),
+    revokeShareLink: async (linkId) => {
+      await request("DELETE", `/api/share-links/${id(linkId)}`);
+    },
   };
 }
 

@@ -78,6 +78,28 @@ export const apiShareLiveTicketSchema = apiLiveTicketSchema.extend({
 });
 export type ApiShareLiveTicket = z.infer<typeof apiShareLiveTicketSchema>;
 
+/** A share link as listed to its owner. The raw code is not included. */
+export const apiShareLinkSchema = z.object({
+  id: z.uuid(),
+  sessionId: z.uuid(),
+  expiresAt: z.string(),
+  maxViewers: z.number().int(),
+  createdAt: z.string(),
+  revokedAt: z.string().nullable(),
+  viewers: z.number().int(),
+});
+export type ApiShareLink = z.infer<typeof apiShareLinkSchema>;
+
+export const apiShareLinkListSchema = z.object({
+  links: z.array(apiShareLinkSchema),
+});
+
+/** Returned once from create. Only this response carries the code. */
+export const apiShareLinkCreatedSchema = apiShareLinkSchema
+  .omit({ viewers: true })
+  .extend({ code: z.string().min(1) });
+export type ApiShareLinkCreated = z.infer<typeof apiShareLinkCreatedSchema>;
+
 /** Every error the API sends. `requestId` matches the `x-request-id` header. */
 export const apiErrorSchema = z.object({
   error: z.enum(["request_error", "internal_error"]),

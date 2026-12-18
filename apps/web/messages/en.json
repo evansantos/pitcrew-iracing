@@ -29,7 +29,8 @@
   "nav": {
     "label": "Main",
     "home": "Home",
-    "sessions": "Sessions"
+    "sessions": "Sessions",
+    "relay": "Relay"
   },
   "auth": {
     "signIn": "Sign in",
@@ -47,7 +48,8 @@
     "type": "Type",
     "started": "Started",
     "recording": "Recording saved",
-    "watchLive": "Watch live"
+    "watchLive": "Watch live",
+    "glance": "Glance"
   },
   "footer": {
     "disclaimer": "PitCrew is not affiliated with or endorsed by iRacing.com Motorsport Simulations. iRacing is a trademark of iRacing.com Motorsport Simulations."
@@ -126,5 +128,45 @@
       "upgrade_required": "This page is out of date. Reload to keep watching.",
       "unavailable": "The PitCrew server address isn't set, so live data can't load."
     }
+  },
+  "glance": {
+    "metaTitle": "Glance · PitCrew",
+    "title": "Glance",
+    "label": "Glance",
+    "back": "All sessions",
+    "signInRequired": "Sign in to open glance for your session.",
+    "you": "You",
+    "others": "Other drivers",
+    "noOthers": "No other drivers in this snapshot.",
+    "readOnly": "Read-only. You're watching through a share link.",
+    "driver": "Driver {carIdx}"
+  },
+  "spectator": {
+    "metaTitle": "Watch · PitCrew",
+    "title": "Shared session"
+  },
+  "share": {
+    "label": "Share links",
+    "title": "Share this session",
+    "create": "Create link",
+    "empty": "No share links yet.",
+    "codeOnce": "Give this code to your spectator. It is shown only now:",
+    "copy": "Copy",
+    "copied": "Copied",
+    "revoke": "Revoke",
+    "revoked": "Revoked",
+    "viewers": "{count, plural, one {# viewer} other {# viewers}}"
+  },
+  "relay": {
+    "metaTitle": "Relay · PitCrew",
+    "label": "Relay devices",
+    "title": "Relay",
+    "signInRequired": "Sign in to pair a relay.",
+    "hint": "The desktop relay trades this one-time code for a device token. The token itself stays on that computer.",
+    "pair": "New pairing code",
+    "codeOnce": "Enter this code in the relay. It is shown only now:",
+    "empty": "No relay is paired yet.",
+    "revoke": "Revoke",
+    "revoked": "Revoked"
   }
 }
