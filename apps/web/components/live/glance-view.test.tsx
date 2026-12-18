@@ -81,6 +81,8 @@ describe("GlanceView", () => {
     expect(screen.getByText("P3 #11")).toBeTruthy();
     expect(screen.getByText("Bea")).toBeTruthy();
     expect(screen.queryByText("Secret Name")).toBeNull();
+    expect(screen.queryByText("7")).toBeNull();
+    expect(screen.queryByText("8")).toBeNull();
   });
 
   it("shows a clear error when a share link is refused", () => {

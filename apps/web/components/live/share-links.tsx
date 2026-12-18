@@ -1,9 +1,10 @@
 "use client";
 
 import type { ApiShareLink } from "@pitcrew/protocol";
-import { useTranslations } from "next-intl";
+import { useLocale, useTranslations } from "next-intl";
 import { useState } from "react";
 import { buttonVariants } from "@/components/ui/button";
+import { shareLinkUrl } from "@/lib/share-link";
 
 export interface ShareLinksProps {
   links: readonly ApiShareLink[];
@@ -11,7 +12,8 @@ export interface ShareLinksProps {
   createdCode: string | null;
   onCreate: () => void;
   onRevoke: (id: string) => void;
-  onCopy: (code: string) => void;
+  /** Receives the full spectator URL, with the code in the fragment. */
+  onCopy: (link: string) => void;
   pending?: boolean;
 }
 
@@ -25,6 +27,7 @@ export function ShareLinks({
   pending = false,
 }: ShareLinksProps) {
   const t = useTranslations("share");
+  const locale = useLocale();
   const [copied, setCopied] = useState(false);
 
   return (
@@ -47,7 +50,7 @@ export function ShareLinks({
             type="button"
             className="underline"
             onClick={() => {
-              onCopy(createdCode);
+              onCopy(shareLinkUrl(window.location.origin, locale, createdCode));
               setCopied(true);
             }}
           >

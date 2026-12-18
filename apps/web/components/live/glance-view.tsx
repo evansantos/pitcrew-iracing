@@ -81,18 +81,8 @@ export function GlanceView({
         ) : (
           <ul className="grid gap-2">
             {snapshot.opponents.map((driver) => (
-              <li
-                key={driver.carIdx}
-                className="flex items-baseline justify-between rounded-lg border px-3 py-2"
-              >
-                <span>
-                  {otherDriverLabel(driver, (carIdx) =>
-                    t("driver", { carIdx }),
-                  )}
-                </span>
-                <span className="text-sm text-muted-foreground">
-                  {driver.carIdx}
-                </span>
+              <li key={driver.carIdx} className="rounded-lg border px-3 py-2">
+                {otherDriverLabel(driver, (carIdx) => t("driver", { carIdx }))}
               </li>
             ))}
           </ul>

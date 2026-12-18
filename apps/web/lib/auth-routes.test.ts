@@ -36,8 +36,9 @@ describe("auth routes", () => {
       "/pt-BR/sign-in",
       "/en/sessionsx",
       "/en/about/sessions",
-      "/en/view/AB23CD",
-      "/view/AB23CD",
+      "/en/view",
+      "/pt-BR/view",
+      "/view",
     ]) {
       expect(isProtectedPath(path), path).toBe(false);
     }

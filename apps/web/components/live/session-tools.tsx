@@ -49,8 +49,8 @@ export function SessionShareLinks({ sessionId }: { sessionId: string }) {
           .then(reload)
           .finally(() => setPending(false));
       }}
-      onCopy={(code) => {
-        void navigator.clipboard?.writeText(code);
+      onCopy={(link) => {
+        void navigator.clipboard?.writeText(link);
       }}
     />
   );

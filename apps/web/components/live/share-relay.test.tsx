@@ -45,7 +45,13 @@ describe("share and relay controls", () => {
     fireEvent.click(screen.getByRole("button", { name: "Create link" }));
     expect(onCreate).toHaveBeenCalledOnce();
     fireEvent.click(screen.getByRole("button", { name: "Copy" }));
-    expect(onCopy).toHaveBeenCalledWith("AB23CD");
+    const copied = onCopy.mock.calls[0]?.[0] as string;
+    const url = new URL(copied);
+    expect(url.origin).toBe(window.location.origin);
+    expect(url.pathname).toBe("/en/view");
+    expect(url.hash).toBe("#AB23CD");
+    expect(url.pathname.includes("AB23CD")).toBe(false);
+    expect(copied.includes("/view/AB23CD")).toBe(false);
     expect(screen.getByText("AB23CD")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Revoke" }));
     expect(onRevoke).toHaveBeenCalledWith(link.id);
