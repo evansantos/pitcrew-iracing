@@ -157,6 +157,18 @@
     "revoked": "Revogado",
     "viewers": "{count, plural, one {# espectador} other {# espectadores}}"
   },
+  "fuel": {
+    "title": "Combustível",
+    "onBoard": "No tanque",
+    "perLap": "Por volta",
+    "toAdd": "A adicionar",
+    "lapsUntilEmpty": "Voltas de combustível",
+    "canFinish": "Chega até o fim",
+    "yes": "Sim",
+    "no": "Precisa parar",
+    "insufficient": "Ainda não há voltas suficientes para um plano de combustível.",
+    "none": "Ainda não há plano de combustível neste fluxo."
+  },
   "relay": {
     "metaTitle": "Relay · PitCrew",
     "label": "Dispositivos do relay",
