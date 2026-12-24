@@ -3,7 +3,7 @@ import { type AppLocale, isAppLocale } from "@pitcrew/core";
 export const DEFAULT_LOCALE: AppLocale = "en";
 
 /** Pages under these paths need a signed-in user. */
-const PROTECTED_SECTIONS = ["sessions"] as const;
+const PROTECTED_SECTIONS = ["sessions", "relay"] as const;
 
 /** The locale a path starts with, or the default when it starts with none. */
 export function localeOfPath(pathname: string): AppLocale {

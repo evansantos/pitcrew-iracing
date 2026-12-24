@@ -19,6 +19,8 @@ export type {
   ApiPairingCode,
   ApiRelayDevice,
   ApiSession,
+  ApiShareLink,
+  ApiShareLinkCreated,
   ApiShareLiveTicket,
 } from "./api.js";
 export {
@@ -32,6 +34,9 @@ export {
   apiRelayDeviceSchema,
   apiSessionListSchema,
   apiSessionSchema,
+  apiShareLinkCreatedSchema,
+  apiShareLinkListSchema,
+  apiShareLinkSchema,
   apiShareLiveTicketSchema,
 } from "./api.js";
 export type { CarIdxArrays } from "./car-idx.js";

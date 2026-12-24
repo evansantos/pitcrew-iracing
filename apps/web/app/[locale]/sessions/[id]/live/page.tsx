@@ -3,6 +3,7 @@ import { notFound } from "next/navigation";
 import { hasLocale } from "next-intl";
 import { getTranslations, setRequestLocale } from "next-intl/server";
 import { OwnerLiveDashboard } from "@/components/live/owner-live-dashboard";
+import { SessionShareLinks } from "@/components/live/session-tools";
 import { Link } from "@/i18n/navigation";
 import { routing } from "@/i18n/routing";
 import { webEnv } from "@/lib/env";
@@ -45,7 +46,10 @@ export default async function LiveSessionPage({
         </Link>
       </div>
       {webEnv.clerkEnabled ? (
-        <OwnerLiveDashboard sessionId={id} units={units} />
+        <>
+          <OwnerLiveDashboard sessionId={id} units={units} />
+          <SessionShareLinks sessionId={id} />
+        </>
       ) : (
         <p>{t("signInRequired")}</p>
       )}
