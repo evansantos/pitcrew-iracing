@@ -119,6 +119,7 @@ describe("FuelCard", () => {
     const fuel = card();
     expect(fuel.getByText("20 L")).toBeTruthy();
     expect(fuel.getByText("3 L")).toBeTruthy();
+    expect(fuel.getByText("Total fuel to add")).toBeTruthy();
     expect(fuel.getByText("73 L")).toBeTruthy();
     expect(fuel.getByText("6.7")).toBeTruthy();
     expect(fuel.getByText("Needs a stop")).toBeTruthy();
@@ -126,6 +127,25 @@ describe("FuelCard", () => {
     expect(fuel.queryByText("93 L")).toBeNull();
     expect(fuel.queryByText(/lap 15/i)).toBeNull();
     expect(fuel.queryByText(/dry/i)).toBeNull();
+  });
+
+  it("labels litersToAdd as the race total when that total exceeds one tank", () => {
+    // Same race with a 30 L tank. The first stop can take only 28 L, but the
+    // race still needs 73 L in total. The card must show that total, not 28.
+    const input = lapRace({ tankLiters: 30 });
+    const plan = planOf(input);
+    expect(plan.fuelToAddLiters).toBeCloseTo(73, 9);
+    expect(plan.stops[0]?.addLiters).toBeCloseTo(28, 9);
+    expect(plan.fuelToAddLiters).toBeGreaterThan(input.tankLiters);
+
+    const store = setup();
+    feed(store, recommendation(1, input));
+
+    const fuel = card();
+    expect(fuel.getByText("Total fuel to add")).toBeTruthy();
+    expect(fuel.getByText("73 L")).toBeTruthy();
+    expect(fuel.queryByText("28 L")).toBeNull();
+    expect(fuel.queryByText("To add")).toBeNull();
   });
 
   it("shows a golden plan that reaches the flag with no fuel to add", () => {
@@ -163,7 +183,7 @@ describe("FuelCard", () => {
     const fuel = card();
     expect(fuel.getByText("20 L")).toBeTruthy();
     expect(fuel.getByText("Not enough laps yet for a fuel plan.")).toBeTruthy();
-    expect(fuel.queryByText("To add")).toBeNull();
+    expect(fuel.queryByText("Total fuel to add")).toBeNull();
     expect(fuel.queryByText("Needs a stop")).toBeNull();
   });
 

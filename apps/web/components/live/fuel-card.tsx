@@ -12,6 +12,8 @@ import { Panel } from "./panel";
  * Read-only fuel card. Every number comes from the latest
  * `strategy.recommendation`. This file formats those fields for display and
  * does not recompute fuel to finish, laps of fuel, or a stop list.
+ * `litersToAdd` is the fuel still required across the race, not the fill at
+ * the next stop. A next-stop amount would have to arrive as its own field.
  *
  * Review check: web code must not import the core planner or derive a
  * strategy value from liters, laps, or tank size.
