@@ -4,24 +4,33 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 /**
- * Review check for EVA-31: strategy math stays in `packages/core`. Web code
- * may format a `strategy.recommendation` for display. It must not import the
- * planner or recompute its outputs. Tests may call `planFuel` to build
- * fixtures from the goldens.
+ * Review check for EVA-31 and EVA-54: strategy math stays in `packages/core`
+ * and runs on the server. Web code may format any field the server sends in
+ * `strategy.recommendation`, including ones named like the planner's outputs
+ * (`fuelToFinishLiters`, `dryOnLap`, `stops`). What it may not do is call the
+ * planner. Tests may call `planFuel` to build fixtures from the goldens.
  */
 const webRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
-const FORBIDDEN = [
-  /\bplanFuel\b/,
-  /\bfuel-strategy\b/,
-  /\bfuelToFinish/,
-  /\blapsOfFuel\b/,
-  /\bdryOnLap\b/,
-  /\bdryBeforeNextPit\b/,
-  /\bfuelToAddLiters\b/,
-];
+/** Strategy functions exported by `@pitcrew/core`. Web code must not use them. */
+const PLANNER_EXPORTS = ["planFuel", "playerLapsToFlag", "timedRaceEndSeconds"];
 
 const LEGACY = ["strategy.tsx", "pit-strategy.tsx", "tire-strategy.tsx"];
+
+/** Why a source file breaks the rule, or an empty list when it doesn't. */
+function plannerUses(source: string): string[] {
+  const found: string[] = [];
+  for (const name of PLANNER_EXPORTS) {
+    if (new RegExp(`\\b${name}\\b`).test(source)) {
+      found.push(`uses ${name}`);
+    }
+  }
+  // A deep import reaches the planner module without naming a function.
+  if (/["'][^"']*fuel-strategy(\.js)?["']/.test(source)) {
+    found.push("imports the fuel-strategy module");
+  }
+  return found;
+}
 
 function sourceFiles(dir: string): string[] {
   const found: string[] = [];
@@ -48,6 +57,44 @@ function sourceFiles(dir: string): string[] {
   return found;
 }
 
+describe("plannerUses", () => {
+  it("allows rendering server fields named like the planner's outputs", () => {
+    const card = `
+      import type { StrategyPayload } from "@pitcrew/protocol";
+      export function Row({ fuel }: { fuel: StrategyPayload["fuel"] }) {
+        return [fuel.fuelToFinishLiters, fuel.dryOnLap, fuel.stops?.length];
+      }
+    `;
+    expect(plannerUses(card)).toEqual([]);
+  });
+
+  it("catches a planner import from core", () => {
+    const source = `import { planFuel, type UnitSystem } from "@pitcrew/core";`;
+    expect(plannerUses(source)).toEqual(["uses planFuel"]);
+  });
+
+  it("catches the timed-race helpers", () => {
+    const source = `
+      import {
+        playerLapsToFlag,
+        timedRaceEndSeconds,
+      } from "@pitcrew/core";
+    `;
+    expect(plannerUses(source)).toEqual([
+      "uses playerLapsToFlag",
+      "uses timedRaceEndSeconds",
+    ]);
+  });
+
+  it("catches a deep import of the planner module", () => {
+    expect(
+      plannerUses(
+        `import * as fuel from "@pitcrew/core/src/fuel-strategy.js";`,
+      ),
+    ).toEqual(["imports the fuel-strategy module"]);
+  });
+});
+
 describe("no strategy math in web code", () => {
   it("does not ship the legacy strategy components", () => {
     const files = sourceFiles(webRoot).map((path) =>
@@ -61,14 +108,11 @@ describe("no strategy math in web code", () => {
     }
   });
 
-  it("does not import the planner or name its computed fields", () => {
+  it("does not call the planner", () => {
     const hits: string[] = [];
     for (const path of sourceFiles(webRoot)) {
-      const text = readFileSync(path, "utf8");
-      for (const pattern of FORBIDDEN) {
-        if (pattern.test(text)) {
-          hits.push(`${relative(webRoot, path)} matches ${pattern}`);
-        }
+      for (const reason of plannerUses(readFileSync(path, "utf8"))) {
+        hits.push(`${relative(webRoot, path)} ${reason}`);
       }
     }
     expect(hits).toEqual([]);
