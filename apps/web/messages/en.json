@@ -157,6 +157,18 @@
     "revoked": "Revoked",
     "viewers": "{count, plural, one {# viewer} other {# viewers}}"
   },
+  "fuel": {
+    "title": "Fuel",
+    "onBoard": "On board",
+    "perLap": "Per lap",
+    "toAdd": "Total fuel to add",
+    "lapsUntilEmpty": "Laps of fuel",
+    "canFinish": "Can finish",
+    "yes": "Yes",
+    "no": "Needs a stop",
+    "insufficient": "Not enough laps yet for a fuel plan.",
+    "none": "No fuel plan on this stream yet."
+  },
   "relay": {
     "metaTitle": "Relay · PitCrew",
     "label": "Relay devices",

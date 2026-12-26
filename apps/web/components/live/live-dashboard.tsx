@@ -10,6 +10,7 @@ import {
   selectStatus,
 } from "@/lib/live/selectors";
 import { DamageIndicator } from "./damage-indicator";
+import { FuelCard } from "./fuel-card";
 import { LapTimes } from "./lap-times";
 import { LiveGauges } from "./live-gauges";
 import { SessionInfo } from "./session-info";
@@ -37,6 +38,7 @@ export function LiveDashboard({
         <LapTimes />
         <SessionInfo units={units} />
       </div>
+      <FuelCard units={units} />
     </div>
   );
 }

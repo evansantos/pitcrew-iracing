@@ -6,6 +6,7 @@ import { otherDriverLabel } from "@/lib/live/drivers";
 import { useLive } from "@/lib/live/provider";
 import { selectSessionInfo } from "@/lib/live/selectors";
 import { displaySpeed } from "@/lib/units";
+import { FuelCard } from "./fuel-card";
 import { LiveStatusBanner } from "./live-dashboard";
 
 /**
@@ -74,6 +75,7 @@ export function GlanceView({
           }
         />
       </div>
+      <FuelCard units={units} />
       <div>
         <h3 className="mb-2 text-sm font-medium">{t("others")}</h3>
         {snapshot === null || snapshot.opponents.length === 0 ? (
