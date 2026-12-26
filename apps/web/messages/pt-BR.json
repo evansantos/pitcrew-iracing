@@ -148,6 +148,7 @@
   "share": {
     "label": "Links de compartilhamento",
     "title": "Compartilhar esta sessão",
+    "fuelVisible": "Quem tiver este link vê o combustível e as voltas de combustível.",
     "create": "Criar link",
     "empty": "Nenhum link ainda.",
     "codeOnce": "Passe este código a quem vai assistir. Ele aparece só agora:",

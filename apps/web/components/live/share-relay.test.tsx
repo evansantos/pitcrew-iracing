@@ -42,6 +42,9 @@ describe("share and relay controls", () => {
         onCopy={onCopy}
       />,
     );
+    expect(
+      screen.getByText("Anyone with this link sees fuel and laps of fuel."),
+    ).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Create link" }));
     expect(onCreate).toHaveBeenCalledOnce();
     fireEvent.click(screen.getByRole("button", { name: "Copy" }));

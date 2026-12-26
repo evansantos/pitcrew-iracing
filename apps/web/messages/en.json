@@ -148,6 +148,7 @@
   "share": {
     "label": "Share links",
     "title": "Share this session",
+    "fuelVisible": "Anyone with this link sees fuel and laps of fuel.",
     "create": "Create link",
     "empty": "No share links yet.",
     "codeOnce": "Give this code to your spectator. It is shown only now:",
