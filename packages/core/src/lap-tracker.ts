@@ -186,10 +186,10 @@ export const SESSION_STATE = {
 export const UNLIMITED_TIME_CUTOFF_S = 172800;
 
 /**
- * How long a leading player's own crossing still finishes them when the
- * flag arrives and their lap distance is not in the frame. With a distance,
- * a late flag counts for as long as they are still under halfway on the lap
- * that started at that crossing.
+ * Seconds after a crossing during which a late checkered flag still counts.
+ * A leading player past halfway is finished only when the flag arrives
+ * inside this window. Under halfway, a late flag counts for as long as they
+ * stay on the lap that started at that crossing.
  */
 export const LEADER_FLAG_GRACE_S = 5;
 
@@ -436,6 +436,16 @@ export interface LapTrackerState {
   /** Null while no checkered flag shows. */
   readonly checkered: CheckeredState | null;
   /**
+   * Last checkered state from a frame that showed the flag. Kept when the
+   * flag bit drops, for any number of samples, so a returning flag does
+   * not late-finish an inherited P1, and so `lapsLeft` can still plan the
+   * lap in progress when that drop arrives with `SessionLapsRemainEx` 0.
+   * A saved `finished: true` is not fed back into the returning flag:
+   * that flag is first sight for finishing, the same as v2. Cleared on a
+   * session change.
+   */
+  readonly lastCheckered: CheckeredState | null;
+  /**
    * Last valid tread remaining per channel. A channel missing on a later
    * frame keeps its previous reading. Null until one channel is known, and
    * after a session change with no wear.
@@ -531,6 +541,7 @@ export function initialTrackerState(
     cars: [],
     sawNonRacing: false,
     checkered: null,
+    lastCheckered: null,
     tireWear: null,
     driverSwapPending: false,
     tireWearOnTrack: null,
@@ -832,6 +843,7 @@ function nextCheckered(
   cars: readonly (CarClock | null)[],
   crossed: boolean,
   gapReconnect: boolean,
+  suppressLateFinish: boolean,
 ): CheckeredState | null {
   if (!checkeredShows(frame)) {
     return null;
@@ -847,23 +859,28 @@ function nextCheckered(
   const playerClock = player === null ? null : cars[player];
   const playerCrossedRecently =
     player !== null && leaderCrossedRecently(cars, frame, player);
-  const playerDistOk = validLapDist(frame.LapDistPct);
+  // `isValidFrame` already requires `LapDistPct` in 0 to 1, so a -1 sample
+  // never reaches this check.
   const playerPastLine =
     playerClock?.lastCrossS !== null &&
     playerClock?.lastCrossS !== undefined &&
-    playerDistOk &&
     frame.LapDistPct < 0.5;
   const firstSightPastLine =
     (playerClock === null || playerClock === undefined) &&
-    playerDistOk &&
     frame.LapDistPct < 0.5;
   // Leading counts only when this car crossed. Inheriting P1 after the
   // leader has already taken the flag does not end the player's race.
   // A late flag still finishes a leader who is past the line on the lap
   // that crossing started, and only on the frame the flag is first taken.
+  // After a flag drop of any length, `suppressLateFinish` keeps that late
+  // path from firing on the returning flag, so an inherited P1 under
+  // halfway is not marked done. Finish itself is recomputed: a saved
+  // `finished: true` is not carried across the drop.
   const lateLeaderFinish =
-    previous?.leaderTaken !== true && (playerPastLine || firstSightPastLine);
-  const playerCrossed = crossed && playerDistOk;
+    !suppressLateFinish &&
+    previous?.leaderTaken !== true &&
+    (playerPastLine || firstSightPastLine);
+  const playerCrossed = crossed;
   // After a gap the car clocks are still the ones from before the gap, so
   // lateLeaderFinish and playerCrossedRecently cannot prove a finish. A
   // credited gap crossing (`playerCrossed`) still can. Skipping the late
@@ -984,7 +1001,8 @@ function updateCars(
  *
  * A `SessionNum` change (practice to qualifying to race) ends the stint and
  * clears everything measured in the old session: the fuel median, the refuel
- * low, the player's lap times, every car's clock and the checkered flag.
+ * low, the player's lap times, every car's clock, the checkered flag and the
+ * retained checkered plan.
  * Options stay, and stint numbers keep counting up so events stay unique.
  */
 export function stepTracker(
@@ -1030,6 +1048,7 @@ export function stepTracker(
   let cars = state.cars;
   let sawNonRacing = state.sawNonRacing;
   let checkered = state.checkered;
+  let lastCheckered = state.lastCheckered;
   let tireWear = state.tireWear;
   let driverSwapPending = state.driverSwapPending;
   let tireWearOnTrack = state.tireWearOnTrack;
@@ -1100,6 +1119,7 @@ export function stepTracker(
       cars = [];
       sawNonRacing = false;
       checkered = null;
+      lastCheckered = null;
       tireWear = null;
       driverSwapPending = false;
       tireWearOnTrack = null;
@@ -1309,6 +1329,12 @@ export function stepTracker(
   }
 
   // 5. Checkered flag.
+  // A returning flag after a drop is first sight for finishing, matching
+  // v2. Feeding `lastCheckered` back would carry `finished: true` and
+  // could plan fewer laps than v2. The saved leader-taken bit only
+  // suppresses the late first-sight finish. The hold lasts for any
+  // number of dropped samples, not just one.
+  const returningAfterDrop = checkered === null && lastCheckered !== null;
   checkered = nextCheckered(
     checkered,
     frame,
@@ -1320,7 +1346,11 @@ export function stepTracker(
     // barred from crediting `crossed`. Skipping the late P1 paths can
     // only add a lap.
     breakReason === "time_gap",
+    returningAfterDrop && lastCheckered?.leaderTaken === true,
   );
+  if (checkered !== null) {
+    lastCheckered = checkered;
+  }
 
   return {
     state: {
@@ -1343,6 +1373,7 @@ export function stepTracker(
       cars: updateCars(cars, frame, options),
       sawNonRacing,
       checkered,
+      lastCheckered,
       tireWear,
       driverSwapPending,
       tireWearOnTrack,
@@ -1583,7 +1614,10 @@ export type LapsLeft =
  * not change the count, except that `SessionLapsRemainEx` 0 is never
  * passed through while the flag shows and the player is not finished:
  * that case plans one more lap so a P1 stall reconnect with no seen
- * crossing cannot under-fuel.
+ * crossing cannot under-fuel. A flag drop of any length keeps the last
+ * checkered plan for that RemainEx 0 frame, so the drop cannot pass 0
+ * through either. A RemainEx above 0 still passes through during the
+ * drop, which cannot shorten a race that still has laps left.
  * Otherwise lap-limited sessions use `SessionLapsRemainEx`. Timed sessions
  * (32767) follow the overall leader's clock: the race ends at the leader's
  * first crossing at or after zero. The leader is the car with
@@ -1599,13 +1633,21 @@ export function lapsLeft(
   state: LapTrackerState,
   frame: TrackerFrame,
 ): LapsLeft {
-  if (state.checkered?.leaderTaken === true) {
-    const lapsRemaining = state.checkered.finished ? 0 : 1;
+  // A dropped flag bit clears `checkered` for that frame. The hold lasts
+  // for any number of dropped samples. When iRacing also reports RemainEx
+  // 0, keep planning from the last flag frame so the drop cannot turn one
+  // lap left into zero. RemainEx above 0 still passes through, which
+  // cannot plan fewer laps than the drop already would.
+  const flagPlan =
+    state.checkered ??
+    (frame.SessionLapsRemainEx === 0 ? state.lastCheckered : null);
+  if (flagPlan?.leaderTaken === true) {
+    const lapsRemaining = flagPlan.finished ? 0 : 1;
     return {
       status: "ok",
       kind: "checkered",
       lapsRemaining,
-      finished: state.checkered.finished,
+      finished: flagPlan.finished,
       distance: { kind: "laps", lapsRemaining },
     };
   }
@@ -1624,7 +1666,7 @@ export function lapsLeft(
     // reports SessionLapsRemainEx 0. Passing 0 through would under-fuel by
     // up to a lap, so plan one more. A RemainEx above 0 still passes
     // through, which keeps an early flag from shortening the race.
-    if (state.checkered !== null && !state.checkered.finished && laps === 0) {
+    if (flagPlan !== null && !flagPlan.finished && laps === 0) {
       return {
         status: "ok",
         kind: "checkered",
