@@ -365,6 +365,12 @@ export function redactForViewer(message: unknown): unknown {
 export class SessionRecorder {
   private readonly tail = new Map<string, Promise<void>>();
   private readonly buffers = new Map<string, ChunkBuffer>();
+  /**
+   * Buffers being opened, by recording. Two relay sessions can map to one
+   * recording and append to it from their own queues, so they share one open
+   * instead of each listing the store and taking the same chunk index.
+   */
+  private readonly opening = new Map<string, Promise<ChunkBuffer>>();
   private readonly socketRecording = new Map<string, string>();
 
   constructor(
@@ -451,7 +457,15 @@ export class SessionRecorder {
     const info = message.message.payload;
     const key = iracingSessionKey(info);
     const recordingId = await this.recordingSession(message, info, key);
+    const previous = this.socketRecording.get(socketKey(message));
     this.socketRecording.set(socketKey(message), recordingId);
+    if (previous !== undefined && previous !== recordingId) {
+      // This socket moved on. Its old recording's buffer goes with the last
+      // socket that used it.
+      await this.drop(message.ownerUserId, previous, () =>
+        this.hasSocket(previous),
+      );
+    }
     const pending = this.buffers.get(`pending:${socketKey(message)}`);
     if (pending !== undefined) {
       for (const line of pending.lines) {
@@ -576,11 +590,33 @@ export class SessionRecorder {
   ): Promise<void> {
     const buffer =
       this.buffers.get(sessionId) ??
-      (await this.openBuffer(ownerUserId, sessionId));
+      (await this.bufferFor(ownerUserId, sessionId));
     pushLine(buffer, line);
     if (buffer.bytes >= this.chunkBytes) {
       await this.writeChunk(ownerUserId, sessionId, buffer);
     }
+  }
+
+  /** The recording's buffer, opening it once however many callers wait. */
+  private bufferFor(
+    ownerUserId: string,
+    sessionId: string,
+  ): Promise<ChunkBuffer> {
+    const open = this.buffers.get(sessionId);
+    if (open !== undefined) {
+      return Promise.resolve(open);
+    }
+    const pending = this.opening.get(sessionId);
+    if (pending !== undefined) {
+      return pending;
+    }
+    const opened = this.openBuffer(ownerUserId, sessionId).finally(() => {
+      if (this.opening.get(sessionId) === opened) {
+        this.opening.delete(sessionId);
+      }
+    });
+    this.opening.set(sessionId, opened);
+    return opened;
   }
 
   private async openBuffer(
@@ -711,7 +747,8 @@ export class SessionRecorder {
   /**
    * Drops in-memory state for a relay socket. Frames still waiting for
    * session.info are discarded. A recording that already has an identity
-   * flushes its open chunk first.
+   * flushes its open chunk first. Its buffer stays while another relay socket
+   * still maps to the recording, and goes with the last one.
    */
   release(ownerUserId: string, sessionId: string): void {
     const key = socketKeyOf(ownerUserId, sessionId);
@@ -723,8 +760,9 @@ export class SessionRecorder {
         this.socketRecording.delete(key);
         this.buffers.delete(`pending:${key}`);
         if (recordingId !== undefined) {
-          await this.flush(ownerUserId, recordingId);
-          this.buffers.delete(recordingId);
+          await this.drop(ownerUserId, recordingId, () =>
+            this.hasSocket(recordingId),
+          );
         }
       });
     this.tail.set(
@@ -741,12 +779,57 @@ export class SessionRecorder {
   }
 
   private async finish(ownerUserId: string, sessionId: string): Promise<void> {
+    // An append waiting on an open goes first, so its line is in the flush.
+    await this.opening.get(sessionId)?.catch(() => undefined);
     await this.flush(ownerUserId, sessionId);
     await endOwnedSession(this.db, ownerUserId, sessionId, this.now());
-    this.buffers.delete(sessionId);
+    // The recording's sockets are unmapped here, so their later frames wait
+    // for session.info as before. Lines they added during the flush and the
+    // end are still written before the buffer goes.
     for (const [key, recordingId] of this.socketRecording) {
       if (recordingId === sessionId) {
         this.socketRecording.delete(key);
+      }
+    }
+    await this.drop(ownerUserId, sessionId, () => false);
+  }
+
+  private hasSocket(recordingId: string): boolean {
+    for (const mapped of this.socketRecording.values()) {
+      if (mapped === recordingId) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Writes the buffer until it is empty and idle, then frees it, unless
+   * `keep` says a relay socket still uses it. It is freed only with nothing
+   * left to write and no upload in flight, so a later open lists every chunk
+   * and never takes an index that is still being written.
+   */
+  private async drop(
+    ownerUserId: string,
+    sessionId: string,
+    keep: () => boolean,
+  ): Promise<void> {
+    const buffer = this.buffers.get(sessionId);
+    if (buffer === undefined) {
+      return;
+    }
+    for (;;) {
+      if (buffer.lines.length > 0) {
+        await this.writeChunk(ownerUserId, sessionId, buffer);
+      } else if (buffer.writing !== undefined) {
+        await buffer.writing.catch(() => undefined);
+      }
+      if (keep() || this.buffers.get(sessionId) !== buffer) {
+        return;
+      }
+      if (buffer.lines.length === 0 && buffer.writing === undefined) {
+        this.buffers.delete(sessionId);
+        return;
       }
     }
   }

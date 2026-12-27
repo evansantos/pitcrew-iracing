@@ -1891,6 +1891,267 @@ describe("session recordings", () => {
     expect(lines).toHaveLength(4);
   });
 
+  /**
+   * A recording that a second relay session also maps to. The first relay
+   * session's row already carries the iRacing key, so the second one's
+   * session.info finds it and joins it from its own queue.
+   */
+  async function sharedRecording(name: string) {
+    const owner = await createUser(database.db, name);
+    const device = await createRelayDevice(database.db, owner.id, "rig");
+    const base = {
+      ownerUserId: owner.id,
+      relayDeviceId: device.id,
+      trackName: "Spa",
+      carName: "GT3",
+      sessionType: "race",
+      startedAt: new Date("2026-06-01T12:00:00.000Z"),
+      recordingObjectKey: null,
+    };
+    const session = await createSession(database.db, {
+      ...base,
+      iracingSessionKey: iracingSessionKey(
+        sessionPayload(infoMessage("any", 0, 4)),
+      ),
+    });
+    const other = await createSession(database.db, base);
+    return { owner, device, session, other };
+  }
+
+  /** A promise to wait on and the function that settles it. */
+  function latch(): { wait: Promise<void>; open: () => void } {
+    let open: () => void = () => {};
+    const wait = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    return { wait, open };
+  }
+
+  async function linesOf(
+    store: ObjectStore,
+    prefix: string,
+  ): Promise<Array<{ type: string; sessionId: string; seq: number }>> {
+    return (await readRecordingLines(store, prefix)).map(
+      (line) =>
+        JSON.parse(line) as { type: string; sessionId: string; seq: number },
+    );
+  }
+
+  it("opens one buffer when two relay sessions reach the same recording together", async () => {
+    const { owner, device, session, other } =
+      await sharedRecording("clerk_open_race");
+    const memory = new MemoryObjectStore();
+    const prefix = recordingPrefix(owner.id, session.id);
+    let opens = 0;
+    const started = latch();
+    const gate = latch();
+    // Listing the recording (what opening its buffer does) waits until
+    // released, so both relay sessions can be opening it at once.
+    const store: ObjectStore = {
+      get: (key) => memory.get(key),
+      delete: (key) => memory.delete(key),
+      async list(keyPrefix) {
+        if (keyPrefix === prefix) {
+          opens += 1;
+          started.open();
+          await gate.wait;
+        }
+        return memory.list(keyPrefix);
+      },
+      put: (key, body, contentType) => memory.put(key, body, contentType),
+    };
+    // One session.info line fills a chunk.
+    const recorder = new SessionRecorder(database.db, store, silentLog, 32);
+    recorder.accept(
+      ingested(owner.id, device.id, infoMessage(session.id, 0, 4)),
+    );
+    recorder.accept(ingested(owner.id, device.id, infoMessage(other.id, 0, 4)));
+    await started.wait;
+    for (let waited = 0; opens < 2 && waited < 500; waited += 10) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    gate.open();
+    await recorder.settled();
+
+    // Before, each open took the same chunk index under the same boot, and
+    // the second upload overwrote the first.
+    expect(
+      (await linesOf(memory, prefix))
+        .filter((line) => line.type === "session.info")
+        .map((line) => line.sessionId)
+        .sort(),
+    ).toEqual([session.id, other.id].sort());
+    expect(opens).toBe(1);
+    expect(recorder.bufferCount()).toBe(1);
+  });
+
+  it("keeps the shared buffer when one relay socket releases during an upload", async () => {
+    const { owner, device, session, other } =
+      await sharedRecording("clerk_release_race");
+    const memory = new MemoryObjectStore();
+    const prefix = recordingPrefix(owner.id, session.id);
+    let chunkPuts = 0;
+    const started = latch();
+    const gate = latch();
+    const store: ObjectStore = {
+      get: (key) => memory.get(key),
+      delete: (key) => memory.delete(key),
+      list: (keyPrefix) => memory.list(keyPrefix),
+      async put(key, body, contentType) {
+        if (key.startsWith(`${prefix}chunks/`)) {
+          chunkPuts += 1;
+          if (chunkPuts === 1) {
+            started.open();
+            await gate.wait;
+          }
+        }
+        await memory.put(key, body, contentType);
+      },
+    };
+    const recorder = new SessionRecorder(
+      database.db,
+      store,
+      silentLog,
+      1024 * 1024,
+    );
+    recorder.accept(
+      ingested(owner.id, device.id, infoMessage(session.id, 0, 4)),
+    );
+    await recorder.settled();
+    recorder.accept(ingested(owner.id, device.id, infoMessage(other.id, 0, 4)));
+    await recorder.settled();
+    expect(recorder.socketCount()).toBe(2);
+
+    // The first socket leaves. Its flush uploads the open chunk while the
+    // second socket keeps sending into the same buffer.
+    recorder.release(owner.id, session.id);
+    await started.wait;
+    recorder.accept(
+      ingested(owner.id, device.id, rawFrame(other.id, 1, 3, 90.1)),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    gate.open();
+    await recorder.settled();
+    const socketsLeft = recorder.socketCount();
+    const buffersLeft = recorder.bufferCount();
+
+    recorder.accept(
+      ingested(owner.id, device.id, rawFrame(other.id, 2, 3, 90.2)),
+    );
+    await recorder.settled();
+    recorder.release(owner.id, other.id);
+    await recorder.settled();
+
+    const lines = await linesOf(memory, prefix);
+    expect(
+      lines
+        .filter((line) => line.type === "relay.raw_frame")
+        .map((line) => line.seq),
+    ).toEqual([1, 2]);
+    expect(lines).toHaveLength(4);
+    // The second socket kept the buffer, and the last one out freed it.
+    expect([socketsLeft, buffersLeft]).toEqual([1, 1]);
+    expect(recorder.socketCount()).toBe(0);
+    expect(recorder.bufferCount()).toBe(0);
+  });
+
+  it("keeps a line another socket adds while closeOpen flushes", async () => {
+    const { owner, device, session, other } =
+      await sharedRecording("clerk_finish_race");
+    const memory = new MemoryObjectStore();
+    const prefix = recordingPrefix(owner.id, session.id);
+    let chunkPuts = 0;
+    const started = latch();
+    const gate = latch();
+    const store: ObjectStore = {
+      get: (key) => memory.get(key),
+      delete: (key) => memory.delete(key),
+      list: (keyPrefix) => memory.list(keyPrefix),
+      async put(key, body, contentType) {
+        if (key.startsWith(`${prefix}chunks/`)) {
+          chunkPuts += 1;
+          if (chunkPuts === 1) {
+            started.open();
+            await gate.wait;
+          }
+        }
+        await memory.put(key, body, contentType);
+      },
+    };
+    const recorder = new SessionRecorder(
+      database.db,
+      store,
+      silentLog,
+      1024 * 1024,
+    );
+    recorder.accept(
+      ingested(owner.id, device.id, infoMessage(session.id, 0, 4)),
+    );
+    await recorder.settled();
+    recorder.accept(ingested(owner.id, device.id, infoMessage(other.id, 0, 4)));
+    await recorder.settled();
+
+    const closing = recorder.closeOpen(owner.id, session.id);
+    await started.wait;
+    recorder.accept(
+      ingested(owner.id, device.id, rawFrame(other.id, 1, 3, 90.1)),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    gate.open();
+    await closing;
+    await recorder.settled();
+
+    const lines = await linesOf(memory, prefix);
+    expect(
+      lines
+        .filter((line) => line.type === "relay.raw_frame")
+        .map((line) => line.sessionId),
+    ).toEqual([other.id]);
+    expect(lines).toHaveLength(3);
+    expect(recorder.socketCount()).toBe(0);
+    expect(recorder.bufferCount()).toBe(0);
+  });
+
+  it("frees a shared buffer when its last socket moves to another session", async () => {
+    const { owner, device, session, other } =
+      await sharedRecording("clerk_move_on");
+    const memory = new MemoryObjectStore();
+    const prefix = recordingPrefix(owner.id, session.id);
+    const recorder = new SessionRecorder(
+      database.db,
+      memory,
+      silentLog,
+      1024 * 1024,
+    );
+    recorder.accept(
+      ingested(owner.id, device.id, infoMessage(session.id, 0, 4)),
+    );
+    await recorder.settled();
+    recorder.accept(ingested(owner.id, device.id, infoMessage(other.id, 0, 4)));
+    await recorder.settled();
+    recorder.release(owner.id, session.id);
+    await recorder.settled();
+    expect(recorder.bufferCount()).toBe(1);
+
+    // The second socket's iRacing session changes, so it records elsewhere.
+    recorder.accept(
+      ingested(owner.id, device.id, rawFrame(other.id, 1, 3, 90.1)),
+    );
+    recorder.accept(ingested(owner.id, device.id, infoMessage(other.id, 2, 1)));
+    await recorder.settled();
+    expect(recorder.bufferCount()).toBe(1);
+    expect(
+      (await linesOf(memory, prefix))
+        .filter((line) => line.type === "relay.raw_frame")
+        .map((line) => line.seq),
+    ).toEqual([1]);
+
+    recorder.release(owner.id, other.id);
+    await recorder.settled();
+    expect(recorder.bufferCount()).toBe(0);
+    expect(recorder.socketCount()).toBe(0);
+  });
+
   it("pages and downsamples without reading every later chunk", async () => {
     const store = new MemoryObjectStore();
     const prefix = "owner/sessions/paged/";
