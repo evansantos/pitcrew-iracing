@@ -17,6 +17,14 @@
  * Small backwards steps in lap distance (jitter, or the car rolling back)
  * never count as progress: time at a distance is the first time the car got
  * there, so time along a lap never goes backwards.
+ *
+ * A bad sample (see `invalid_sample`) is treated as if it were missing
+ * (EVA-81). When the good samples either side of a hole of bad samples are
+ * close enough to follow each other anyway (within `maxSampleGapS` in time
+ * and `maxDistanceStep` in distance, across the line too), the hole is
+ * skipped and nothing breaks, so a bad sample at the line costs no lap and
+ * the crossing is interpolated from the good neighbours. This holds anywhere
+ * in a lap, not only at the line. A longer hole still breaks.
  */
 
 /** The fields of a `relay.raw_frame` payload this module reads. SDK names. */
@@ -70,7 +78,10 @@ export interface RecordedLap {
   startSessionTimeS: number;
   /** Line to line, interpolated at both ends. */
   lapTimeS: number;
-  /** Samples recorded during the lap, including any skipped as backwards. */
+  /**
+   * Samples recorded during the lap, including any skipped as backwards.
+   * Bad samples in a bridged hole are not counted.
+   */
   sampleCount: number;
   /** Samples skipped because lap distance stepped backwards. */
   backwardSamples: number;
@@ -92,7 +103,9 @@ export type DroppedLapReason =
   | "position_jump"
   /**
    * A sample with a field that is not a finite number, or lap distance
-   * outside 0 to 1. The sample is skipped and the recording breaks there.
+   * outside 0 to 1, in a hole too long to bridge: the good samples either
+   * side are further apart than `maxSampleGapS` or `maxDistanceStep`. Bad
+   * samples are always skipped; a short hole is bridged without a break.
    */
   | "invalid_sample"
   /** Line to line, but fewer samples than `minSamplesPerLap`. */
@@ -111,8 +124,14 @@ export interface DroppedLap {
 
 export type LapInsufficientReason =
   | "no_samples"
+  /** The recording is one sample long. */
   | "single_sample"
   | "no_complete_lap"
+  /**
+   * Options out of range, or fewer than two good samples left once bad ones
+   * are skipped (so one good sample among bad ones is this, not
+   * `single_sample`).
+   */
   | "invalid_input";
 
 export interface LapsInsufficient {
@@ -299,8 +318,10 @@ function splitRuns(
   const runs: Run[] = [];
   let current: Run | null = null;
   let previous: LapSample | null = null;
-  // Set by bad samples. It only cuts once a good sample follows, so bad
-  // samples at either end of the recording leave the end reasons alone.
+  // Set by bad samples. It only cuts once a good sample follows, and only
+  // when that sample could not have followed the last good one anyway, so a
+  // short hole is bridged and bad samples at either end of the recording
+  // leave the end reasons alone.
   let skipped = false;
   for (const sample of samples) {
     if (!isValidSample(sample)) {
@@ -319,13 +340,17 @@ function splitRuns(
       sample.LapDistPct +
       wrapChange(previous.LapDistPct, sample.LapDistPct) -
       previous.LapDistPct;
+    const timeBreak = dt < 0 || dt > options.maxSampleGapS;
+    const distanceBreak = Math.abs(unwrappedStep) > options.maxDistanceStep;
     let cut: BreakReason | null = null;
     if (skipped) {
-      cut = "invalid_sample";
+      if (timeBreak || distanceBreak) {
+        cut = "invalid_sample";
+      }
       skipped = false;
-    } else if (dt < 0 || dt > options.maxSampleGapS) {
+    } else if (timeBreak) {
       cut = "time_gap";
-    } else if (Math.abs(unwrappedStep) > options.maxDistanceStep) {
+    } else if (distanceBreak) {
       cut = "position_jump";
     }
     if (cut !== null) {
@@ -502,9 +527,11 @@ function closeLap(fragment: Fragment): RecordedLap {
  * Splits recorded samples into completed laps, line to line. Fragments that
  * are not a full lap come back in `dropped` with the reason.
  *
- * A bad sample (see `invalid_sample`) is skipped and breaks the recording
- * where it sits, so it costs only the lap or laps it falls in. With no good
- * sample at all the result is `invalid_input`.
+ * A bad sample (see `invalid_sample`) is skipped. A short hole of bad
+ * samples is bridged; a longer one breaks the recording where it sits, so it
+ * costs only the lap or laps it falls in. With fewer than two good samples
+ * the result is `invalid_input`, or `single_sample` when the recording is
+ * one sample long.
  */
 export function splitLaps(
   samples: readonly LapSample[],
@@ -526,17 +553,12 @@ export function splitLaps(
     };
   }
   const validCount = samples.filter(isValidSample).length;
-  if (validCount === 0) {
+  if (validCount < 2) {
     return {
       status: "insufficient_data",
-      reasons: ["invalid_input"],
-      dropped: [],
-    };
-  }
-  if (validCount === 1) {
-    return {
-      status: "insufficient_data",
-      reasons: ["single_sample"],
+      reasons: [
+        validCount === samples.length ? "single_sample" : "invalid_input",
+      ],
       dropped: [],
     };
   }

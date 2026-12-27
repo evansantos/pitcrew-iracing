@@ -182,6 +182,16 @@ describe("splitLaps, insufficient data", () => {
       reasons: ["single_sample"],
       dropped: [],
     });
+    // One sample that is bad is bad input.
+    const [only] = one;
+    if (only === undefined) {
+      throw new Error("no samples");
+    }
+    expect(splitLaps([{ ...only, LapDistPct: -1 }])).toEqual({
+      status: "insufficient_data",
+      reasons: ["invalid_input"],
+      dropped: [],
+    });
   });
 
   it("invalid options or a sample outside the SDK ranges", () => {
@@ -209,16 +219,23 @@ describe("splitLaps, insufficient data", () => {
     });
   });
 
-  it("one usable sample among bad ones", () => {
-    const [first, second] = constantSamples({ endS: 1 });
-    if (first === undefined || second === undefined) {
+  it("one usable sample among bad ones is bad input, not a single frame", () => {
+    // EVA-81: the recording had more than one frame, so single_sample ("it
+    // has only one recorded frame") would be wrong. The rest were bad.
+    const [first, second, third] = constantSamples({ endS: 1 });
+    if (first === undefined || second === undefined || third === undefined) {
       throw new Error("no samples");
     }
-    expect(splitLaps([first, { ...second, Speed: Number.NaN }])).toEqual({
-      status: "insufficient_data",
-      reasons: ["single_sample"],
-      dropped: [],
-    });
+    for (const samples of [
+      [first, { ...second, Speed: Number.NaN }],
+      [{ ...first, LapDistPct: -1 }, second, { ...third, LapDistPct: 2 }],
+    ]) {
+      expect(splitLaps(samples)).toEqual({
+        status: "insufficient_data",
+        reasons: ["invalid_input"],
+        dropped: [],
+      });
+    }
   });
 
   it("never crosses the line", () => {
@@ -427,12 +444,20 @@ describe("splitLaps, breaks in the recording", () => {
     );
   }
 
+  // EVA-81 changed the next two tests. A lone bad sample at 0.5 s leaves a
+  // 1 s hole (149.5 to 150.5), which now bridges under the default 1 s
+  // limit. A 0.75 s limit keeps the hole too long, so they still test the
+  // break with the same hand-worked numbers.
+  const SHORT_GAP = { maxSampleGapS: 0.75 };
+
   it("one sample out of range drops only the lap it falls in", () => {
     // Laps start at 10.25, 110.25 and 210.25. The sample at t = 150 reads
     // LapDistPct -1, so the lap 110.25..210.25 breaks there: 110.25..149.5
     // (79 samples, 110.5..149.5) and 150.5..210.25 (120 samples,
     // 150.5..210.0), both invalid_sample. The bad sample counts in neither.
-    const split = ok(splitLaps(withBadSample(150, { LapDistPct: -1 })));
+    const split = ok(
+      splitLaps(withBadSample(150, { LapDistPct: -1 }), SHORT_GAP),
+    );
     expectAllClose(
       split.laps.map((lap) => lap.startSessionTimeS),
       [10.25, 210.25],
@@ -468,9 +493,13 @@ describe("splitLaps, breaks in the recording", () => {
       { Throttle: Number.NaN },
       { Brake: Number.NEGATIVE_INFINITY },
     ]) {
-      const split = ok(splitLaps(withBadSample(150, change)));
+      const split = ok(splitLaps(withBadSample(150, change), SHORT_GAP));
       expect(split.laps).toHaveLength(2);
       expect(reasons(split.dropped)).toContain("invalid_sample");
+      // With the default limit the same hole bridges and every lap stays.
+      const bridged = ok(splitLaps(withBadSample(150, change)));
+      expect(bridged.laps).toHaveLength(3);
+      expect(reasons(bridged.dropped)).not.toContain("invalid_sample");
     }
   });
 
@@ -610,6 +639,151 @@ describe("splitLaps, breaks in the recording", () => {
       startSessionTimeS: 500,
       endSessionTimeS: 500,
     });
+  });
+});
+
+describe("splitLaps, a short hole of bad samples (EVA-81)", () => {
+  // 20 Hz, 100 s laps, constant speed: progress = 0.89775 + t / 100. Lines
+  // at t = 10.225, 110.225, 210.225 and 310.225, each halfway between two
+  // samples (110.20 reads 0.99975, 110.25 reads 0.00025). Sample i is at
+  // t = i * 0.05, so 110.20 is index 2204 and 110.25 is index 2205.
+  // Unbroken, each lap has 2000 samples (10.25..110.20 for the first).
+  const DT = 0.05;
+  const START = 0.89775;
+
+  function twentyHz(): LapSample[] {
+    return constantSamples({ dt: DT, startProgress: START, endS: 330 });
+  }
+
+  function withBad(indices: readonly number[]): LapSample[] {
+    const bad = new Set(indices);
+    return twentyHz().map((sample, i) =>
+      bad.has(i) ? { ...sample, LapDistPct: Number.NaN } : sample,
+    );
+  }
+
+  function range(from: number, to: number): number[] {
+    return Array.from({ length: to - from + 1 }, (_, i) => from + i);
+  }
+
+  function expectEveryLap(split: LapSplit) {
+    expectAllClose(
+      split.laps.map((lap) => lap.startSessionTimeS),
+      [10.225, 110.225, 210.225],
+    );
+    expectAllClose(
+      split.laps.map((lap) => lap.lapTimeS),
+      [100, 100, 100],
+    );
+    expect(reasons(split.dropped)).toEqual([
+      "no_start_crossing",
+      "no_end_crossing",
+    ]);
+  }
+
+  it("the clean recording has three laps of 2000 samples", () => {
+    const split = ok(splitLaps(twentyHz()));
+    expectEveryLap(split);
+    expect(split.laps.map((lap) => lap.sampleCount)).toEqual([
+      2000, 2000, 2000,
+    ]);
+  });
+
+  it("a bad sample just before the line keeps both laps", () => {
+    // 110.20 is bad. 110.15 (0.99925) and 110.25 (0.00025) are 0.1 s and
+    // 0.001 of a lap apart across the line, so the hole bridges and the
+    // crossing is interpolated between them: 110.15 + 0.1 * 0.75 = 110.225.
+    // The bad sample counts in neither lap.
+    const split = ok(splitLaps(withBad([2204])));
+    expectEveryLap(split);
+    expect(split.laps.map((lap) => lap.sampleCount)).toEqual([
+      1999, 2000, 2000,
+    ]);
+  });
+
+  it("a bad sample just after the line keeps both laps", () => {
+    // 110.25 is bad; 110.20 (0.99975) and 110.30 (0.00075) bridge it.
+    const split = ok(splitLaps(withBad([2205])));
+    expectEveryLap(split);
+    expect(split.laps.map((lap) => lap.sampleCount)).toEqual([
+      2000, 1999, 2000,
+    ]);
+  });
+
+  it("a few bad samples straddling the line keep both laps", () => {
+    // 110.10..110.35 are bad (6 samples). 110.05 (0.99825) and 110.40
+    // (0.00175) are 0.35 s and 0.0035 of a lap apart: still within limits.
+    const split = ok(splitLaps(withBad(range(2202, 2207))));
+    expectEveryLap(split);
+    // Three bad samples fall on each side of the line.
+    expect(split.laps.map((lap) => lap.sampleCount)).toEqual([
+      1997, 1997, 2000,
+    ]);
+    // The second lap starts on the interpolated crossing and its first real
+    // point is 110.40, 0.175 s later.
+    const second = lapAt(split, 1);
+    expect(second.points[0]).toMatchObject({ distance: 0, timeS: 0 });
+    expect(second.points[1]?.timeS).toBeCloseTo(0.175, 9);
+    expect(second.points[1]?.distance).toBeCloseTo(0.00175, 9);
+  });
+
+  it("a bad sample mid-lap bridges the same way", () => {
+    // The same rule applies anywhere in the lap: a bad sample is treated as
+    // if it were missing. 150.00 is index 3000.
+    const split = ok(splitLaps(withBad([3000])));
+    expectEveryLap(split);
+    expect(split.laps.map((lap) => lap.sampleCount)).toEqual([
+      2000, 1999, 2000,
+    ]);
+    // Time along the lap is unchanged: constant speed, so 100 x seconds.
+    const trace = lapTrace(lapAt(split, 1), 5);
+    expectAllClose(trace.timeS, [0, 25, 50, 75, 100]);
+  });
+
+  it("a hole longer than maxSampleGapS still breaks", () => {
+    // 110.00..111.00 are bad (21 samples). 109.95 and 111.05 are 1.1 s
+    // apart, over the 1 s limit: both laps around that line are dropped.
+    const split = ok(splitLaps(withBad(range(2200, 2220))));
+    expectAllClose(
+      split.laps.map((lap) => lap.startSessionTimeS),
+      [210.225],
+    );
+    expect(reasons(split.dropped)).toEqual([
+      "no_start_crossing",
+      "invalid_sample",
+      "invalid_sample",
+      "no_end_crossing",
+    ]);
+    expect(split.dropped[1]?.endSessionTimeS).toBeCloseTo(109.95, 9);
+    expect(split.dropped[2]?.startSessionTimeS).toBeCloseTo(111.05, 9);
+  });
+
+  it("a short hole with a jump across it still breaks", () => {
+    // 150.00 is bad and from 150.05 on progress is 0.2 further, so the step
+    // from 149.95 to 150.05 is 0.201 of a lap, over the 0.05 limit. That is
+    // not a hole to bridge; the reason stays invalid_sample.
+    const samples = withBad([3000]).map((sample, i) => {
+      if (i <= 3000) {
+        return sample;
+      }
+      const progress = START + sample.SessionTime / 100 + 0.2;
+      const whole = Math.floor(progress);
+      return { ...sample, Lap: whole + 1, LapDistPct: progress - whole };
+    });
+    const split = ok(splitLaps(samples));
+    expect(reasons(split.dropped)).toEqual([
+      "no_start_crossing",
+      "invalid_sample",
+      "invalid_sample",
+      "no_end_crossing",
+    ]);
+  });
+
+  it("the limits that bridge a hole are the ones passed in", () => {
+    // 110.20 bad leaves a 0.1 s hole; a 0.08 s limit makes it too long.
+    const split = ok(splitLaps(withBad([2204]), { maxSampleGapS: 0.08 }));
+    expect(reasons(split.dropped)).toContain("invalid_sample");
+    expect(split.laps).toHaveLength(1);
   });
 });
 
