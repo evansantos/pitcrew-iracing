@@ -813,13 +813,14 @@ export class SessionRecorder {
         this.socketRecording.delete(key);
       }
     }
-    await this.drain(ownerUserId, sessionId, () => false);
+    await this.drain(ownerUserId, sessionId, () => this.hasSocket(sessionId));
     // A socket that started opening this recording during `endOwnedSession`
     // can reopen the buffer after the drain. Write that leftover now rather
-    // than leaving it until shutdown (EVA-83).
+    // than leaving it until shutdown (EVA-83). A socket that maps again
+    // during the drain keeps the buffer, the same way release and move-on do.
     await this.waitForOpen(sessionId);
     if (this.buffers.get(sessionId) !== undefined) {
-      await this.drain(ownerUserId, sessionId, () => false);
+      await this.drain(ownerUserId, sessionId, () => this.hasSocket(sessionId));
     }
   }
 

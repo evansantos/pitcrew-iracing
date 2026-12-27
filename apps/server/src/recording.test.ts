@@ -2380,6 +2380,303 @@ describe("session recordings", () => {
     );
   });
 
+  it("flushes a pending open before finish ends the session", async () => {
+    const { owner, device, session } = await recordingFor(
+      "clerk_finish_preflush",
+    );
+    const memory = new MemoryObjectStore();
+    const prefix = recordingPrefix(owner.id, session.id);
+    const listStarted = latch();
+    const listGate = latch();
+    const putStarted = latch();
+    const putGate = latch();
+    const store: ObjectStore = {
+      get: (key) => memory.get(key),
+      delete: (key) => memory.delete(key),
+      async list(keyPrefix) {
+        if (keyPrefix === prefix) {
+          listStarted.open();
+          await listGate.wait;
+        }
+        return memory.list(keyPrefix);
+      },
+      async put(key, body, contentType) {
+        if (key.startsWith(`${prefix}chunks/`)) {
+          putStarted.open();
+          await putGate.wait;
+        }
+        await memory.put(key, body, contentType);
+      },
+    };
+    const recorder = new SessionRecorder(
+      database.db,
+      store,
+      silentLog,
+      1024 * 1024,
+    );
+    const info = infoMessage(session.id, 0, 4);
+    recorder.accept(ingested(owner.id, device.id, info));
+    await listStarted.wait;
+    const closing = recorder.closeOpen(owner.id, session.id);
+    listGate.open();
+    await putStarted.wait;
+    // The pre-flush wait lets the open finish and the flush start while the
+    // session is still open. The later post-drain wait can still write the
+    // line, but only after the session has already ended.
+    const duringFlush = await listSessionsForOwner(database.db, owner.id);
+    expect(
+      duringFlush.find((row) => row.id === session.id)?.endedAt,
+    ).toBeNull();
+    putGate.open();
+    await closing;
+    await recorder.settled();
+
+    const lines = await readRecordingLines(memory, prefix);
+    expect(lines).toEqual([JSON.stringify(info)]);
+    const after = await listSessionsForOwner(database.db, owner.id);
+    expect(after.find((row) => row.id === session.id)?.endedAt).not.toBeNull();
+  });
+
+  it("keeps a remapped socket's session.info, frames, and lap rows after finish unmaps", async () => {
+    const { owner, device, session } = await recordingFor("clerk_finish_remap");
+    const memory = new MemoryObjectStore();
+    const prefix = recordingPrefix(owner.id, session.id);
+    let chunkPuts = 0;
+    const flushStarted = latch();
+    const flushGate = latch();
+    const drainStarted = latch();
+    const drainGate = latch();
+    const store: ObjectStore = {
+      get: (key) => memory.get(key),
+      delete: (key) => memory.delete(key),
+      list: (keyPrefix) => memory.list(keyPrefix),
+      async put(key, body, contentType) {
+        if (key.startsWith(`${prefix}chunks/`)) {
+          chunkPuts += 1;
+          if (chunkPuts === 1) {
+            flushStarted.open();
+            await flushGate.wait;
+          }
+          if (chunkPuts === 2) {
+            drainStarted.open();
+            await drainGate.wait;
+          }
+        }
+        await memory.put(key, body, contentType);
+      },
+    };
+    const recorder = new SessionRecorder(
+      database.db,
+      store,
+      silentLog,
+      1024 * 1024,
+    );
+    recorder.accept(
+      ingested(owner.id, device.id, infoMessage(session.id, 0, 4)),
+    );
+    recorder.accept(
+      ingested(owner.id, device.id, rawFrame(session.id, 1, 5, 90.1)),
+    );
+    recorder.accept(
+      ingested(owner.id, device.id, rawFrame(session.id, 2, 6, 88.2)),
+    );
+    await recorder.settled();
+    expect(await lapRowsOf(owner.id, session.id)).toEqual([[6, 88.2]]);
+
+    const closing = recorder.closeOpen(owner.id, session.id);
+    await flushStarted.wait;
+    // A frame during the flush stays in the buffer, so the drain after unmap
+    // has a chunk to write.
+    recorder.accept(
+      ingested(owner.id, device.id, rawFrame(session.id, 3, 6, 88.2)),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    flushGate.open();
+    await drainStarted.wait;
+    for (
+      let waited = 0;
+      recorder.socketCount() > 0 && waited < 500;
+      waited += 10
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(recorder.socketCount()).toBe(0);
+
+    // The same relay session sends session.info again after finish unmapped
+    // it. That remaps the ended recording while the drain is still writing.
+    const again = infoMessage(session.id, 4, 4);
+    recorder.accept(ingested(owner.id, device.id, again));
+    recorder.accept(
+      ingested(owner.id, device.id, rawFrame(session.id, 5, 6, 88.2)),
+    );
+    recorder.accept(
+      ingested(owner.id, device.id, rawFrame(session.id, 6, 7, 87.5)),
+    );
+    await recorder.settled();
+    expect(recorder.socketCount()).toBe(1);
+    drainGate.open();
+    await closing;
+    await recorder.settled();
+    // The remapped socket still owns the recording, so finish must keep the
+    // buffer instead of freeing it under that socket.
+    expect(recorder.socketCount()).toBe(1);
+    expect(recorder.bufferCount()).toBe(1);
+    recorder.accept(
+      ingested(owner.id, device.id, rawFrame(session.id, 7, 7, 87.5)),
+    );
+    await recorder.settled();
+    recorder.release(owner.id, session.id);
+    await recorder.settled();
+
+    const lines = await linesOf(memory, prefix);
+    expect(
+      lines.some((line) => line.type === "session.info" && line.seq === 4),
+    ).toBe(true);
+    expect(
+      lines
+        .filter((line) => line.type === "relay.raw_frame")
+        .map((line) => line.seq),
+    ).toEqual([1, 2, 3, 5, 6, 7]);
+    expect(await lapRowsOf(owner.id, session.id)).toEqual([
+      [6, 88.2],
+      [7, 87.5],
+    ]);
+  });
+
+  it("stores session.info when the last shared socket moves on and the drain fails", async () => {
+    const { owner, device, session, other } =
+      await sharedRecording("clerk_move_drain");
+    const memory = new MemoryObjectStore();
+    let failPuts = false;
+    const errors: unknown[] = [];
+    const store: ObjectStore = {
+      get: (key) => memory.get(key),
+      delete: (key) => memory.delete(key),
+      list: (keyPrefix) => memory.list(keyPrefix),
+      async put(key, body, contentType) {
+        if (failPuts) {
+          throw new Error("disk full");
+        }
+        await memory.put(key, body, contentType);
+      },
+    };
+    const recorder = new SessionRecorder(
+      database.db,
+      store,
+      {
+        error(payload: unknown) {
+          errors.push(payload);
+        },
+        info() {},
+        warn() {},
+      } as unknown as FastifyBaseLogger,
+      1024 * 1024,
+    );
+    recorder.accept(
+      ingested(owner.id, device.id, infoMessage(session.id, 0, 4)),
+    );
+    await recorder.settled();
+    recorder.accept(ingested(owner.id, device.id, infoMessage(other.id, 0, 4)));
+    recorder.accept(
+      ingested(owner.id, device.id, rawFrame(other.id, 1, 3, 90.1)),
+    );
+    await recorder.settled();
+    recorder.release(owner.id, session.id);
+    await recorder.settled();
+    expect(recorder.socketCount()).toBe(1);
+    // The release flushed the shared chunk. A later frame stays buffered so
+    // the move-on drain has something to write.
+    recorder.accept(
+      ingested(owner.id, device.id, rawFrame(other.id, 2, 3, 90.1)),
+    );
+    await recorder.settled();
+
+    failPuts = true;
+    const moved = infoMessage(other.id, 3, 1);
+    recorder.accept(ingested(owner.id, device.id, moved));
+    await recorder.settled();
+    failPuts = false;
+
+    const rows = await listSessionsForOwner(database.db, owner.id);
+    const opened = rows.find(
+      (row) =>
+        row.iracingSessionKey === iracingSessionKey(sessionPayload(moved)),
+    );
+    expect(opened).toBeDefined();
+    await recorder.flush(owner.id, opened?.id ?? "");
+    const newLines = await readRecordingLines(
+      memory,
+      recordingPrefix(owner.id, opened?.id ?? ""),
+    );
+    expect(newLines.some((line) => line.includes(JSON.stringify(moved)))).toBe(
+      true,
+    );
+    expect(errors.length).toBeGreaterThan(0);
+
+    await recorder.flushAll();
+    const oldLines = await readRecordingLines(
+      memory,
+      recordingPrefix(owner.id, session.id),
+    );
+    expect(oldLines.some((line) => line.includes("relay.raw_frame"))).toBe(
+      true,
+    );
+  });
+
+  it("retries a failed move-on drain so the shared recording keeps its lines", async () => {
+    const { owner, device, session, other } =
+      await sharedRecording("clerk_move_retry");
+    const memory = new MemoryObjectStore();
+    let failNextChunk = false;
+    const store: ObjectStore = {
+      get: (key) => memory.get(key),
+      delete: (key) => memory.delete(key),
+      list: (keyPrefix) => memory.list(keyPrefix),
+      async put(key, body, contentType) {
+        if (failNextChunk && key.includes("/chunks/")) {
+          failNextChunk = false;
+          throw new Error("disk full");
+        }
+        await memory.put(key, body, contentType);
+      },
+    };
+    const recorder = new SessionRecorder(
+      database.db,
+      store,
+      silentLog,
+      1024 * 1024,
+    );
+    recorder.accept(
+      ingested(owner.id, device.id, infoMessage(session.id, 0, 4)),
+    );
+    await recorder.settled();
+    recorder.accept(ingested(owner.id, device.id, infoMessage(other.id, 0, 4)));
+    recorder.accept(
+      ingested(owner.id, device.id, rawFrame(other.id, 1, 3, 90.1)),
+    );
+    await recorder.settled();
+    recorder.release(owner.id, session.id);
+    await recorder.settled();
+    recorder.accept(
+      ingested(owner.id, device.id, rawFrame(other.id, 2, 3, 90.1)),
+    );
+    await recorder.settled();
+
+    failNextChunk = true;
+    recorder.accept(ingested(owner.id, device.id, infoMessage(other.id, 3, 1)));
+    await recorder.settled();
+
+    const oldLines = await linesOf(
+      memory,
+      recordingPrefix(owner.id, session.id),
+    );
+    expect(
+      oldLines
+        .filter((line) => line.type === "relay.raw_frame")
+        .map((line) => line.seq),
+    ).toEqual([1, 2]);
+  });
+
   it("waits for a pending buffer open before finish writes the recording", async () => {
     const { owner, device, session } = await recordingFor("clerk_finish_open");
     const memory = new MemoryObjectStore();
