@@ -116,13 +116,13 @@ The gateway keeps its state in memory, so it serves one server process. Sharing 
 
 ### Recording storage
 
-The recorder writes each relay socket's frames as gzipped NDJSON chunks of 64 KiB (uncompressed) under `{ownerUserId}/sessions/{sessionId}/chunks/`. Beside each chunk it writes an empty index object whose key holds the chunk's lap counts (`chunk-laps/{chunk}/3x120_4x80`), so a lap read skips chunks without opening them (EVA-74).
+The recorder writes each recording's frames as gzipped NDJSON chunks of 64 KiB (uncompressed) under `{ownerUserId}/sessions/{sessionId}/chunks/`. Two relay sockets on the same recording share that buffer, so the chunk size is per recording. Beside each chunk it writes an empty index object whose key holds the chunk's lap counts (`chunk-laps/{chunk}/3x120_4x80`), so a lap read skips chunks without opening them (EVA-74).
 
 Cost at the provisional 20 Hz with the synthetic frame (about 2.2 KB a line, 31 frames a chunk, a chunk every 1.55 s), checked for EVA-76 against [Cloudflare R2 pricing](https://developers.cloudflare.com/r2/pricing/) in December 2026 (Class A, which includes PutObject and ListObjects, is $4.50 per million with 1 million free a month; Class B, which includes GetObject, is $0.36 per million with 10 million free):
 
 - About 2,320 chunk PUTs and 2,320 index PUTs per recorded hour. The index adds about $0.01 per recorded hour past the free tier. The free tier covers about 215 recorded hours a month with the index, 430 without.
 - A 2-hour recording has about 9,300 keys, so each frames request lists 10 pages of 1,000 instead of 5. That is about $0.00002 more per lap read.
-- Without the index, a lap near the end of that recording reads every chunk before it (about 4,600 GETs and 8 MB of gzip). With it, a 2-minute lap reads about 80.
+- Without the index, a lap near the end of that recording reads every chunk before it (about 4,600 GETs and 8 MB of gzip). That gzip figure comes from repetitive synthetic frames; real captures may be larger or smaller. With the index, a 2-minute lap reads about 80.
 - The index stays in object storage for now. The lever that cuts both PUT counts is the chunk size (`RECORDING_CHUNK_BYTES`), to be revisited with real captures, since real frames may be larger or smaller than the synthetic one.
 
 ### Live sessions in the web app
