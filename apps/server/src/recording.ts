@@ -246,6 +246,13 @@ function parseLapCounts(encoded: string): Map<number, number> | null {
  * any chunk after it. The bound is the highest indexed lap after the last
  * chunk without an index. It is Infinity when nothing after that chunk shows
  * a lap, and null when every chunk has an index.
+ *
+ * The recording key is track, session number and type, so a later event can
+ * reuse the same recording and `Lap` restarts. Rows from the two events then
+ * mix, and the later event's early laps are dropped because those lap numbers
+ * already have rows. That waits on a stabler session id (EVA-10). The
+ * unindexed bound still only treats a lap as recorded when a later indexed
+ * chunk reached it (EVA-83).
  */
 function recordedLaps(
   prefix: string,
@@ -461,8 +468,9 @@ export class SessionRecorder {
     this.socketRecording.set(socketKey(message), recordingId);
     if (previous !== undefined && previous !== recordingId) {
       // This socket moved on. Its old recording's buffer goes with the last
-      // socket that used it.
-      await this.drop(message.ownerUserId, previous, () =>
+      // socket that used it. A failed drain is logged and retried so this
+      // session.info line is still stored (EVA-83).
+      await this.drain(message.ownerUserId, previous, () =>
         this.hasSocket(previous),
       );
     }
@@ -593,7 +601,7 @@ export class SessionRecorder {
       (await this.bufferFor(ownerUserId, sessionId));
     pushLine(buffer, line);
     if (buffer.bytes >= this.chunkBytes) {
-      await this.writeChunk(ownerUserId, sessionId, buffer);
+      await this.writeChunk(ownerUserId, sessionId, buffer, false);
     }
   }
 
@@ -648,20 +656,28 @@ export class SessionRecorder {
   /**
    * Uploads the buffer's lines as one chunk, then its lap index.
    *
-   * One write per buffer at a time (EVA-75). `closeOpen` and a second relay
-   * socket on the same recording reach a buffer outside its session's queue,
-   * so a flush can start while another upload is still in flight. It waits
-   * for that upload and then writes only the lines that came in after it.
+   * One write per buffer at a time (EVA-75). `finish()` (from
+   * `recordingSession`; `closeOpen` has no production caller) and a second
+   * relay socket on the same recording reach a buffer outside its session's
+   * queue, so a flush can start while another upload is still in flight. It
+   * waits for that upload and then writes only the lines that came in after
+   * it.
+   *
+   * A threshold-triggered write (`force` false) checks `bytes` again after
+   * that wait. In-flight lines still count toward `bytes`, so a second
+   * socket would otherwise queue a write of the one line it added and split
+   * the recording into tiny chunks (EVA-83).
    */
   private writeChunk(
     ownerUserId: string,
     sessionId: string,
     buffer: ChunkBuffer,
+    force = true,
   ): Promise<void> {
     const previous = buffer.writing ?? Promise.resolve();
     const current = previous
       .catch(() => undefined)
-      .then(() => this.writeChunkNow(ownerUserId, sessionId, buffer));
+      .then(() => this.writeChunkNow(ownerUserId, sessionId, buffer, force));
     buffer.writing = current;
     return current.finally(() => {
       if (buffer.writing === current) {
@@ -674,8 +690,12 @@ export class SessionRecorder {
     ownerUserId: string,
     sessionId: string,
     buffer: ChunkBuffer,
+    force: boolean,
   ): Promise<void> {
     if (buffer.lines.length === 0) {
+      return;
+    }
+    if (!force && buffer.bytes < this.chunkBytes) {
       return;
     }
     // Everything the chunk and its index describe is fixed before the first
@@ -735,6 +755,10 @@ export class SessionRecorder {
     }
   }
 
+  /**
+   * Ends a recording and writes its open chunk. Tests call this. Production
+   * ends a recording from `recordingSession` through `finish()`.
+   */
   async closeOpen(ownerUserId: string, sessionId: string): Promise<void> {
     await this.finish(ownerUserId, sessionId);
   }
@@ -780,8 +804,8 @@ export class SessionRecorder {
 
   private async finish(ownerUserId: string, sessionId: string): Promise<void> {
     // An append waiting on an open goes first, so its line is in the flush.
-    await this.opening.get(sessionId)?.catch(() => undefined);
-    await this.flush(ownerUserId, sessionId);
+    await this.waitForOpen(sessionId);
+    await this.flushOrLog(ownerUserId, sessionId);
     await endOwnedSession(this.db, ownerUserId, sessionId, this.now());
     // The recording's sockets are unmapped here, so their later frames wait
     // for session.info as before. Lines they added during the flush and the
@@ -791,7 +815,67 @@ export class SessionRecorder {
         this.socketRecording.delete(key);
       }
     }
-    await this.drop(ownerUserId, sessionId, () => false);
+    await this.drain(ownerUserId, sessionId, () => this.hasSocket(sessionId));
+    // A socket that started opening this recording during `endOwnedSession`
+    // can reopen the buffer after the drain. Write that leftover now rather
+    // than leaving it until shutdown (EVA-83). A socket that maps again
+    // during the drain keeps the buffer, the same way release and move-on do.
+    await this.waitForOpen(sessionId);
+    if (this.buffers.get(sessionId) !== undefined) {
+      await this.drain(ownerUserId, sessionId, () => this.hasSocket(sessionId));
+    }
+  }
+
+  private async waitForOpen(sessionId: string): Promise<void> {
+    await this.opening.get(sessionId)?.catch(() => undefined);
+  }
+
+  /**
+   * Writes the open chunk. A store failure is logged and retried once so a
+   * later `session.info` is still stored; leftover lines stay in the buffer.
+   */
+  private async flushOrLog(
+    ownerUserId: string,
+    sessionId: string,
+  ): Promise<void> {
+    try {
+      await this.flush(ownerUserId, sessionId);
+    } catch (error) {
+      this.log.error({ err: error, sessionId }, "recording drain failed");
+      try {
+        await this.flush(ownerUserId, sessionId);
+      } catch (retryError) {
+        this.log.error(
+          { err: retryError, sessionId },
+          "recording drain failed",
+        );
+      }
+    }
+  }
+
+  /**
+   * Drains and frees the buffer. A store failure is logged and retried once
+   * so the handler that called this can still store `session.info`. Lines
+   * that did not upload stay in the buffer for a later write.
+   */
+  private async drain(
+    ownerUserId: string,
+    sessionId: string,
+    keep: () => boolean,
+  ): Promise<void> {
+    try {
+      await this.drop(ownerUserId, sessionId, keep);
+    } catch (error) {
+      this.log.error({ err: error, sessionId }, "recording drain failed");
+      try {
+        await this.drop(ownerUserId, sessionId, keep);
+      } catch (retryError) {
+        this.log.error(
+          { err: retryError, sessionId },
+          "recording drain failed",
+        );
+      }
+    }
   }
 
   private hasSocket(recordingId: string): boolean {

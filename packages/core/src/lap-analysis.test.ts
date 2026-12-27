@@ -939,6 +939,46 @@ describe("splitLaps, bridged holes and the gap limit (EVA-87)", () => {
     expect(analysis.bestLapIndex).toBe(1);
   });
 
+  it("a bridged hole that ends exactly on the line marks only the finishing lap", () => {
+    // startProgress 0.9 puts a sample on each line: t = 10, 110, 210.
+    // t = 109.5 is bad. The first good sample after the hole is 110.0, on
+    // the line. The lap 10..110 interpolates its finish across the hole, so
+    // it is bridged. The next lap starts on the good sample at 110.0, so it
+    // is not marked.
+    const samples = constantSamples({
+      startProgress: 0.9,
+      endS: 230,
+    }).map((sample) =>
+      sample.SessionTime === 109.5 ? { ...sample, Speed: Number.NaN } : sample,
+    );
+    const split = ok(splitLaps(samples));
+    expect(split.laps).toHaveLength(2);
+    expect(split.laps[0]?.startSessionTimeS).toBeCloseTo(10, 9);
+    expect(split.laps[0]?.lapTimeS).toBeCloseTo(100, 9);
+    expect(split.laps[0]?.bridged).toBe(true);
+    expect(split.laps[0]?.bridgedSamples).toBe(1);
+    expect(split.laps[1]?.startSessionTimeS).toBeCloseTo(110, 9);
+    expect(split.laps[1]?.bridged).toBe(false);
+    expect(split.laps[1]?.bridgedSamples).toBe(0);
+  });
+
+  it("a bridged hole that starts exactly on the line marks only the next lap", () => {
+    // t = 110.0 sits on the line and is good. t = 110.5 is bad. The lap
+    // that finishes at 110 ends on that good sample, so it stays clean.
+    // The lap that starts at 110 interpolates across the hole.
+    const samples = constantSamples({
+      startProgress: 0.9,
+      endS: 230,
+    }).map((sample) =>
+      sample.SessionTime === 110.5 ? { ...sample, Speed: Number.NaN } : sample,
+    );
+    const split = ok(splitLaps(samples));
+    expect(split.laps).toHaveLength(2);
+    expect(split.laps[0]?.bridged).toBe(false);
+    expect(split.laps[1]?.bridged).toBe(true);
+    expect(split.laps[1]?.bridgedSamples).toBe(1);
+  });
+
   it("missing frames are interpolated without marking the lap bridged", () => {
     // bridged counts skipped invalid samples, not ordinary missing frames.
     const samples = constantSamples({ endS: 330 }).filter(

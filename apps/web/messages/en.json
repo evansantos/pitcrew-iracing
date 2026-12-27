@@ -196,6 +196,8 @@
     "lap": "Lap",
     "lapOption": "Lap {lap} · {time}",
     "lapOptionInvalid": "Lap {lap} · {time} · invalid",
+    "lapOptionBridged": "Lap {lap} · {time} · bridged",
+    "lapOptionInvalidBridged": "Lap {lap} · {time} · invalid · bridged",
     "compare": "Compare with",
     "compareNone": "No comparison",
     "loadingLap": "Loading the lap…",
