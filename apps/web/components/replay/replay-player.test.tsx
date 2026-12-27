@@ -270,13 +270,48 @@ describe("ReplayPlayer", () => {
         "Lap 4 is very long, so only its first part is shown for comparison.",
       ),
     ).toBeTruthy();
+    // EVA-87: one notice, not the truncation line plus the matching reason.
     expect(
-      screen.getByText(
+      screen.queryByText(
         "Lap 4 can't be compared: it's too long to load in full.",
       ),
-    ).toBeTruthy();
+    ).toBeNull();
     expect(
       screen.queryByText(new RegExp(en.replay.analysisReason.no_end_crossing)),
+    ).toBeNull();
+    expect(screen.queryByRole("table")).toBeNull();
+  });
+
+  it("shows one truncation notice when the selected lap was cut short", async () => {
+    const three = lapLoad(3, [30, 30, 30]);
+    const loads: Record<number, LoadedLap> = {
+      3: {
+        ...three,
+        frames: three.frames.slice(0, 200),
+        after: [],
+        truncated: true,
+      },
+      4: lapLoad(4, [30, 29.5, 30], 300),
+    };
+    renderPlayer({
+      loadLap: async (lap) => {
+        const load = loads[lap];
+        if (load === undefined) {
+          throw new Error(`no lap ${lap}`);
+        }
+        return load;
+      },
+    });
+    await screen.findByRole("slider");
+    expect(screen.getByText(en.replay.truncated)).toBeTruthy();
+    fireEvent.change(screen.getByRole("combobox", { name: "Compare with" }), {
+      target: { value: "4" },
+    });
+    expect(await screen.findByText(en.replay.truncated)).toBeTruthy();
+    expect(
+      screen.queryByText(
+        "Lap 3 can't be compared: it's too long to load in full.",
+      ),
     ).toBeNull();
     expect(screen.queryByRole("table")).toBeNull();
   });
@@ -357,6 +392,65 @@ describe("ReplayPlayer", () => {
       ["S3", "30.000", "30.000", "0.000 s"],
       ["Lap", "1:30.000", "1:29.500", "+0.500 s"],
     ]);
+  });
+
+  it("lists a bridged lap and says its gap was filled in", async () => {
+    const three = lapLoad(3, [30, 30, 30]);
+    const loads: Record<number, LoadedLap> = {
+      3: {
+        ...three,
+        frames: three.frames.map((frame, index) =>
+          index === 40 ? { ...frame, Speed: Number.NaN } : frame,
+        ),
+      },
+      4: lapLoad(4, [30, 29.5, 30], 300),
+    };
+    renderPlayer({
+      loadLap: async (lap) => {
+        const load = loads[lap];
+        if (load === undefined) {
+          throw new Error(`no lap ${lap}`);
+        }
+        return load;
+      },
+    });
+    await screen.findByRole("slider");
+    expect(screen.getByText(en.replay.bridged)).toBeTruthy();
+    const lapSelect = screen.getByRole("combobox", { name: "Lap" });
+    expect(
+      within(lapSelect)
+        .getAllByRole("option")
+        .map((option) => option.textContent),
+    ).toEqual(["Lap 3 · 1:32.500", "Lap 4 · 1:33.250 · invalid"]);
+  });
+
+  it("says when the comparison lap has a bridged gap", async () => {
+    const four = lapLoad(4, [30, 29.5, 30], 300);
+    const loads: Record<number, LoadedLap> = {
+      3: lapLoad(3, [30, 30, 30]),
+      4: {
+        ...four,
+        frames: four.frames.map((frame, index) =>
+          index === 40 ? { ...frame, Speed: Number.NaN } : frame,
+        ),
+      },
+    };
+    renderPlayer({
+      loadLap: async (lap) => {
+        const load = loads[lap];
+        if (load === undefined) {
+          throw new Error(`no lap ${lap}`);
+        }
+        return load;
+      },
+    });
+    await screen.findByRole("slider");
+    fireEvent.change(screen.getByRole("combobox", { name: "Compare with" }), {
+      target: { value: "4" },
+    });
+    expect(
+      await screen.findByText(en.replay.compareBridged.replace("{lap}", "4")),
+    ).toBeTruthy();
   });
 
   it("says why a lap can't be compared instead of drawing a delta", async () => {

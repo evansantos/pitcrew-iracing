@@ -209,6 +209,9 @@ function LapReplay({
   return (
     <>
       {truncated && <p>{t("truncated")}</p>}
+      {primaryAnalysis.status === "ok" && primaryAnalysis.lap.bridged && (
+        <p>{t("bridged")}</p>
+      )}
       <Panel title={t("player")}>
         <FrameReadout frame={frame} units={units} />
         <div className="flex flex-wrap items-center gap-3">
@@ -272,6 +275,13 @@ function LapReplay({
               {t("compareTruncated", { lap: compareLap })}
             </p>
           )}
+        {compareLap !== null &&
+          compareAnalysis?.status === "ok" &&
+          compareAnalysis.lap.bridged && (
+            <p className="text-sm">
+              {t("compareBridged", { lap: compareLap })}
+            </p>
+          )}
         <ReplayTraces
           primary={primaryTrace}
           compare={compareTrace}
@@ -283,23 +293,71 @@ function LapReplay({
         />
       </Panel>
       {compareLap !== null && compareAnalysis !== null && (
-        <Panel title={t("comparison")}>
-          {primaryAnalysis.status === "unavailable" && (
-            <LapUnavailable lap={lap} reason={primaryAnalysis.reason} />
-          )}
-          {compareAnalysis.status === "unavailable" && (
-            <LapUnavailable lap={compareLap} reason={compareAnalysis.reason} />
-          )}
-          {comparison !== null && (
-            <LapComparisonSummary
-              comparison={comparison}
-              lap={lap}
-              compareLap={compareLap}
-            />
-          )}
-        </Panel>
+        <ComparisonPanel
+          lap={lap}
+          compareLap={compareLap}
+          primary={primaryAnalysis}
+          compare={compareAnalysis}
+          comparison={comparison}
+          primaryTruncated={truncated}
+          compareTruncated={compare.status === "ready" && compare.truncated}
+        />
       )}
     </>
+  );
+}
+
+/**
+ * Comparison results. A truncated lap already has one notice above, so the
+ * matching "can't be compared" line is left out (EVA-87).
+ */
+function ComparisonPanel({
+  lap,
+  compareLap,
+  primary,
+  compare,
+  comparison,
+  primaryTruncated,
+  compareTruncated,
+}: {
+  lap: number;
+  compareLap: number;
+  primary: LoadedLapAnalysis;
+  compare: LoadedLapAnalysis;
+  comparison: ReturnType<typeof compareLaps> | null;
+  primaryTruncated: boolean;
+  compareTruncated: boolean;
+}) {
+  const t = useTranslations("replay");
+  const primaryReason =
+    primary.status === "unavailable" &&
+    !(primaryTruncated && primary.reason === "truncated")
+      ? primary.reason
+      : null;
+  const compareReason =
+    compare.status === "unavailable" &&
+    !(compareTruncated && compare.reason === "truncated")
+      ? compare.reason
+      : null;
+  if (comparison === null && primaryReason === null && compareReason === null) {
+    return null;
+  }
+  return (
+    <Panel title={t("comparison")}>
+      {primaryReason !== null && (
+        <LapUnavailable lap={lap} reason={primaryReason} />
+      )}
+      {compareReason !== null && (
+        <LapUnavailable lap={compareLap} reason={compareReason} />
+      )}
+      {comparison !== null && (
+        <LapComparisonSummary
+          comparison={comparison}
+          lap={lap}
+          compareLap={compareLap}
+        />
+      )}
+    </Panel>
   );
 }
 
