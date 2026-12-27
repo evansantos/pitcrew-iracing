@@ -95,8 +95,20 @@ describe("loadLapFrames", () => {
     expect(loaded.before.map((f) => f.SessionTime)).toEqual([9]);
     expect(loaded.after.map((f) => f.SessionTime)).toEqual([13]);
     expect(queries).toEqual([
-      { fromLap: 3, toLap: 5, limit: FRAME_PAGE_LIMIT, cursor: null },
-      { fromLap: 3, toLap: 5, limit: FRAME_PAGE_LIMIT, cursor: "0:3" },
+      {
+        fromLap: 4,
+        toLap: 4,
+        neighbourFrames: NEIGHBOUR_FRAMES,
+        limit: FRAME_PAGE_LIMIT,
+        cursor: null,
+      },
+      {
+        fromLap: 4,
+        toLap: 4,
+        neighbourFrames: NEIGHBOUR_FRAMES,
+        limit: FRAME_PAGE_LIMIT,
+        cursor: "0:3",
+      },
     ]);
   });
 
@@ -158,7 +170,11 @@ describe("loadLapFrames", () => {
       "session-1",
       0,
     );
-    expect(queries[0]).toMatchObject({ fromLap: 0, toLap: 1 });
+    expect(queries[0]).toMatchObject({
+      fromLap: 0,
+      toLap: 0,
+      neighbourFrames: NEIGHBOUR_FRAMES,
+    });
   });
 
   it("stops after the page budget and says the lap was cut", async () => {

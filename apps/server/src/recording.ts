@@ -491,6 +491,13 @@ export async function readRecordingLines(
 export interface FramePageQuery {
   fromLap?: number;
   toLap?: number;
+  /**
+   * Also return the last N frames of lap `fromLap - 1` and the first N of lap
+   * `toLap + 1`, and end the read after those N. Neighbour frames are not
+   * downsampled by `every` and may take a page up to `limit + 2N` frames.
+   * Unset keeps the plain lap filter.
+   */
+  neighbourFrames?: number;
   every: number;
   limit: number;
   cursor: string | null;
@@ -512,6 +519,31 @@ export async function pageFrames(
   const frames: unknown[] = [];
   let seen = 0;
   let nextCursor: string | null = null;
+  const neighbours = query.neighbourFrames;
+  const previousLap =
+    neighbours !== undefined && query.fromLap !== undefined && query.fromLap > 0
+      ? query.fromLap - 1
+      : undefined;
+  const nextLap =
+    neighbours !== undefined && query.toLap !== undefined
+      ? query.toLap + 1
+      : undefined;
+  // The previous lap's last frames, held until the requested laps start.
+  // Bounded by `neighbours`, so memory and the page stay small even though
+  // the previous lap's chunks are still read and decompressed.
+  const tail: unknown[] = [];
+  let reachedRange = false;
+  let nextLapSeen = 0;
+  const flushTail = () => {
+    if (reachedRange) {
+      return;
+    }
+    reachedRange = true;
+    for (const held of tail) {
+      frames.push(redactForViewer(held));
+    }
+    tail.length = 0;
+  };
   for (let index = chunkIndex; index < keys.length; index += 1) {
     const key = keys[index];
     if (key === undefined) {
@@ -539,6 +571,39 @@ export async function pageFrames(
         payload?: { Lap?: number };
       };
       const lap = message.payload?.Lap;
+      if (neighbours !== undefined && lap !== undefined) {
+        if (lap === previousLap) {
+          if (!reachedRange) {
+            tail.push(message);
+            if (tail.length > neighbours) {
+              tail.shift();
+            }
+            continue;
+          }
+          // A frame iRacing stamped with the previous lap after the requested
+          // laps began. Rare, and kept so the caller sees every late frame.
+          if (frames.length >= query.limit) {
+            nextCursor = `${index}:${line}`;
+            return { frames, nextCursor };
+          }
+          frames.push(redactForViewer(message));
+          continue;
+        }
+        if (lap === nextLap) {
+          flushTail();
+          if (nextLapSeen >= neighbours) {
+            return { frames, nextCursor: null };
+          }
+          // Past `limit` on purpose, like the held tail: the neighbour frames
+          // never split across pages, so each page's count stays exact.
+          frames.push(redactForViewer(message));
+          nextLapSeen += 1;
+          if (nextLapSeen >= neighbours) {
+            return { frames, nextCursor: null };
+          }
+          continue;
+        }
+      }
       if (
         query.fromLap !== undefined &&
         (lap === undefined || lap < query.fromLap)
@@ -550,6 +615,9 @@ export async function pageFrames(
         (lap === undefined || lap > query.toLap)
       ) {
         continue;
+      }
+      if (neighbours !== undefined) {
+        flushTail();
       }
       if (seen % query.every === 0) {
         if (frames.length >= query.limit) {

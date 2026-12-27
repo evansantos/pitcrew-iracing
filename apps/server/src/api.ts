@@ -1,4 +1,5 @@
 import { APP_LOCALES, UNIT_SYSTEMS } from "@pitcrew/core";
+import { MAX_NEIGHBOUR_FRAMES } from "@pitcrew/protocol";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import type { ZodTypeProvider } from "fastify-type-provider-zod";
 import { z } from "zod";
@@ -303,6 +304,12 @@ export async function registerApi(
             querystring: z.object({
               fromLap: z.coerce.number().int().nonnegative().optional(),
               toLap: z.coerce.number().int().nonnegative().optional(),
+              neighbourFrames: z.coerce
+                .number()
+                .int()
+                .min(0)
+                .max(MAX_NEIGHBOUR_FRAMES)
+                .optional(),
               every: z.coerce.number().int().min(1).max(1000).default(1),
               limit: z.coerce.number().int().min(1).max(5000).default(500),
               cursor: z.string().min(1).optional(),
@@ -331,6 +338,7 @@ export async function registerApi(
             {
               fromLap: request.query.fromLap,
               toLap: request.query.toLap,
+              neighbourFrames: request.query.neighbourFrames,
               every: request.query.every,
               limit: request.query.limit,
               cursor: request.query.cursor ?? null,
