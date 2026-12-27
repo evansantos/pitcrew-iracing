@@ -140,7 +140,7 @@ export class StrategyEngine {
         state.playerDisplayName !== null &&
         displayName !== state.playerDisplayName
       ) {
-        state.tracker = noteDriverChange(state.tracker);
+        state.tracker = noteDriverChange(state.tracker).state;
       }
       state.playerDisplayName = displayName;
       state.fuelKgPerLiter = fuelKgPerLiter ?? null;

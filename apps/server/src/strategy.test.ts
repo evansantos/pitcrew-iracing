@@ -674,51 +674,27 @@ describe("StrategyEngine: reconnect grace (EVA-72)", () => {
     const { engine } = setup();
     expect(engine.trackerFor(SESSION)?.stint).toBe(2);
     engine.releaseLater(SESSION);
-    const worn = {
-      LFwearL: 0.8,
-      LFwearM: 0.8,
-      LFwearR: 0.8,
-      RFwearL: 0.8,
-      RFwearM: 0.8,
-      RFwearR: 0.8,
-      LRwearL: 0.8,
-      LRwearM: 0.8,
-      LRwearR: 0.8,
-      RRwearL: 0.8,
-      RRwearM: 0.8,
-      RRwearR: 0.8,
-    };
-    // The drive used the fixture's ~0.96 wear. Drop it on a continuous
-    // frame so the later jump is a new set, not noise.
-    engine.accept(
-      frame({
-        i: 213,
-        progress: END + STEP,
-        fuel: 30,
-        onPit: false,
-        extra: worn,
-      }),
-    );
-    engine.releaseLater(SESSION);
+    // Wear is frozen on track at the fixture's stall reading (~0.96). After
+    // a stop hidden in the gap the stall reads 0.80.
     const next = engine.accept(
       frame({
         i: 500,
-        progress: END + STEP * 2,
+        progress: END + STEP,
         fuel: 29.8,
         onPit: false,
         extra: {
-          LFwearL: 0.99,
-          LFwearM: 0.99,
-          LFwearR: 0.99,
-          RFwearL: 0.99,
-          RFwearM: 0.99,
-          RFwearR: 0.99,
-          LRwearL: 0.99,
-          LRwearM: 0.99,
-          LRwearR: 0.99,
-          RRwearL: 0.99,
-          RRwearM: 0.99,
-          RRwearR: 0.99,
+          LFwearL: 0.8,
+          LFwearM: 0.8,
+          LFwearR: 0.8,
+          RFwearL: 0.8,
+          RFwearM: 0.8,
+          RFwearR: 0.8,
+          LRwearL: 0.8,
+          LRwearM: 0.8,
+          LRwearR: 0.8,
+          RRwearL: 0.8,
+          RRwearM: 0.8,
+          RRwearR: 0.8,
         },
       }),
     );
