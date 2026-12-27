@@ -243,6 +243,7 @@
       "no_end_crossing": "the recording ends before it reaches the line",
       "time_gap": "the recording has a gap in it",
       "position_jump": "the car jumped, as with a tow or a reset",
+      "invalid_sample": "one of its frames is out of range",
       "too_few_samples": "too few frames were recorded",
       "no_samples": "it has no recorded frames",
       "single_sample": "it has only one recorded frame",
