@@ -155,6 +155,13 @@ export const SESSION_STATE = {
 export const UNLIMITED_TIME_CUTOFF_S = 172800;
 
 /**
+ * How long after the leader crosses the line a checkered flag still counts
+ * as that crossing. iRacing can set the bit a few samples after the wrap.
+ * Longer than this, and an early flag later in the lap is not that finish.
+ */
+export const LEADER_FLAG_GRACE_S = 5;
+
+/**
  * IRSDK_UNLIMITED_TIME, the `SessionTimeRemain` value for a session with no
  * time limit, from the iRacing SDK header (604800 s, one week). Assumed; to
  * confirm against a real capture. The cutoff that actually decides is
@@ -561,10 +568,25 @@ function playerLeads(frame: TrackerFrame, options: ResolvedOptions): boolean {
   );
 }
 
+function leaderCrossedRecently(
+  cars: readonly (CarClock | null)[],
+  frame: TrackerFrame,
+  leader: number,
+): boolean {
+  const crossedAt = cars[leader]?.lastCrossS;
+  if (crossedAt === null || crossedAt === undefined) {
+    return false;
+  }
+  const age = frame.SessionTime - crossedAt;
+  return age >= 0 && age <= LEADER_FLAG_GRACE_S;
+}
+
 /**
- * The leader has taken the flag when they cross the line. The player's own
+ * The leader has taken the flag when they cross the line, including a
+ * crossing a few seconds before the flag bit shows. The player's own
  * crossing counts when they lead, even if `CarIdxLapDistPct` is missing.
- * A flag bit before that crossing does not count.
+ * A flag bit while the leader is still short of the line does not count.
+ * With no prior sample, a leader already past the line has taken it.
  */
 function leaderTookFlag(
   cars: readonly (CarClock | null)[],
@@ -581,7 +603,20 @@ function leaderTookFlag(
   if (leader < 0 || frame.CarIdxLapDistPct?.[leader] === undefined) {
     return true;
   }
-  return carCrossed(cars, frame, options, leader);
+  if (carCrossed(cars, frame, options, leader)) {
+    return true;
+  }
+  if (leaderCrossedRecently(cars, frame, leader)) {
+    return true;
+  }
+  const seen = cars[leader]?.lastDist;
+  const dist = frame.CarIdxLapDistPct[leader];
+  return (
+    (seen === null || seen === undefined) &&
+    dist !== undefined &&
+    validLapDist(dist) &&
+    dist < 0.5
+  );
 }
 
 /**
@@ -611,7 +646,7 @@ function nextCheckered(
   const leads = playerLeads(frame, options);
   const finished =
     previous?.finished === true ||
-    (leads && crossed && leaderTaken) ||
+    (leads && leaderTaken) ||
     (previous?.leaderTaken === true && crossed);
   return { finished, leaderTaken };
 }
@@ -664,12 +699,15 @@ function updateCars(
       time,
       (1 - previous.lastDist) / (dist + 1 - previous.lastDist),
     );
+    const racing =
+      frame.SessionState === undefined ||
+      frame.SessionState >= SESSION_STATE.RACING;
     return {
       lastDist: dist,
       lastTimeS: time,
       lastCrossS: crossS,
       lapTimes:
-        previous.lastCrossS === null
+        !racing || previous.lastCrossS === null
           ? lapTimes
           : pushWindow(
               lapTimes,

@@ -87,6 +87,7 @@ export {
   FUEL_DENSITY_RANGE,
   fuelUseRate,
   initialTrackerState,
+  LEADER_FLAG_GRACE_S,
   lapsLeft,
   median,
   playerLapTimeS,

@@ -1319,6 +1319,63 @@ describe("checkered flag (EVA-67)", () => {
     });
   });
 
+  it("a flag one sample or a few samples after the leader crosses still finishes the player", () => {
+    const at = (
+      timeS: number,
+      player: number,
+      leader: number,
+      flag: boolean,
+    ): TrackerFrame => ({
+      SessionTime: timeS,
+      Lap: player < 0.5 && timeS > 1.5 ? 10 : 9,
+      LapDistPct: player,
+      FuelLevel: 20,
+      SessionNum: 2,
+      SessionState: SDK_STATE_RACING,
+      SessionFlags: flag ? GREEN_FLAGS | SDK_CHECKERED : GREEN_FLAGS,
+      SessionLapsRemainEx: 5,
+      OnPitRoad: false,
+      CarIdxLapDistPct: [player, leader],
+      CarIdxPosition: [2, 1],
+    });
+    const finish = (flagAt: number) => {
+      const frames = [
+        at(0, 0.9, 0.96, false),
+        at(0.5, 0.94, 0.99, false),
+        at(1, 0.97, 0.02, false),
+      ];
+      for (let i = 1; i <= flagAt; i += 1) {
+        frames.push(at(1 + i * 0.5, 0.97, 0.02 + i * 0.01, i === flagAt));
+      }
+      const flagFrame = frames[frames.length - 1] as TrackerFrame;
+      const before = trackLaps(frames, { playerCarIdx: PLAYER });
+      expect(before.state.checkered?.leaderTaken).toBe(true);
+      expect(lapsLeft(before.state, flagFrame)).toMatchObject({
+        kind: "checkered",
+        lapsRemaining: 1,
+        finished: false,
+      });
+      const doneFrames = [
+        ...frames,
+        at(flagFrame.SessionTime + 0.5, 0.99, 0.08, true),
+        at(flagFrame.SessionTime + 1, 0.02, 0.1, true),
+      ];
+      const done = trackLaps(doneFrames, { playerCarIdx: PLAYER });
+      const last = doneFrames[doneFrames.length - 1] as TrackerFrame;
+      expect(done.state.checkered).toEqual({
+        finished: true,
+        leaderTaken: true,
+      });
+      expect(lapsLeft(done.state, last)).toMatchObject({
+        kind: "checkered",
+        lapsRemaining: 0,
+        finished: true,
+      });
+    };
+    finish(1);
+    finish(3);
+  });
+
   it("a missing leader distance still treats the flag as the leader's finish", () => {
     const frame = (
       timeS: number,
@@ -1349,28 +1406,77 @@ describe("checkered flag (EVA-67)", () => {
 
 describe("pace lap", () => {
   it("does not feed a formation lap to the green median", () => {
-    // Parade lap: SessionState 3, 150 s, 1.2 L, no caution bits. Then two
-    // racing laps at 90 s and 3 L. The median must be 3 L, not a blend.
-    const drive = new Drive({ lap: 1, dist: 0, fuel: 40 }, (sample) => ({
-      SessionState: sample < 150 * HZ ? 3 : SDK_STATE_RACING,
+    // Start on the grid behind the line, so the formation lap has a measured
+    // start. Without the SessionState gate that lap is green and the median
+    // of 1.2 L and 3 L is 2.1 L. Parade: 150 s, 1.2 L, no caution bits.
+    // Then one racing lap at 90 s and 3 L. Counting the formation lap would
+    // make the median (1.2 + 3) / 2 = 2.1 L.
+    const paceSamples = Math.round(0.02 * 150 * HZ) + 150 * HZ;
+    const drive = new Drive({ lap: 0, dist: 0.98, fuel: 40 }, (sample) => ({
+      SessionState: sample < paceSamples ? 3 : SDK_STATE_RACING,
     }));
-    drive.lap_(150, 1.2).lap_(90, 3).lap_(90, 3).drive(0.1, 90, 3);
+    drive.drive(1, 150, 1.2).lap_(150, 1.2).lap_(90, 3).drive(0.1, 90, 3);
     const { state, events } = trackLaps(drive.frames);
     expect(laps(events).map(summary)).toEqual([
       {
-        lap: 1,
+        lap: 0,
         classification: "excluded",
         reasons: ["joined_mid_lap", "not_racing"],
       },
+      { lap: 1, classification: "excluded", reasons: ["not_racing"] },
       { lap: 2, classification: "green", reasons: [] },
-      { lap: 3, classification: "green", reasons: [] },
     ]);
     expect(stintFuelPerLap(state)).toEqual({
       liters: expect.closeTo(3, 9),
-      laps: 2,
-      lastSampleLap: 3,
+      laps: 1,
+      lastSampleLap: 2,
     });
     expect(playerLapTimeS(state)).toBeCloseTo(90, 9);
+  });
+
+  it("does not record a pace lap on another car's clock", () => {
+    // Leader is car 1. A 150 s pace lap, then 90 s racing laps. The measured
+    // leader lap time must come from the racing laps only.
+    const paceSamples = 150 * HZ;
+    const frames: TrackerFrame[] = [];
+    const push = (
+      sample: number,
+      leader: number,
+      state: number,
+      lap: number,
+    ) => {
+      frames.push({
+        SessionTime: sample / HZ,
+        Lap: 2,
+        LapDistPct: 0.2,
+        FuelLevel: 30,
+        SessionState: state,
+        SessionFlags: GREEN_FLAGS,
+        SessionLapsRemainEx: 32767,
+        SessionTimeRemain: 3600,
+        OnPitRoad: false,
+        CarIdxLapDistPct: [0.2, leader],
+        CarIdxPosition: [2, 1],
+        CarIdxLastLapTime: [-1, -1],
+      });
+      void lap;
+    };
+    // Two pace crossings so a lap time exists, then two racing crossings.
+    for (let sample = 0; sample <= paceSamples * 2; sample += 1) {
+      const leader = (sample % paceSamples) / paceSamples;
+      push(sample, leader === 0 && sample > 0 ? 0 : leader, 3, 1);
+    }
+    const raceStart = paceSamples * 2;
+    const raceSamples = 90 * HZ;
+    for (let sample = 1; sample <= raceSamples * 2; sample += 1) {
+      const leader = (sample % raceSamples) / raceSamples;
+      push(raceStart + sample, leader === 0 ? 0 : leader, SDK_STATE_RACING, 2);
+    }
+    const { state } = trackLaps(frames, { playerCarIdx: PLAYER });
+    expect(state.cars[1]?.lapTimes.length).toBeGreaterThan(0);
+    expect(
+      state.cars[1]?.lapTimes.every((time) => Math.abs(time - 90) < 1e-6),
+    ).toBe(true);
   });
 });
 
