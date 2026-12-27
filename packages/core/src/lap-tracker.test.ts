@@ -2510,6 +2510,61 @@ describe("reconnect gaps (EVA-82)", () => {
     });
   });
 
+  it("a stall reconnect after the flag does not finish when Lap advanced", () => {
+    // Probe: leader takes the flag while the player is at 0.70 on lap 5.
+    // After a 50 s gap the player is in the stall at 0.05 on lap 6. Up to a
+    // full lap is still to run, so finished stays false and lapsLeft is 1.
+    const frames = [
+      flagged(0, 0.68, { Lap: 5 }),
+      flagged(0.5, 0.7, {
+        ...checkered,
+        SessionLapsRemainEx: 0,
+        Lap: 5,
+      }),
+      flagged(50.5, 0.05, {
+        ...checkered,
+        SessionLapsRemainEx: 0,
+        Lap: 6,
+        OnPitRoad: true,
+        PlayerCarInPitStall: true,
+      }),
+    ];
+    const { state } = trackLaps(frames, { playerCarIdx: PLAYER });
+    const last = frames[frames.length - 1] as TrackerFrame;
+    expect(state.checkered).toEqual({ finished: false, leaderTaken: true });
+    expect(lapsLeft(state, last)).toMatchObject({
+      kind: "checkered",
+      lapsRemaining: 1,
+      finished: false,
+    });
+  });
+
+  it("a tow that advances Lap and reconnects on pit road does not finish", () => {
+    // The older tow test keeps Lap the same. A tow can bump Lap, and a
+    // reconnect in the stall with onPit must still not credit the crossing.
+    const frames = [
+      flagged(0, 0.8),
+      flagged(0.5, 0.82, { ...checkered, SessionLapsRemainEx: 0 }),
+      flagged(30, 0.05, {
+        ...checkered,
+        SessionLapsRemainEx: 0,
+        Lap: 10,
+        OnPitRoad: true,
+        PlayerCarInPitStall: true,
+        PlayerCarTowTime: 20,
+      }),
+    ];
+    const { state } = trackLaps(frames, { playerCarIdx: PLAYER });
+    expect(state.checkered).toEqual({ finished: false, leaderTaken: true });
+    expect(
+      lapsLeft(state, frames[frames.length - 1] as TrackerFrame),
+    ).toMatchObject({
+      kind: "checkered",
+      lapsRemaining: 1,
+      finished: false,
+    });
+  });
+
   it("a backwards clock across the line does not finish the player", () => {
     const frames = [
       flagged(10, 0.8),

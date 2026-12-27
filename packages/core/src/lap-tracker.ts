@@ -1037,11 +1037,15 @@ export function stepTracker(
       breakReason === "time_gap" &&
       last !== null &&
       time > last.timeS &&
-      frame.Lap > last.lap
+      frame.Lap > last.lap &&
+      pitStatus(frame, options) !== true
     ) {
       // A wrap in lap distance across a gap is not enough: a tow, a
       // teleport, or a clock that stepped back can look the same. Count
       // the finish only when the clock moved forward and Lap advanced.
+      // A reconnect on pit road or in the stall is not a line crossing:
+      // Lap can advance on a tow, and crediting it would finish a car
+      // that still has the lap to run. Skipping it can only add a lap.
       crossed = true;
     }
   } else {
