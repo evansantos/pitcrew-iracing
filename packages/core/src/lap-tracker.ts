@@ -156,9 +156,10 @@ export const SESSION_STATE = {
 export const UNLIMITED_TIME_CUTOFF_S = 172800;
 
 /**
- * How long after the leader crosses the line a checkered flag still counts
- * as that crossing. iRacing can set the bit a few samples after the wrap.
- * Longer than this, and an early flag later in the lap is not that finish.
+ * How long a leading player's own crossing still finishes them when the
+ * flag arrives and their lap distance is not in the frame. With a distance,
+ * a late flag counts for as long as they are still under halfway on the lap
+ * that started at that crossing.
  */
 export const LEADER_FLAG_GRACE_S = 5;
 
@@ -600,8 +601,13 @@ function leaderTookFlag(
   options: ResolvedOptions,
   crossed: boolean,
 ): boolean {
-  if (playerLeads(frame, options) && crossed) {
-    return true;
+  if (playerLeads(frame, options)) {
+    const player = options.playerCarIdx;
+    const crossedAt =
+      player === null ? null : (cars[player]?.lastCrossS ?? null);
+    if (crossed || crossedAt !== null) {
+      return true;
+    }
   }
   const leader = frame.CarIdxPosition?.indexOf(1) ?? -1;
   // No leader distance to watch: the flag itself is the leader's finish,
@@ -663,13 +669,27 @@ function nextCheckered(
     leaderTookFlag(cars, frame, options, crossed);
   const leads = playerLeads(frame, options);
   const player = options.playerCarIdx;
+  const playerClock = player === null ? null : cars[player];
   const playerCrossedRecently =
     player !== null && leaderCrossedRecently(cars, frame, player);
+  const playerPastLine =
+    playerClock?.lastCrossS !== null &&
+    playerClock?.lastCrossS !== undefined &&
+    frame.LapDistPct < 0.5;
+  const firstSightPastLine =
+    (playerClock === null || playerClock === undefined) &&
+    frame.LapDistPct < 0.5;
   // Leading counts only when this car crossed. Inheriting P1 after the
-  // leader finishes does not end the player's race.
+  // leader finishes does not end the player's race. A late flag still
+  // finishes a leader who is past the line on the lap that crossing started.
   const finished =
     previous?.finished === true ||
-    (leads && leaderTaken && (crossed || playerCrossedRecently)) ||
+    (leads &&
+      leaderTaken &&
+      (crossed ||
+        playerCrossedRecently ||
+        playerPastLine ||
+        firstSightPastLine)) ||
     (previous?.leaderTaken === true && crossed);
   return { finished, leaderTaken };
 }
@@ -697,9 +717,9 @@ function updateCars(
     const previous = cars[carIdx] ?? null;
     const lapTimes = previous?.lapTimes ?? [];
     if (!validLapDist(dist)) {
-      return previous === null
-        ? null
-        : { ...previous, lastDist: null, lastCrossS: null };
+      // Ignore the sample. Clearing the clock would lose a finish the flag
+      // has not caught up with yet.
+      return previous;
     }
     const fresh: CarClock = {
       lastDist: dist,
