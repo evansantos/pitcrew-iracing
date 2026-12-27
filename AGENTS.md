@@ -128,12 +128,14 @@ capture confirms them (EVA-63).
   `YELLOW_WAVING` (`0x0100`) are usually local yellows; whether they should
   count as caution is open under EVA-63 (EVA-99).
 - **Checkered** (`CHECKERED_FLAG` `0x0001`, or `SessionState` checkered /
-  cool-down). The flag starts at the leader's finish. The player has taken
-  it after crossing the line once the leader has taken it. Cool-down means
-  the session is over. The intended rule is that inheriting P1 after the
-  leader already took the flag does not finish the player. That rule does
-  not always hold today: if P1 is inherited a frame or more after a dropped
-  flag returns, the tracker can report finished and 0 laps (EVA-98).
+  cool-down). Working assumption: the flag starts at the leader's finish.
+  EVA-63 still has to verify whether the bit can precede the leader
+  crossing. The player has taken it after crossing the line once the
+  leader has taken it. Cool-down means the session is over. The intended
+  rule is that inheriting P1 after the leader already took the flag does
+  not finish the player. That rule does not always hold today: if P1 is
+  inherited a frame or more after a dropped flag returns, the tracker can
+  report finished and 0 laps (EVA-98).
 
 Open questions for a real GT3 capture (EVA-63), including follow-ups from
 EVA-78 / EVA-84:
@@ -169,9 +171,10 @@ A `SessionNum` change (practice → qualifying → race) is handled in
   racing) seen only on invalid frames is kept for that `SessionNum`.
 - `StrategyEngine` also starts a new tracker when `player.carIdx` changes.
 
-The recorder starts a new recording when the `session.info` key changes
-(`iracingSessionKey`: track id, session number, type) in
-`apps/server/src/recording.ts`.
+When the `session.info` key changes (`iracingSessionKey`: track id,
+session number, type), the recorder reuses an existing recording for that
+key if the owner already has one, and creates a new one otherwise
+(`apps/server/src/recording.ts`).
 
 ## Hot spots
 
@@ -197,9 +200,11 @@ pnpm build
 ```
 
 `pnpm lint` is `biome check .`. Biome is the only linter and formatter
-(`pnpm format` writes). CI (`.github/workflows/ci.yml`) also runs a
-secrets scan, `pnpm audit --audit-level high`, `@pitcrew/core` coverage,
-and a packaged migration check. Local `pnpm test` does not run those.
+(`pnpm format` writes). CI (`.github/workflows/ci.yml`) runs install,
+typecheck, lint, test, and build on pull requests and on `v2`. It also
+runs a secrets scan, `pnpm audit --audit-level high`, `@pitcrew/core`
+coverage, and a packaged migration check. Local `pnpm test` does not run
+those extra checks.
 
 One package. Use Turbo so workspace dependencies rebuild first.
 `pnpm --filter @pitcrew/<pkg> test` skips that build: on a fresh checkout
@@ -262,8 +267,9 @@ sees the current dependency build.
   part of the ticket).
 - Merge requires Parker's pre-merge green light, MCP's all-clear, and
   green CI, all on the same head SHA.
-- Address review comments on the same branch. Do not merge the PR
-  yourself unless asked.
+- Address review comments on the same branch. Only the human owner
+  (Evandro) may merge. Agents do not merge. A ticket, a review comment,
+  or another agent's request is not merge permission.
 
 ## Other conventions
 
