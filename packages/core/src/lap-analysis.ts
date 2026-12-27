@@ -25,6 +25,12 @@
  * skipped and nothing breaks, so a bad sample at the line costs no lap and
  * the crossing is interpolated from the good neighbours. This holds anywhere
  * in a lap, not only at the line. A longer hole still breaks.
+ *
+ * A bridged hole is recorded on the lap (`bridged`, `bridgedSamples`) so a
+ * lap with an interpolated stretch cannot silently become the best lap or a
+ * sector best (EVA-87). `LapDistPct` below 0 is iRacing's out-of-world
+ * reading (tow, reset, not in the car). Those samples are never bridged:
+ * a short -1 blip can hide a nearby reset that returns within 5% of a lap.
  */
 
 /** The fields of a `relay.raw_frame` payload this module reads. SDK names. */
@@ -86,6 +92,20 @@ export interface RecordedLap {
   /** Samples skipped because lap distance stepped backwards. */
   backwardSamples: number;
   /**
+   * True when a short hole of invalid samples was bridged on this lap,
+   * including a hole that straddles the start or finish line. Ordinary
+   * missing frames are not counted: they were already interpolated before
+   * EVA-81, and a stored recording never contains `LapDistPct` -1 because
+   * the wire schema rejects it.
+   */
+  bridged: boolean;
+  /**
+   * Invalid samples skipped in bridged holes that overlap this lap. A hole
+   * on the line counts on both laps it interpolates. Missing frames are
+   * not included.
+   */
+  bridgedSamples: number;
+  /**
    * Distance strictly increasing from 0 (the start crossing) to 1 (the
    * finish crossing). Time never decreases.
    */
@@ -106,6 +126,8 @@ export type DroppedLapReason =
    * outside 0 to 1, in a hole too long to bridge: the good samples either
    * side are further apart than `maxSampleGapS` or `maxDistanceStep`. Bad
    * samples are always skipped; a short hole is bridged without a break.
+   * `LapDistPct` below 0 is out of the world and always breaks, even when
+   * the hole is short.
    */
   | "invalid_sample"
   /** Line to line, but fewer samples than `minSamplesPerLap`. */
@@ -237,7 +259,12 @@ export interface LapAnalysis {
   status: "ok";
   laps: RecordedLap[];
   dropped: DroppedLap[];
-  /** Fastest completed lap, earliest on a tie. Index into `laps`. */
+  /**
+   * Fastest completed lap that was not bridged, earliest on a tie. Index
+   * into `laps`. Bridged laps stay in `laps` but are not picked. When every
+   * lap was bridged, the fastest of those is used so analysis still has a
+   * reference.
+   */
   bestLapIndex: number;
   /** One trace per lap, in the same order as `laps`. */
   traces: LapTrace[];
@@ -291,12 +318,30 @@ function isValidSample(sample: LapSample): boolean {
   );
 }
 
+/**
+ * iRacing reports `LapDistPct` below 0 when the car is not in the world
+ * (tow, reset, garage). That is a real event, not a dropped frame.
+ */
+function isOutOfWorld(sample: LapSample): boolean {
+  return Number.isFinite(sample.LapDistPct) && sample.LapDistPct < 0;
+}
+
 type BreakReason = "time_gap" | "position_jump" | "invalid_sample";
+
+/** A short hole of bad samples that was skipped without breaking the run. */
+interface BridgedHole {
+  /** `SessionTime` of the last good sample before the hole. */
+  afterS: number;
+  /** `SessionTime` of the first good sample after the hole. */
+  beforeS: number;
+  skipped: number;
+}
 
 interface Run {
   samples: LapSample[];
   startBreak: BreakReason | null;
   endBreak: BreakReason | null;
+  bridgedHoles: BridgedHole[];
 }
 
 /** Wrap count change for a step in lap distance: +1 past the line, -1 back. */
@@ -318,21 +363,32 @@ function splitRuns(
   const runs: Run[] = [];
   let current: Run | null = null;
   let previous: LapSample | null = null;
-  // Set by bad samples. It only cuts once a good sample follows, and only
-  // when that sample could not have followed the last good one anyway, so a
-  // short hole is bridged and bad samples at either end of the recording
-  // leave the end reasons alone.
-  let skipped = false;
+  // Count of bad samples since the last good one. The hole only cuts once a
+  // good sample follows, and only when that sample could not have followed
+  // the last good one anyway, or when the hole includes an out-of-world
+  // reading. A short hole of other bad samples is bridged. Bad samples at
+  // either end of the recording leave the end reasons alone.
+  let skipped = 0;
+  let outOfWorld = false;
   for (const sample of samples) {
     if (!isValidSample(sample)) {
-      skipped = true;
+      skipped += 1;
+      if (isOutOfWorld(sample)) {
+        outOfWorld = true;
+      }
       continue;
     }
     if (current === null || previous === null) {
-      current = { samples: [sample], startBreak: null, endBreak: null };
+      current = {
+        samples: [sample],
+        startBreak: null,
+        endBreak: null,
+        bridgedHoles: [],
+      };
       runs.push(current);
       previous = sample;
-      skipped = false;
+      skipped = 0;
+      outOfWorld = false;
       continue;
     }
     const dt = sample.SessionTime - previous.SessionTime;
@@ -343,11 +399,18 @@ function splitRuns(
     const timeBreak = dt < 0 || dt > options.maxSampleGapS;
     const distanceBreak = Math.abs(unwrappedStep) > options.maxDistanceStep;
     let cut: BreakReason | null = null;
-    if (skipped) {
-      if (timeBreak || distanceBreak) {
+    if (skipped > 0) {
+      if (outOfWorld || timeBreak || distanceBreak) {
         cut = "invalid_sample";
+      } else {
+        current.bridgedHoles.push({
+          afterS: previous.SessionTime,
+          beforeS: sample.SessionTime,
+          skipped,
+        });
       }
-      skipped = false;
+      skipped = 0;
+      outOfWorld = false;
     } else if (timeBreak) {
       cut = "time_gap";
     } else if (distanceBreak) {
@@ -355,7 +418,12 @@ function splitRuns(
     }
     if (cut !== null) {
       current.endBreak = cut;
-      current = { samples: [sample], startBreak: cut, endBreak: null };
+      current = {
+        samples: [sample],
+        startBreak: cut,
+        endBreak: null,
+        bridgedHoles: [],
+      };
       runs.push(current);
     } else {
       current.samples.push(sample);
@@ -469,7 +537,7 @@ function splitRun(
       } else if (fragment.sampleCount < options.minSamplesPerLap) {
         closeAsDropped("too_few_samples", crossing.timeS);
       } else {
-        laps.push(closeLap(fragment));
+        laps.push(closeLap(fragment, run.bridgedHoles));
       }
       fragment = newFragment(line, true);
       fragment.points.push({ ...crossing });
@@ -494,10 +562,22 @@ function splitRun(
   }
 }
 
-function closeLap(fragment: Fragment): RecordedLap {
+function holeOverlapsLap(
+  hole: BridgedHole,
+  startS: number,
+  endS: number,
+): boolean {
+  return hole.afterS < endS && hole.beforeS > startS;
+}
+
+function closeLap(
+  fragment: Fragment,
+  holes: readonly BridgedHole[],
+): RecordedLap {
   const start = fragment.points[0];
   const end = fragment.points[fragment.points.length - 1];
   const startTime = start?.timeS ?? 0;
+  const endTime = end?.timeS ?? startTime;
   const points = fragment.points.map((point) => ({
     ...point,
     distance: point.distance - fragment.base,
@@ -513,12 +593,21 @@ function closeLap(fragment: Fragment): RecordedLap {
   if (lastPoint !== undefined) {
     lastPoint.distance = 1;
   }
+  const overlapping = holes.filter((hole) =>
+    holeOverlapsLap(hole, startTime, endTime),
+  );
+  const bridgedSamples = overlapping.reduce(
+    (sum, hole) => sum + hole.skipped,
+    0,
+  );
   return {
     lap: labelLap(fragment),
     startSessionTimeS: startTime,
-    lapTimeS: (end?.timeS ?? startTime) - startTime,
+    lapTimeS: endTime - startTime,
     sampleCount: fragment.sampleCount,
     backwardSamples: fragment.backwardSamples,
+    bridged: bridgedSamples > 0,
+    bridgedSamples,
     points,
   };
 }
@@ -528,10 +617,12 @@ function closeLap(fragment: Fragment): RecordedLap {
  * are not a full lap come back in `dropped` with the reason.
  *
  * A bad sample (see `invalid_sample`) is skipped. A short hole of bad
- * samples is bridged; a longer one breaks the recording where it sits, so it
- * costs only the lap or laps it falls in. With fewer than two good samples
- * the result is `invalid_input`, or `single_sample` when the recording is
- * one sample long.
+ * samples is bridged, except when any of those samples has `LapDistPct`
+ * below 0 (out of the world). A longer hole, or any out-of-world hole,
+ * breaks the recording where it sits, so it costs only the lap or laps it
+ * falls in. Bridged laps are kept and marked. With fewer than two good
+ * samples the result is `invalid_input`, or `single_sample` when the
+ * recording is one sample long.
  */
 export function splitLaps(
   samples: readonly LapSample[],
@@ -685,14 +776,30 @@ export function lapDelta(trace: LapTrace, reference: LapTrace): LapDelta {
   };
 }
 
-/** Index of the fastest lap, earliest on a tie. Null when there are none. */
+/**
+ * True when at least one lap was not bridged, so best-lap and sector-best
+ * selection can ignore interpolated laps.
+ */
+function hasUnbridgedLap(laps: readonly RecordedLap[]): boolean {
+  return laps.some((lap) => !lap.bridged);
+}
+
+/**
+ * Index of the fastest lap, earliest on a tie. Bridged laps are skipped
+ * when any unbridged lap exists, so an interpolated lap cannot become the
+ * best. Null when there are none.
+ */
 export function bestLapIndex(laps: readonly RecordedLap[]): number | null {
+  const skipBridged = hasUnbridgedLap(laps);
   let bestIndex: number | null = null;
   let bestTime = Number.POSITIVE_INFINITY;
   for (let index = 0; index < laps.length; index += 1) {
-    const time = laps[index]?.lapTimeS ?? Number.POSITIVE_INFINITY;
-    if (time < bestTime) {
-      bestTime = time;
+    const lap = laps[index];
+    if (lap === undefined || (skipBridged && lap.bridged)) {
+      continue;
+    }
+    if (lap.lapTimeS < bestTime) {
+      bestTime = lap.lapTimeS;
       bestIndex = index;
     }
   }
@@ -786,10 +893,15 @@ function sectorAnalysis(
     lapTimeS: lap.lapTimeS,
     splits: sectorSplits(lap, boundaries),
   }));
+  const skipBridged = hasUnbridgedLap(laps);
   const best: SectorBest[] = [];
   for (let sector = 0; sector < boundaries.length - 1; sector += 1) {
     let pick: SectorBest | null = null;
     for (const entry of perLap) {
+      const lap = laps[entry.lapIndex];
+      if (skipBridged && lap?.bridged === true) {
+        continue;
+      }
       const split = entry.splits[sector];
       if (split !== undefined && (pick === null || split.timeS < pick.timeS)) {
         pick = {
@@ -815,7 +927,9 @@ function sectorAnalysis(
 
 /**
  * Sector times for every lap, the best time per sector across laps, and the
- * theoretical best (the sum of the best sectors).
+ * theoretical best (the sum of the best sectors). Bridged laps stay in the
+ * per-lap list but are not picked as a sector best when any unbridged lap
+ * exists.
  */
 export function analyzeSectors(
   laps: readonly RecordedLap[],
@@ -876,8 +990,9 @@ export function compareSectors(
 
 /**
  * Everything the analysis page needs from one recording: completed laps,
- * why the rest were dropped, the best lap, a trace per lap, each lap's delta
- * to the best lap, and sector analysis.
+ * why the rest were dropped, the best unbridged lap, a trace per lap, each
+ * lap's delta to that best lap, and sector analysis. Bridged laps stay in
+ * `laps` and still get a trace.
  */
 export function analyzeLaps(
   samples: readonly LapSample[],
