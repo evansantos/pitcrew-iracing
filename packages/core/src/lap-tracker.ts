@@ -848,9 +848,11 @@ function nextCheckered(
   const lateLeaderFinish =
     previous?.leaderTaken !== true && (playerPastLine || firstSightPastLine);
   const playerCrossed = crossed && playerDistOk;
-  // A stall or pit-road reconnect after a gap is not a finish, even for
-  // P1: lateLeaderFinish and playerCrossedRecently still see the clock
-  // from before the gap. Skipping the leader branch can only add a lap.
+  // A stall, pit-road, or unknown-pit reconnect after a gap is not a
+  // finish, even for P1: lateLeaderFinish and playerCrossedRecently still
+  // see the clock from before the gap. Skipping the leader branch can
+  // only add a lap. Unknown pit status is included so a tow is not
+  // treated as a crossing before a real capture (EVA-63).
   const finished =
     previous?.finished === true ||
     (!pitGapReconnect &&
@@ -1085,14 +1087,19 @@ export function stepTracker(
       last !== null &&
       time > last.timeS &&
       frame.Lap > last.lap &&
-      pitStatus(frame, options) !== true
+      pitStatus(frame, options) === false
     ) {
       // A wrap in lap distance across a gap is not enough: a tow, a
       // teleport, or a clock that stepped back can look the same. Count
       // the finish only when the clock moved forward and Lap advanced.
       // A reconnect on pit road or in the stall is not a line crossing:
       // Lap can advance on a tow, and crediting it would finish a car
-      // that still has the lap to run. Skipping it can only add a lap.
+      // that still has the lap to run. A real crossing made during a gap
+      // that ends on pit road is also not credited: that is intended, and
+      // skipping it can only add a lap.
+      // Unknown pit status is not proof of a crossing either. A tow that
+      // advances Lap with onPit missing stays unfinished, which can only
+      // add a lap. Whether a real tow bumps Lap is still for EVA-63.
       crossed = true;
     }
   } else {
@@ -1261,7 +1268,10 @@ export function stepTracker(
     options,
     cars,
     crossed,
-    breakReason === "time_gap" && onPit === true,
+    // Pit road, the stall, or unknown pit status: do not finish from the
+    // clock before the gap. Unknown is treated like pit road so a tow
+    // cannot under-fuel; EVA-63 can confirm the real capture later.
+    breakReason === "time_gap" && onPit !== false,
   );
 
   return {
@@ -1518,7 +1528,10 @@ export type LapsLeft =
  * Laps left to complete, including the current one. Once the leader has
  * taken the checkered flag, that is the lap in progress, or none once the
  * player has crossed under it. A flag bit before the leader crosses does
- * not change the count.
+ * not change the count, except that `SessionLapsRemainEx` 0 is never
+ * passed through while the flag shows and the player is not finished:
+ * that case plans one more lap so a P1 stall reconnect with no seen
+ * crossing cannot under-fuel.
  * Otherwise lap-limited sessions use `SessionLapsRemainEx`. Timed sessions
  * (32767) follow the overall leader's clock: the race ends at the leader's
  * first crossing at or after zero. The leader is the car with
@@ -1553,6 +1566,21 @@ export function lapsLeft(
   }
   const laps = sessionLapsRemaining(raw);
   if (laps !== null) {
+    // The flag is showing and the player has not finished, but the leader's
+    // crossing was not seen (P1 with no line crossing since tracking began
+    // or since the last gap, reconnecting in the stall). iRacing then
+    // reports SessionLapsRemainEx 0. Passing 0 through would under-fuel by
+    // up to a lap, so plan one more. A RemainEx above 0 still passes
+    // through, which keeps an early flag from shortening the race.
+    if (state.checkered !== null && !state.checkered.finished && laps === 0) {
+      return {
+        status: "ok",
+        kind: "checkered",
+        lapsRemaining: 1,
+        finished: false,
+        distance: { kind: "laps", lapsRemaining: 1 },
+      };
+    }
     return {
       status: "ok",
       kind: "laps",
