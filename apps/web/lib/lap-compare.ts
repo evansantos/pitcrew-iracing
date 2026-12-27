@@ -18,7 +18,14 @@ import type { LoadedLap } from "./replay";
  * out of core's result and shapes it for the chart and the sector table.
  */
 
-export type LapUnavailableReason = DroppedLapReason | LapInsufficientReason;
+/**
+ * Core's reasons, plus `truncated`: the read stopped partway through a very
+ * long lap (`LoadedLap.truncated`), so its end line was never loaded.
+ */
+export type LapUnavailableReason =
+  | DroppedLapReason
+  | LapInsufficientReason
+  | "truncated";
 
 export type LoadedLapAnalysis =
   | { status: "ok"; lap: RecordedLap }
@@ -31,8 +38,28 @@ export type LoadedLapAnalysis =
  * they hold no crossing and core would drop the lap. The frames of the
  * neighbouring laps supply the samples on the far side of each crossing.
  * Those neighbours come back from core as dropped fragments and are ignored.
+ *
+ * When the read was truncated, core can't see the lap reach the line and
+ * says the recording ended there (`no_end_crossing`). That would mislead, so
+ * the reason becomes `truncated` (EVA-81). Other reasons are kept.
  */
 export function analyzeLoadedLap(
+  loaded: Pick<LoadedLap, "before" | "frames" | "after"> &
+    Partial<Pick<LoadedLap, "truncated">>,
+  lap: number,
+): LoadedLapAnalysis {
+  const analysis = analyzeLapFrames(loaded, lap);
+  if (
+    loaded.truncated === true &&
+    analysis.status === "unavailable" &&
+    analysis.reason === "no_end_crossing"
+  ) {
+    return { status: "unavailable", reason: "truncated" };
+  }
+  return analysis;
+}
+
+function analyzeLapFrames(
   loaded: Pick<LoadedLap, "before" | "frames" | "after">,
   lap: number,
 ): LoadedLapAnalysis {
