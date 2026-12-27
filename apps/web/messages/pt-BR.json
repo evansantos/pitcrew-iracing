@@ -196,6 +196,8 @@
     "lap": "Volta",
     "lapOption": "Volta {lap} · {time}",
     "lapOptionInvalid": "Volta {lap} · {time} · inválida",
+    "lapOptionBridged": "Volta {lap} · {time} · trecho preenchido",
+    "lapOptionInvalidBridged": "Volta {lap} · {time} · inválida · trecho preenchido",
     "compare": "Comparar com",
     "compareNone": "Sem comparação",
     "loadingLap": "Carregando a volta…",

@@ -567,6 +567,10 @@ function holeOverlapsLap(
   startS: number,
   endS: number,
 ): boolean {
+  // Strict bounds: a hole that ends on a good sample sitting on the finish
+  // line interpolates only the lap that finishes there. The next lap starts
+  // on that good sample, so it is not marked. The same holds in reverse when
+  // the last good sample before a hole sits on the start line.
   return hole.afterS < endS && hole.beforeS > startS;
 }
 

@@ -56,8 +56,44 @@ export function ReplayPlayer({ laps, units, loadLap }: ReplayPlayerProps) {
   );
   const [compareLap, setCompareLap] = useState<number | null>(null);
   const [lapPicked, setLapPicked] = useState(false);
+  const [bridgedLaps, setBridgedLaps] = useState<ReadonlySet<number>>(
+    () => new Set(),
+  );
   const primary = useLapFrames(selectedLap, loadLap);
   const compare = useLapFrames(compareLap, loadLap);
+
+  // Bridged is known only after a lap's frames are analysed. Load each
+  // listed lap so the dropdowns can mark it before it is picked (EVA-92).
+  useEffect(() => {
+    let cancelled = false;
+    setBridgedLaps(new Set());
+    for (const lap of laps) {
+      void loadLap(lap.lap).then(
+        (loaded) => {
+          if (cancelled || loaded.frames.length === 0) {
+            return;
+          }
+          const analysis = analyzeLoadedLap(loaded, lap.lap);
+          if (analysis.status === "ok" && analysis.lap.bridged) {
+            setBridgedLaps((current) => {
+              if (current.has(lap.lap)) {
+                return current;
+              }
+              const next = new Set(current);
+              next.add(lap.lap);
+              return next;
+            });
+          }
+        },
+        () => {
+          // A failed read leaves the option unmarked.
+        },
+      );
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [laps, loadLap]);
   const emptyDefault =
     !lapPicked && primary.status === "ready" && primary.frames.length === 0;
 
@@ -77,11 +113,20 @@ export function ReplayPlayer({ laps, units, loadLap }: ReplayPlayerProps) {
     return <p>{t("noLaps")}</p>;
   }
 
-  const lapLabel = (lap: ReplayLap) =>
-    t(lap.isValid ? "lapOption" : "lapOptionInvalid", {
+  const lapLabel = (lap: ReplayLap) => {
+    const bridged = bridgedLaps.has(lap.lap);
+    const key = lap.isValid
+      ? bridged
+        ? "lapOptionBridged"
+        : "lapOption"
+      : bridged
+        ? "lapOptionInvalidBridged"
+        : "lapOptionInvalid";
+    return t(key, {
       lap: lap.lap,
       time: formatLapTime(lap.lapTimeSeconds, locale),
     });
+  };
 
   return (
     <div className="grid gap-6">

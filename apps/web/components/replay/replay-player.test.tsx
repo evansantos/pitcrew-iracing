@@ -7,6 +7,7 @@ import {
   fireEvent,
   render,
   screen,
+  waitFor,
   within,
 } from "@testing-library/react";
 import { NextIntlClientProvider } from "next-intl";
@@ -293,8 +294,15 @@ describe("ReplayPlayer", () => {
       },
       4: lapLoad(4, [30, 29.5, 30], 300),
     };
+    let finishCompare: (load: LoadedLap) => void = () => {};
+    const compareLoad = new Promise<LoadedLap>((resolve) => {
+      finishCompare = resolve;
+    });
     renderPlayer({
       loadLap: async (lap) => {
+        if (lap === 4) {
+          return compareLoad;
+        }
         const load = loads[lap];
         if (load === undefined) {
           throw new Error(`no lap ${lap}`);
@@ -307,7 +315,18 @@ describe("ReplayPlayer", () => {
     fireEvent.change(screen.getByRole("combobox", { name: "Compare with" }), {
       target: { value: "4" },
     });
-    expect(await screen.findByText(en.replay.truncated)).toBeTruthy();
+    expect(await screen.findByText(en.replay.loadingCompare)).toBeTruthy();
+    const compare = loads[4];
+    if (compare === undefined) {
+      throw new Error("no lap 4");
+    }
+    finishCompare(compare);
+    // Wait until the comparison lap has finished loading before asserting
+    // the duplicate reason is absent (EVA-92).
+    await waitFor(() => {
+      expect(screen.queryByText(en.replay.loadingCompare)).toBeNull();
+    });
+    expect(screen.getByText(en.replay.truncated)).toBeTruthy();
     expect(
       screen.queryByText(
         "Lap 3 can't be compared: it's too long to load in full.",
@@ -417,11 +436,24 @@ describe("ReplayPlayer", () => {
     await screen.findByRole("slider");
     expect(screen.getByText(en.replay.bridged)).toBeTruthy();
     const lapSelect = screen.getByRole("combobox", { name: "Lap" });
-    expect(
-      within(lapSelect)
-        .getAllByRole("option")
-        .map((option) => option.textContent),
-    ).toEqual(["Lap 3 · 1:32.500", "Lap 4 · 1:33.250 · invalid"]);
+    await waitFor(() => {
+      expect(
+        within(lapSelect)
+          .getAllByRole("option")
+          .map((option) => option.textContent),
+      ).toEqual(["Lap 3 · 1:32.500 · bridged", "Lap 4 · 1:33.250 · invalid"]);
+    });
+    fireEvent.change(lapSelect, { target: { value: "4" } });
+    const compareSelect = screen.getByRole("combobox", {
+      name: "Compare with",
+    });
+    await waitFor(() => {
+      expect(
+        within(compareSelect)
+          .getAllByRole("option")
+          .map((option) => option.textContent),
+      ).toEqual(["No comparison", "Lap 3 · 1:32.500 · bridged"]);
+    });
   });
 
   it("says when the comparison lap has a bridged gap", async () => {
@@ -497,7 +529,8 @@ describe("ReplayPlayer", () => {
     }));
     renderPlayer({ loadLap });
     expect(await screen.findByRole("slider")).toBeTruthy();
-    expect(loadLap.mock.calls.map(([lap]) => lap)).toEqual([3, 4]);
+    expect(loadLap).toHaveBeenCalledWith(3);
+    expect(loadLap).toHaveBeenCalledWith(4);
     expect(
       (screen.getByRole("combobox", { name: "Lap" }) as HTMLSelectElement)
         .value,
