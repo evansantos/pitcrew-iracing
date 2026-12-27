@@ -1287,9 +1287,16 @@ export function stepTracker(
     wearLiveOnTrack = false;
   }
   tireWear = mergeTireWear(tireWear, wear);
+  // A known stop in this gap (refuel or driver swap) starts a new stint
+  // and must rebaseline. Otherwise the next on-track frame compares fresh
+  // wear with the pre-stop reading and wrongly marks wear as live.
+  const knownStop = driverSwapPending || stintCount !== state.stintCount;
   driverSwapPending = false;
   if (onPit === true) {
     tireWearOnTrack = null;
+    wearLiveOnTrack = false;
+  } else if (knownStop) {
+    tireWearOnTrack = tireWear;
     wearLiveOnTrack = false;
   } else if (breakReason !== "time_gap") {
     if (tireWearOnTrack === null) {

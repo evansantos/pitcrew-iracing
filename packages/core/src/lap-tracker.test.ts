@@ -3263,6 +3263,34 @@ describe("reconnect gaps (EVA-82)", () => {
     expect(ofType(after.events, "stint_started")).toEqual([]);
   });
 
+  it("an on-track tow that advances Lap during a gap does not finish the player", () => {
+    // Lap unchanged would stay unfinished even without the tow-time guard.
+    // This fixture advances Lap, reconnects on track, and keeps tow time
+    // positive, so removing that guard would credit a finish.
+    const p1 = { CarIdxPosition: [1, 2] };
+    const frames = [
+      flagged(0, 0.96, p1),
+      flagged(0.5, 0.99, p1),
+      flagged(1, 0.02, { ...p1, Lap: 10 }),
+      flagged(1.5, 0.9, { ...p1, Lap: 10 }),
+      flagged(40, 0.02, {
+        ...p1,
+        ...checkered,
+        SessionLapsRemainEx: 0,
+        Lap: 11,
+        OnPitRoad: false,
+        PlayerCarTowTime: 20,
+      }),
+    ];
+    const { state } = trackLaps(frames, { playerCarIdx: PLAYER });
+    const last = frames[frames.length - 1] as TrackerFrame;
+    expect(state.checkered?.finished).toBe(false);
+    expect(lapsLeft(state, last)).toMatchObject({
+      lapsRemaining: 1,
+      finished: false,
+    });
+  });
+
   it("a P1 on-track reconnect under halfway after a gap does not finish, even after a tow", () => {
     // Earlier crossing, then a gap. The flag is first seen on reconnect at
     // 0.25 with Lap unchanged. The late-flag path must not use the clock
@@ -3465,5 +3493,76 @@ describe("reconnect gaps (EVA-82)", () => {
     );
     expect(tracked.state.stint).toBe(1);
     expect(stintFuelPerLap(tracked.state)?.liters).toBeCloseTo(2.4, 9);
+  });
+
+  it("a refuel hidden in a gap rebaselines frozen wear so a later tyre stop still counts", () => {
+    const drive = new Drive({ lap: 1, dist: 0.5, fuel: 60 });
+    drive.lap_(90, 2.4).lap_(90, 2.4).drive(0.5, 90, 2.4);
+    const before = withWear(drive.frames, worn);
+    const tracked = trackLaps(before, { playerCarIdx: PLAYER });
+    const last = before[before.length - 1] as TrackerFrame;
+    const afterRefuel = stepTracker(tracked.state, {
+      ...last,
+      SessionTime: last.SessionTime + 30,
+      LapDistPct: last.LapDistPct + 0.01,
+      FuelLevel: last.FuelLevel + 20,
+      ...fresh,
+    });
+    expect(afterRefuel.state.stint).toBe(2);
+    const next = stepTracker(afterRefuel.state, {
+      ...last,
+      SessionTime: last.SessionTime + 30.5,
+      LapDistPct: last.LapDistPct + 0.02,
+      FuelLevel: last.FuelLevel + 19.95,
+      ...fresh,
+    });
+    expect(next.state.wearLiveOnTrack).toBe(false);
+    const laterStop = stepTracker(next.state, {
+      ...last,
+      SessionTime: last.SessionTime + 60.5,
+      LapDistPct: last.LapDistPct + 0.03,
+      FuelLevel: last.FuelLevel + 19.9,
+      ...worn,
+    });
+    expect(laterStop.state.stint).toBe(3);
+    expect(ofType(laterStop.events, "stint_started").at(-1)).toMatchObject({
+      cause: "missed_stop",
+    });
+  });
+
+  it("a driver swap rebaselines frozen wear so a later tyre stop still counts", () => {
+    const drive = new Drive({ lap: 1, dist: 0.5, fuel: 60 });
+    drive.lap_(90, 2.4).lap_(90, 2.4).drive(0.5, 90, 2.4);
+    const before = withWear(drive.frames, newSet);
+    const tracked = trackLaps(before, { playerCarIdx: PLAYER });
+    const swapped = noteDriverChange(tracked.state);
+    const last = before[before.length - 1] as TrackerFrame;
+    const afterSwap = stepTracker(swapped.state, {
+      ...last,
+      SessionTime: last.SessionTime + 30,
+      LapDistPct: last.LapDistPct + 0.01,
+      FuelLevel: last.FuelLevel - 0.05,
+      ...worn,
+    });
+    expect(afterSwap.state.stint).toBe(2);
+    const next = stepTracker(afterSwap.state, {
+      ...last,
+      SessionTime: last.SessionTime + 30.5,
+      LapDistPct: last.LapDistPct + 0.02,
+      FuelLevel: last.FuelLevel - 0.1,
+      ...worn,
+    });
+    expect(next.state.wearLiveOnTrack).toBe(false);
+    const laterStop = stepTracker(next.state, {
+      ...last,
+      SessionTime: last.SessionTime + 60.5,
+      LapDistPct: last.LapDistPct + 0.03,
+      FuelLevel: last.FuelLevel - 0.15,
+      ...fresh,
+    });
+    expect(laterStop.state.stint).toBe(3);
+    expect(ofType(laterStop.events, "stint_started").at(-1)).toMatchObject({
+      cause: "missed_stop",
+    });
   });
 });
