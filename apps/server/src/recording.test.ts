@@ -7,6 +7,7 @@ import { buildServer } from "./app.js";
 import type { AuthVerifier } from "./auth.js";
 import { InvalidTokenError } from "./auth.js";
 import { loadConfig } from "./config.js";
+import type { AppDatabase } from "./db/client.js";
 import {
   createRelayDevice,
   createSession,
@@ -25,6 +26,7 @@ import {
   compareChunkKeys,
   type FramePageQuery,
   iracingSessionKey,
+  nextChunkIndex,
   pageFrames,
   readRecordingLines,
   recordingPrefix,
@@ -409,6 +411,204 @@ describe("frame pages with neighbour frames", () => {
     expect(page.frames).toHaveLength(7);
     expect(JSON.stringify(page.frames)).not.toContain("Eve");
     expect(JSON.stringify(page.frames)).not.toContain("MemberID");
+  });
+});
+
+const blueBoot = { startedAtMs: 1_000, id: "blueblueblueblue" };
+const greenBoot = { startedAtMs: 2_000, id: "greengreengreen" };
+
+async function putChunk(
+  store: MemoryObjectStore,
+  prefix: string,
+  name: string,
+  seqs: readonly string[],
+): Promise<void> {
+  const text = seqs
+    .map(
+      (seq) =>
+        `${JSON.stringify({ type: "relay.raw_frame", payload: { Lap: 1, seq } })}\n`,
+    )
+    .join("");
+  await store.put(
+    `${prefix}chunks/${name}`,
+    new Uint8Array(gzipSync(Buffer.from(text))),
+    "application/gzip",
+  );
+}
+
+function seqsOf(frames: readonly unknown[]): string[] {
+  return frames.map(
+    (frame) => (frame as { payload: { seq: string } }).payload.seq,
+  );
+}
+
+describe("next chunk index", () => {
+  it("starts at zero and follows the highest index, not the count", () => {
+    const prefix = "owner/sessions/s/chunks/";
+    expect(nextChunkIndex([])).toBe(0);
+    expect(
+      nextChunkIndex([
+        `${prefix}${chunkFileName(0, blueBoot)}`,
+        `${prefix}${chunkFileName(3, blueBoot)}`,
+      ]),
+    ).toBe(4);
+    expect(
+      nextChunkIndex([
+        `${prefix}000000.ndjson.gz`,
+        `${prefix}${chunkFileName(1, blueBoot)}`,
+        `${prefix}${chunkFileName(1, greenBoot)}`,
+      ]),
+    ).toBe(2);
+    expect(nextChunkIndex([`${prefix}notes.txt`])).toBe(0);
+  });
+
+  it("writes after the highest chunk when earlier chunks are missing", async () => {
+    const store = new MemoryObjectStore();
+    const prefix = recordingPrefix("owner", "gap");
+    await putChunk(store, prefix, chunkFileName(0, blueBoot), ["blue-0"]);
+    await putChunk(store, prefix, chunkFileName(3, blueBoot), ["blue-3"]);
+    // Frames before session.info never touch the database.
+    const recorder = new SessionRecorder(
+      undefined as unknown as AppDatabase,
+      store,
+      silentLog,
+      1024 * 1024,
+      1024 * 1024,
+      () => new Date("2026-06-01T12:00:00.000Z"),
+      greenBoot,
+    );
+    recorder.accept(ingested("owner", "rig", rawFrame("gap", 1, 1, 0)));
+    await recorder.flushAll();
+
+    const keys = await store.list(`${prefix}chunks/`);
+    expect(keys).toContain(`${prefix}chunks/${chunkFileName(4, greenBoot)}`);
+    const lines = await readRecordingLines(store, prefix);
+    expect(lines.map((line) => JSON.parse(line).payload.seq)).toEqual([
+      "blue-0",
+      "blue-3",
+      undefined,
+    ]);
+  });
+});
+
+describe("frames cursor across a deploy", () => {
+  const prefix = "owner/sessions/deploy/";
+
+  async function pageAll(
+    store: MemoryObjectStore,
+    limit: number,
+    between: (page: number) => Promise<void> = async () => {},
+  ): Promise<string[]> {
+    const seen: string[] = [];
+    let cursor: string | null = null;
+    for (let page = 0; page < 50; page += 1) {
+      const result = await pageFrames(store, prefix, {
+        every: 1,
+        limit,
+        cursor,
+      });
+      seen.push(...seqsOf(result.frames));
+      cursor = result.nextCursor;
+      if (cursor === null) {
+        return seen;
+      }
+      await between(page);
+    }
+    throw new Error("paging did not end");
+  }
+
+  it("neither skips nor repeats when a new boot writes chunks while paging", async () => {
+    const store = new MemoryObjectStore();
+    await putChunk(store, prefix, chunkFileName(0, blueBoot), [
+      "b0",
+      "b1",
+      "b2",
+    ]);
+    await putChunk(store, prefix, chunkFileName(1, blueBoot), [
+      "b3",
+      "b4",
+      "b5",
+    ]);
+    const seen = await pageAll(store, 2, async (page) => {
+      if (page === 1) {
+        await putChunk(store, prefix, chunkFileName(2, greenBoot), [
+          "g6",
+          "g7",
+        ]);
+      }
+      if (page === 2) {
+        await putChunk(store, prefix, chunkFileName(3, greenBoot), ["g8"]);
+      }
+    });
+    expect(seen).toEqual([
+      "b0",
+      "b1",
+      "b2",
+      "b3",
+      "b4",
+      "b5",
+      "g6",
+      "g7",
+      "g8",
+    ]);
+  });
+
+  it("keeps its place when the old boot's last chunk lands behind it", async () => {
+    const store = new MemoryObjectStore();
+    await putChunk(store, prefix, chunkFileName(0, blueBoot), ["b0", "b1"]);
+    await putChunk(store, prefix, chunkFileName(1, blueBoot), ["b2", "b3"]);
+    await putChunk(store, prefix, chunkFileName(2, greenBoot), [
+      "g0",
+      "g1",
+      "g2",
+    ]);
+    const first = await pageFrames(store, prefix, {
+      every: 1,
+      limit: 5,
+      cursor: null,
+    });
+    expect(seqsOf(first.frames)).toEqual(["b0", "b1", "b2", "b3", "g0"]);
+    // Blue drains its open buffer after green already wrote index 2.
+    await putChunk(store, prefix, chunkFileName(2, blueBoot), ["late"]);
+    const second = await pageFrames(store, prefix, {
+      every: 1,
+      limit: 5,
+      cursor: first.nextCursor,
+    });
+    expect(seqsOf(second.frames)).toEqual(["g1", "g2"]);
+    expect(second.nextCursor).toBeNull();
+  });
+
+  it("still reads a cursor from before this change", async () => {
+    const store = new MemoryObjectStore();
+    await putChunk(store, prefix, chunkFileName(0, blueBoot), ["b0", "b1"]);
+    await putChunk(store, prefix, chunkFileName(1, blueBoot), ["b2", "b3"]);
+    const page = await pageFrames(store, prefix, {
+      every: 1,
+      limit: 1,
+      cursor: "1:1",
+    });
+    expect(seqsOf(page.frames)).toEqual(["b3"]);
+    expect(page.nextCursor).toBeNull();
+  });
+
+  it("does not put the storage path in the cursor and ends on one it cannot read", async () => {
+    const store = new MemoryObjectStore();
+    await putChunk(store, prefix, chunkFileName(0, blueBoot), ["b0", "b1"]);
+    const page = await pageFrames(store, prefix, {
+      every: 1,
+      limit: 1,
+      cursor: null,
+    });
+    expect(page.nextCursor).not.toBeNull();
+    expect(page.nextCursor).not.toContain("owner");
+    expect(page.nextCursor).toMatch(/^[A-Za-z0-9_-]+$/);
+    const broken = await pageFrames(store, prefix, {
+      every: 1,
+      limit: 1,
+      cursor: "not a cursor",
+    });
+    expect(broken).toEqual({ frames: [], nextCursor: null });
   });
 });
 
@@ -975,6 +1175,43 @@ describe("session recordings", () => {
     );
     expect(lines[0]).toBe(JSON.stringify(blueInfo));
     expect(lines[1]).toBe(JSON.stringify(greenInfo));
+  });
+
+  it("reopens a recording after the highest chunk when one is missing", async () => {
+    const owner = await createUser(database.db, "clerk_chunk_gap");
+    const device = await createRelayDevice(database.db, owner.id, "rig");
+    const session = await createSession(database.db, {
+      ownerUserId: owner.id,
+      relayDeviceId: device.id,
+      trackName: "unknown",
+      carName: "unknown",
+      sessionType: "unknown",
+      startedAt: new Date("2026-06-01T12:00:00.000Z"),
+      recordingObjectKey: null,
+    });
+    const store = new MemoryObjectStore();
+    const prefix = recordingPrefix(owner.id, session.id);
+    await putChunk(store, prefix, chunkFileName(0, blueBoot), ["blue-0"]);
+    await putChunk(store, prefix, chunkFileName(3, blueBoot), ["blue-3"]);
+    const green = new SessionRecorder(
+      database.db,
+      store,
+      silentLog,
+      1024 * 1024,
+      1024 * 1024,
+      () => new Date("2026-06-01T12:00:01.000Z"),
+      greenBoot,
+    );
+    const info = infoMessage(session.id, 0, 9);
+    green.accept(ingested(owner.id, device.id, info));
+    await green.settled();
+    await green.flush(owner.id, session.id);
+
+    expect(await store.list(`${prefix}chunks/`)).toContain(
+      `${prefix}chunks/${chunkFileName(4, greenBoot)}`,
+    );
+    const lines = await readRecordingLines(store, prefix);
+    expect(lines.at(-1)).toBe(JSON.stringify(info));
   });
 
   it("reads legacy chunk names in index order, including beside a later boot", async () => {

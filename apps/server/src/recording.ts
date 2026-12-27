@@ -87,6 +87,22 @@ export function sortChunkKeys(keys: readonly string[]): string[] {
   return [...keys].sort(compareChunkKeys);
 }
 
+/**
+ * The index a reopened buffer writes next: one past the highest index any
+ * boot wrote. A count of keys is wrong once a chunk is missing or two boots
+ * wrote the same index, and a low index sorts before chunks already there.
+ */
+export function nextChunkIndex(keys: readonly string[]): number {
+  let next = 0;
+  for (const key of keys) {
+    const { index } = chunkSortParts(key);
+    if (/^\d+$/.test(index)) {
+      next = Math.max(next, Number(index) + 1);
+    }
+  }
+  return next;
+}
+
 function chunkSortParts(key: string): {
   index: string;
   boot: string;
@@ -167,7 +183,7 @@ export class SessionRecorder {
         const existing = await this.store.list(
           `${recordingPrefix(message.ownerUserId, message.sessionId)}chunks/`,
         );
-        buffer.index = existing.length;
+        buffer.index = nextChunkIndex(existing);
         buffer.ownerUserId = message.ownerUserId;
         this.buffers.set(pendingKey, buffer);
       }
@@ -340,7 +356,7 @@ export class SessionRecorder {
     const prefix = recordingPrefix(ownerUserId, sessionId);
     const existing = await this.store.list(`${prefix}chunks/`);
     const buffer = emptyBuffer();
-    buffer.index = existing.length;
+    buffer.index = nextChunkIndex(existing);
     buffer.ownerUserId = ownerUserId;
     this.buffers.set(sessionId, buffer);
     return buffer;
@@ -503,22 +519,84 @@ export interface FramePageQuery {
   cursor: string | null;
 }
 
+/**
+ * Where the next page starts: a chunk file name and a line inside it.
+ * Keyed on the name, not its position in the list, so a chunk another boot
+ * writes during a deploy cannot shift a reader by one chunk.
+ */
+interface FrameCursor {
+  chunk: string;
+  line: number;
+}
+
+/** Opaque to clients: base64url of `{chunk file name}:{line}`. */
+function encodeFrameCursor(cursor: FrameCursor): string {
+  return Buffer.from(`${cursor.chunk}:${cursor.line}`, "utf8").toString(
+    "base64url",
+  );
+}
+
+/**
+ * Before EVA-60 the cursor was `{position in the sorted list}:{line}`.
+ * A client paging across this deploy may still hold one, so it resolves
+ * against the current list once and continues by name from there.
+ */
+function decodeFrameCursor(
+  cursor: string,
+  keys: readonly string[],
+): FrameCursor | null {
+  const legacy = /^(\d+):(\d+)$/.exec(cursor);
+  if (legacy?.[1] !== undefined && legacy[2] !== undefined) {
+    const key = keys[Number(legacy[1])];
+    if (key === undefined) {
+      return null;
+    }
+    return { chunk: chunkName(key), line: Number(legacy[2]) };
+  }
+  if (!/^[A-Za-z0-9_-]+$/.test(cursor)) {
+    return null;
+  }
+  const decoded = /^([0-9a-z.-]+\.ndjson\.gz):(\d+)$/.exec(
+    Buffer.from(cursor, "base64url").toString("utf8"),
+  );
+  if (decoded?.[1] === undefined || decoded[2] === undefined) {
+    return null;
+  }
+  return { chunk: decoded[1], line: Number(decoded[2]) };
+}
+
+function chunkName(key: string): string {
+  return key.slice(key.lastIndexOf("/") + 1);
+}
+
 export async function pageFrames(
   store: ObjectStore,
   prefix: string,
   query: FramePageQuery,
 ): Promise<{ frames: unknown[]; nextCursor: string | null }> {
   const keys = sortChunkKeys(await store.list(`${prefix}chunks/`));
-  let chunkIndex = 0;
-  let lineIndex = 0;
+  let startChunk = 0;
+  let startLine = 0;
   if (query.cursor !== null) {
-    const [chunk, line] = query.cursor.split(":");
-    chunkIndex = Number(chunk);
-    lineIndex = Number(line);
+    const cursor = decodeFrameCursor(query.cursor, keys);
+    if (cursor === null) {
+      return { frames: [], nextCursor: null };
+    }
+    // A chunk that sorts before the cursor was read already, or landed
+    // behind the reader after it passed. Either way it is not served again.
+    startChunk = keys.findIndex(
+      (key) => compareChunkKeys(key, cursor.chunk) >= 0,
+    );
+    if (startChunk === -1) {
+      return { frames: [], nextCursor: null };
+    }
+    const startKey = keys[startChunk];
+    if (startKey !== undefined && chunkName(startKey) === cursor.chunk) {
+      startLine = cursor.line;
+    }
   }
   const frames: unknown[] = [];
   let seen = 0;
-  let nextCursor: string | null = null;
   const neighbours = query.neighbourFrames;
   const previousLap =
     neighbours !== undefined && query.fromLap !== undefined && query.fromLap > 0
@@ -544,7 +622,7 @@ export async function pageFrames(
     }
     tail.length = 0;
   };
-  for (let index = chunkIndex; index < keys.length; index += 1) {
+  for (let index = startChunk; index < keys.length; index += 1) {
     const key = keys[index];
     if (key === undefined) {
       continue;
@@ -558,7 +636,7 @@ export async function pageFrames(
       .split("\n")
       .filter((line) => line.length > 0);
     for (
-      let line = index === chunkIndex ? lineIndex : 0;
+      let line = index === startChunk ? startLine : 0;
       line < lines.length;
       line += 1
     ) {
@@ -583,8 +661,7 @@ export async function pageFrames(
           // A frame iRacing stamped with the previous lap after the requested
           // laps began. Rare, and kept so the caller sees every late frame.
           if (frames.length >= query.limit) {
-            nextCursor = `${index}:${line}`;
-            return { frames, nextCursor };
+            return { frames, nextCursor: `${index}:${line}` };
           }
           frames.push(redactForViewer(message));
           continue;
@@ -621,15 +698,17 @@ export async function pageFrames(
       }
       if (seen % query.every === 0) {
         if (frames.length >= query.limit) {
-          nextCursor = `${index}:${line}`;
-          return { frames, nextCursor };
+          return {
+            frames,
+            nextCursor: encodeFrameCursor({ chunk: chunkName(key), line }),
+          };
         }
         frames.push(redactForViewer(message));
       }
       seen += 1;
     }
   }
-  return { frames, nextCursor };
+  return { frames, nextCursor: null };
 }
 
 export async function applyRetention(
