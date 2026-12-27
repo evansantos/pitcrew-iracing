@@ -1,7 +1,6 @@
 /**
  * Fixed ports, away from `pnpm dev` (3000 and 3001). The web app inlines its
- * API address at build time, so the port can't be picked per run. The root
- * `proof` script builds with the same address.
+ * API address at build time, so a new port each run would mean a new build.
  */
 export const WEB_PORT = 43100;
 export const API_PORT = 43101;

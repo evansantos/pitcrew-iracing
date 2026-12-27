@@ -7,7 +7,7 @@ What a person can do in PitCrew, and whether a proof run shows it working. One f
 ```bash
 pnpm --filter @pitcrew/proof exec playwright install chromium   # once
 pnpm proof                                                      # everything, about a minute
-pnpm --filter @pitcrew/proof proof --grep @watch-fuel-plan      # one feature, after a build
+pnpm --filter @pitcrew/proof proof --grep @watch-fuel-plan      # one feature
 ```
 
 It needs Docker for a throwaway Postgres, or `PITCREW_TEST_DATABASE_URL`, the same as the server's tests. It builds the server and the web app, starts both on ports 43100 and 43101, and stops only what it started. The ports are fixed, so runs in other worktrees on the same machine wait for their turn. "Nothing was tested" in an error means the run never started, not that PitCrew is broken. `next build` output in `apps/web/.next` ends up pointing at port 43101, so build again before you use `pnpm --filter @pitcrew/web start` yourself.

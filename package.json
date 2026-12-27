@@ -13,7 +13,7 @@
     "test": "turbo run test",
     "lint": "biome check .",
     "format": "biome check --write .",
-    "proof": "NEXT_PUBLIC_API_URL=http://localhost:43101 turbo run build --filter=@pitcrew/server --filter=@pitcrew/web && pnpm --filter @pitcrew/proof proof"
+    "proof": "pnpm --filter @pitcrew/proof proof"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.9",

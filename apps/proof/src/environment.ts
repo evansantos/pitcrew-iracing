@@ -1,5 +1,5 @@
-import { type ChildProcess, spawn } from "node:child_process";
-import { createWriteStream, existsSync, mkdirSync, rmSync } from "node:fs";
+import { type ChildProcess, execSync, spawn } from "node:child_process";
+import { createWriteStream, mkdirSync, rmSync } from "node:fs";
 import { createConnection, createServer, type Server } from "node:net";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -20,23 +20,14 @@ const READY_TIMEOUT_MS = 60_000;
 const TURN_TIMEOUT_MS = 5 * 60_000;
 
 /**
- * Starts a throwaway database, the built server and the built web app, and
+ * Builds, then starts a throwaway database, the built server and the built web app, and
  * waits until both answer. The returned function stops only what this started
  * and leaves the evidence in place.
  */
 export default async function startEnvironment(): Promise<() => Promise<void>> {
+  const turn = await takeTurn();
   rmSync(EVIDENCE_DIR, { recursive: true, force: true });
   mkdirSync(EVIDENCE_DIR, { recursive: true });
-
-  const serverEntry = join(REPO_ROOT, "apps/server/dist/index.js");
-  const webBuild = join(REPO_ROOT, "apps/web/.next/BUILD_ID");
-  for (const file of [serverEntry, webBuild]) {
-    if (!existsSync(file)) {
-      throw new Error(`${file} is missing. Run \`pnpm proof\` from the root.`);
-    }
-  }
-
-  const turn = await takeTurn();
   const children: ChildProcess[] = [];
   let database: TestDatabase | undefined;
   const stop = async () => {
@@ -53,9 +44,10 @@ export default async function startEnvironment(): Promise<() => Promise<void>> {
         );
       }
     }
+    build();
     database = await startTestDatabase();
     children.push(
-      run("server", [serverEntry], join(REPO_ROOT, "apps/server"), {
+      run("server", ["dist/index.js"], join(REPO_ROOT, "apps/server"), {
         // Development mode: production needs Clerk and object storage keys.
         NODE_ENV: "development",
         HOST: "localhost",
@@ -111,6 +103,21 @@ async function takeTurn(): Promise<Server> {
   }
   throw new Error(
     "Another proof run on this machine didn't finish in 5 minutes. Nothing was tested.",
+  );
+}
+
+/**
+ * Always builds, so a run never proves yesterday's code. Turbo makes it quick
+ * when nothing changed. Next.js inlines the API address here.
+ */
+function build(): void {
+  execSync(
+    "pnpm exec turbo run build --filter=@pitcrew/server --filter=@pitcrew/web --output-logs=errors-only",
+    {
+      cwd: REPO_ROOT,
+      env: { ...process.env, NEXT_PUBLIC_API_URL: API_URL },
+      stdio: "inherit",
+    },
   );
 }
 
