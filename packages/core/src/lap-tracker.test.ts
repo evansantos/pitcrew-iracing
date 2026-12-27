@@ -1434,49 +1434,46 @@ describe("pace lap", () => {
     expect(playerLapTimeS(state)).toBeCloseTo(90, 9);
   });
 
-  it("does not record a pace lap on another car's clock", () => {
-    // Leader is car 1. A 150 s pace lap, then 90 s racing laps. The measured
-    // leader lap time must come from the racing laps only.
-    const paceSamples = 150 * HZ;
-    const frames: TrackerFrame[] = [];
-    const push = (
-      sample: number,
-      leader: number,
-      state: number,
-      lap: number,
-    ) => {
-      frames.push({
-        SessionTime: sample / HZ,
-        Lap: 2,
-        LapDistPct: 0.2,
-        FuelLevel: 30,
-        SessionState: state,
-        SessionFlags: GREEN_FLAGS,
-        SessionLapsRemainEx: 32767,
-        SessionTimeRemain: 3600,
-        OnPitRoad: false,
-        CarIdxLapDistPct: [0.2, leader],
-        CarIdxPosition: [2, 1],
-        CarIdxLastLapTime: [-1, -1],
-      });
-      void lap;
+  it("does not record a pace lap when green comes before the line or on it", () => {
+    // Leader is car 1. 150 s pace, then two 90 s racing laps. Green either
+    // turns on at 0.95, before the line, or on the crossing frame itself.
+    // Either way the recorded leader laps must be 90, 90, not the pace lap.
+    const leaderTimes = (greenAt: "before" | "line"): number[] => {
+      const frames: TrackerFrame[] = [];
+      const push = (sample: number, leader: number, state: number) => {
+        frames.push({
+          SessionTime: sample / HZ,
+          Lap: 2,
+          LapDistPct: 0.2,
+          FuelLevel: 30,
+          SessionState: state,
+          SessionFlags: GREEN_FLAGS,
+          SessionLapsRemainEx: 32767,
+          SessionTimeRemain: 3600,
+          OnPitRoad: false,
+          CarIdxLapDistPct: [0.2, leader],
+          CarIdxPosition: [2, 1],
+          CarIdxLastLapTime: [-1, -1],
+        });
+      };
+      const paceSamples = 150 * HZ;
+      for (let sample = 0; sample < paceSamples; sample += 1) {
+        const leader = sample / paceSamples;
+        const greenEarly = greenAt === "before" && leader >= 0.95;
+        push(sample, leader, greenEarly ? SDK_STATE_RACING : 3);
+      }
+      // Crossing frame: green on the line, or already green.
+      push(paceSamples, 0, SDK_STATE_RACING);
+      const raceSamples = 90 * HZ;
+      for (let sample = 1; sample <= raceSamples * 2; sample += 1) {
+        const leader = (sample % raceSamples) / raceSamples;
+        push(paceSamples + sample, leader, SDK_STATE_RACING);
+      }
+      const { state } = trackLaps(frames, { playerCarIdx: PLAYER });
+      return [...(state.cars[1]?.lapTimes ?? [])];
     };
-    // Two pace crossings so a lap time exists, then two racing crossings.
-    for (let sample = 0; sample <= paceSamples * 2; sample += 1) {
-      const leader = (sample % paceSamples) / paceSamples;
-      push(sample, leader === 0 && sample > 0 ? 0 : leader, 3, 1);
-    }
-    const raceStart = paceSamples * 2;
-    const raceSamples = 90 * HZ;
-    for (let sample = 1; sample <= raceSamples * 2; sample += 1) {
-      const leader = (sample % raceSamples) / raceSamples;
-      push(raceStart + sample, leader === 0 ? 0 : leader, SDK_STATE_RACING, 2);
-    }
-    const { state } = trackLaps(frames, { playerCarIdx: PLAYER });
-    expect(state.cars[1]?.lapTimes.length).toBeGreaterThan(0);
-    expect(
-      state.cars[1]?.lapTimes.every((time) => Math.abs(time - 90) < 1e-6),
-    ).toBe(true);
+    expect(leaderTimes("before")).toEqual([90, 90]);
+    expect(leaderTimes("line")).toEqual([90, 90]);
   });
 });
 

@@ -684,6 +684,14 @@ function updateCars(
       lastCrossS: null,
       lapTimes,
     };
+    // Below racing, do not carry a lap start. Green can arrive before the
+    // line, and the next crossing would otherwise record the whole pace lap.
+    if (
+      frame.SessionState !== undefined &&
+      frame.SessionState < SESSION_STATE.RACING
+    ) {
+      return fresh;
+    }
     if (previous === null || previous.lastDist === null) {
       return fresh;
     }
@@ -699,15 +707,12 @@ function updateCars(
       time,
       (1 - previous.lastDist) / (dist + 1 - previous.lastDist),
     );
-    const racing =
-      frame.SessionState === undefined ||
-      frame.SessionState >= SESSION_STATE.RACING;
     return {
       lastDist: dist,
       lastTimeS: time,
       lastCrossS: crossS,
       lapTimes:
-        !racing || previous.lastCrossS === null
+        previous.lastCrossS === null
           ? lapTimes
           : pushWindow(
               lapTimes,
