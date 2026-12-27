@@ -34,6 +34,7 @@ import {
 import { applyRetention, SessionRecorder } from "./recording.js";
 import { DEFAULT_RELAY_PAIR_RATE_LIMIT, registerRelay } from "./relay.js";
 import { DEFAULT_SHARE_JOIN_RATE_LIMIT, registerShare } from "./share.js";
+import { StrategyEngine } from "./strategy.js";
 
 const REQUEST_ID = /^[A-Za-z0-9._-]{1,200}$/;
 
@@ -192,12 +193,21 @@ export async function buildServer(
   });
   const hub = options.liveHub ?? new LiveHub();
   const liveTickets = options.liveTickets ?? new LiveTicketStore();
-  // Session info goes straight to viewers. Raw frames wait for EVA-16 to turn
-  // them into domain snapshots.
+  const strategy = new StrategyEngine();
+  // Session info goes straight to viewers. Raw frames feed the lap tracker
+  // and become strategy recommendations (EVA-61); domain snapshots wait for
+  // EVA-16.
   gateway.onAccepted(({ message }) => {
     if (message.type === "session.info") {
       hub.publish(message);
     }
+    const recommendation = strategy.accept(message);
+    if (recommendation !== null) {
+      hub.publish(recommendation);
+    }
+  });
+  gateway.onClosed((connection) => {
+    strategy.release(connection.sessionId);
   });
   await app.register(websocket, {
     options: { maxPayload: gateway.limits.maxMessageBytes },
@@ -226,6 +236,7 @@ export async function buildServer(
       gateway.disconnectDevice(deviceId);
     },
     onSessionDeleted: (sessionId) => {
+      strategy.release(sessionId);
       hub.endSession(sessionId);
     },
     issueLiveTicket: (grant) => liveTickets.issue(grant),

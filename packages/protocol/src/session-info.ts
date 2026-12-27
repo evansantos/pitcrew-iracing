@@ -49,6 +49,13 @@ export const sessionInfoPayloadSchema = z.strictObject({
     carNumber: z.string().min(1),
     carScreenName: z.string().min(1),
     displayName: z.string().min(1).describe("The racer's own name."),
+    fuelKgPerLiter: z
+      .number()
+      .positive()
+      .optional()
+      .describe(
+        "DriverInfo.DriverCarFuelKgPerLtr: fuel density, kg per liter. Optional until the relay sends it.",
+      ),
   }),
   drivers: z.array(otherDriverSchema).max(64),
 });

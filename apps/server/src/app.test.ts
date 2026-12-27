@@ -1,8 +1,14 @@
+import { EventEmitter } from "node:events";
+import { readFileSync } from "node:fs";
 import { Writable } from "node:stream";
-import { afterEach, describe, expect, it } from "vitest";
+import type { FastifyBaseLogger } from "fastify";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { WebSocket } from "ws";
 import { z } from "zod";
 import { buildServer, noInputSchema } from "./app.js";
 import { loadConfig } from "./config.js";
+import { IngestGateway } from "./ingest.js";
+import { LiveHub, type LiveSocket } from "./live.js";
 
 const apps: Array<Awaited<ReturnType<typeof buildServer>>> = [];
 
@@ -408,3 +414,96 @@ function logRecords(
 function lineIsJson(record: { level?: number }): boolean {
   return typeof record.level === "number";
 }
+
+describe("live strategy wiring", () => {
+  const canonical = JSON.parse(
+    readFileSync(
+      new URL(
+        "../../../packages/protocol/fixtures/canonical.json",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  ) as Record<string, { payload: Record<string, unknown> }>;
+
+  const silentLog = {
+    info() {},
+    debug() {},
+    warn() {},
+    error() {},
+  } as unknown as FastifyBaseLogger;
+
+  /** Enough of a `ws` socket for the gateway. */
+  class FakeRelaySocket extends EventEmitter {
+    send(): void {}
+    close(code = 1000): void {
+      this.emit("close", code);
+    }
+    deliver(message: unknown): void {
+      this.emit("message", Buffer.from(JSON.stringify(message)), false);
+    }
+  }
+
+  class Viewer implements LiveSocket {
+    readyState = 1;
+    bufferedAmount = 0;
+    readonly sent: Array<{ type: string; streamId: string; payload: unknown }> =
+      [];
+    send(data: string): void {
+      this.sent.push(JSON.parse(data));
+    }
+    close(): void {
+      this.readyState = 3;
+    }
+    on(): this {
+      return this;
+    }
+  }
+
+  function relayMessage(
+    key: "sessionInfo" | "relayRawFrame",
+    sessionId: string,
+    seq: number,
+  ) {
+    return { ...canonical[key], sessionId, seq, streamId: "relay" };
+  }
+
+  it("turns relay frames into strategy recommendations for the session's viewers", async () => {
+    const gateway = new IngestGateway();
+    const hub = new LiveHub();
+    const app = await buildServer(loadConfig(env()), {
+      ingestGateway: gateway,
+      liveHub: hub,
+    });
+    apps.push(app);
+
+    const sessionId = "session-wiring";
+    const viewer = new Viewer();
+    hub.attach(viewer, { userId: "user-1", sessionId }, silentLog);
+    const connection = {
+      ownerUserId: "user-1",
+      deviceId: "device-1",
+      sessionId,
+    };
+
+    const relay = new FakeRelaySocket();
+    gateway.attach(relay as unknown as WebSocket, connection, silentLog);
+    relay.deliver(relayMessage("sessionInfo", sessionId, 0));
+    relay.deliver(relayMessage("relayRawFrame", sessionId, 1));
+
+    await vi.waitFor(() =>
+      expect(viewer.sent.map((sent) => sent.type)).toContain(
+        "strategy.recommendation",
+      ),
+    );
+    const first = viewer.sent.find(
+      (sent) => sent.type === "strategy.recommendation",
+    );
+    // One frame is not a green lap: nothing to plan on yet.
+    expect(first?.payload).toMatchObject({
+      fuel: { status: "insufficient_data", litersPerLap: null },
+      tires: null,
+      pitWindow: null,
+    });
+  });
+});

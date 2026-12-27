@@ -46,11 +46,19 @@ export interface TrackerFrame {
   LapDistPct: number;
   /** Liters. */
   FuelLevel: number;
-  /** A change starts a new stint and breaks the lap in progress. */
+  /**
+   * A change starts a new stint, breaks the lap in progress and clears all
+   * per-session state (see `stepTracker`).
+   */
   SessionNum?: number;
-  /** irsdk_Flags bits. Missing means no caution check. */
+  /** irsdk_SessionState. Missing means only `SessionFlags` can show the flag. */
+  SessionState?: number;
+  /** irsdk_Flags bits. Missing means no caution or checkered check. */
   SessionFlags?: number;
-  /** Seconds left. -1 before the clock starts. */
+  /**
+   * Seconds left. -1 before the clock starts. `UNLIMITED_TIME_S` for a
+   * session with no time limit.
+   */
   SessionTimeRemain?: number;
   /** Laps left. 32767 means the session is not lap-limited. */
   SessionLapsRemainEx?: number;
@@ -119,6 +127,33 @@ export const CAUTION_FLAGS = {
 } as const;
 
 const CAUTION_MASK = Object.values(CAUTION_FLAGS).reduce((a, b) => a | b, 0);
+
+/**
+ * irsdk_checkered, the SessionFlags bit for the checkered flag, from the
+ * iRacing SDK header. Assumed; to confirm against a real capture. It is
+ * taken to show from the leader's finish onward.
+ */
+export const CHECKERED_FLAG = 0x0001;
+
+/**
+ * irsdk_SessionState values read here, from the iRacing SDK header. Assumed;
+ * to confirm against a real capture. CHECKERED is the flag; COOL_DOWN comes
+ * after it, once the session is over.
+ */
+export const SESSION_STATE = {
+  RACING: 4,
+  CHECKERED: 5,
+  COOL_DOWN: 6,
+} as const;
+
+/**
+ * IRSDK_UNLIMITED_TIME, the `SessionTimeRemain` value for a session with no
+ * time limit, from the iRacing SDK header (604800 s, one week). Assumed; to
+ * confirm against a real capture. Any value at or above it is read as no
+ * limit: the header defines it as a float, so a relay that rounds or adds a
+ * hair still lands on or above it, and no real session runs a week.
+ */
+export const UNLIMITED_TIME_S = 604800;
 
 export const DEFAULT_REFUEL_THRESHOLD_LITERS = 0.5;
 
@@ -270,15 +305,25 @@ interface StintLap {
   lap: number;
 }
 
+/** Set while the checkered flag shows. */
+interface CheckeredState {
+  /** True once the player has taken the flag: nothing left to drive. */
+  finished: boolean;
+}
+
 export interface LapTrackerState {
   readonly options: ResolvedOptions;
-  /** Last frame's `SessionTime`, distance and session. Null before the first frame and after a bad one. */
+  /** Last frame's `SessionTime` and distance. Null before the first frame and after a bad one. */
   readonly last: {
     timeS: number;
     dist: number;
-    sessionNum: number | null;
     lap: number;
   } | null;
+  /**
+   * `SessionNum` of the last valid frame. Kept through a bad frame, so a
+   * session change right after one is still seen.
+   */
+  readonly sessionNum: number | null;
   readonly started: boolean;
   readonly wraps: number;
   readonly base: number;
@@ -296,6 +341,8 @@ export interface LapTrackerState {
   readonly fuelMin: { liters: number; timeS: number } | null;
   readonly refuel: RefuelEpisode | null;
   readonly cars: readonly (CarClock | null)[];
+  /** Null while no checkered flag shows. */
+  readonly checkered: CheckeredState | null;
 }
 
 export interface TrackerStep {
@@ -343,6 +390,7 @@ export function initialTrackerState(
   return {
     options: resolveOptions(options),
     last: null,
+    sessionNum: null,
     started: false,
     wraps: 0,
     base: 0,
@@ -363,6 +411,7 @@ export function initialTrackerState(
     fuelMin: null,
     refuel: null,
     cars: [],
+    checkered: null,
   };
 }
 
@@ -434,6 +483,44 @@ function pitStatus(
   return null;
 }
 
+function checkeredShows(frame: TrackerFrame): boolean {
+  return (
+    (frame.SessionFlags !== undefined &&
+      (frame.SessionFlags & CHECKERED_FLAG) !== 0) ||
+    frame.SessionState === SESSION_STATE.CHECKERED ||
+    frame.SessionState === SESSION_STATE.COOL_DOWN
+  );
+}
+
+/**
+ * The flag starts at the leader's finish. The player has taken it once they
+ * cross the line with it showing. The flag's first frame is a special case:
+ * if the player leads then, their own crossing raised it. A crossing in that
+ * same first frame by a car that does not lead is not counted, so one more
+ * lap is planned than may be needed, never one less. Cool-down means the
+ * session is over.
+ */
+function nextCheckered(
+  previous: CheckeredState | null,
+  frame: TrackerFrame,
+  options: ResolvedOptions,
+  crossed: boolean,
+): CheckeredState | null {
+  if (!checkeredShows(frame)) {
+    return null;
+  }
+  if (frame.SessionState === SESSION_STATE.COOL_DOWN) {
+    return { finished: true };
+  }
+  if (previous === null) {
+    const leads =
+      options.playerCarIdx !== null &&
+      frame.CarIdxPosition?.[options.playerCarIdx] === 1;
+    return { finished: leads };
+  }
+  return previous.finished || crossed ? { finished: true } : previous;
+}
+
 function stintSample(laps: readonly StintLap[]): FuelPerLapSample | null {
   const liters = median(laps.map((lap) => lap.liters));
   const last = laps[laps.length - 1];
@@ -503,7 +590,14 @@ function updateCars(
   });
 }
 
-/** One frame in, a new state and that frame's events out. Never mutates `state`. */
+/**
+ * One frame in, a new state and that frame's events out. Never mutates `state`.
+ *
+ * A `SessionNum` change (practice to qualifying to race) ends the stint and
+ * clears everything measured in the old session: the fuel median, the refuel
+ * low, the player's lap times, every car's clock and the checkered flag.
+ * Options stay, and stint numbers keep counting up so events stay unique.
+ */
 export function stepTracker(
   state: LapTrackerState,
   frame: TrackerFrame,
@@ -540,6 +634,11 @@ export function stepTracker(
   let stintCount = state.stintCount;
   let stintLaps = state.stintLaps;
   let greenLapTimes = state.greenLapTimes;
+  let fuelMin = state.fuelMin;
+  let refuel = state.refuel;
+  let cars = state.cars;
+  let checkered = state.checkered;
+  let crossed = false;
 
   const endStint = (cause: StintEndCause, lapNumber: number): void => {
     if (stint === null) {
@@ -572,12 +671,12 @@ export function stepTracker(
   // 1. Break, restart or carry on along the lap.
   const last = state.last;
   let breakReason: LapExclusionReason | null = null;
-  if (last !== null) {
+  if (state.started && sessionNum !== state.sessionNum) {
+    breakReason = "session_change";
+  } else if (last !== null) {
     const dt = time - last.timeS;
     const step = dist + wrapChange(last.dist, dist) - last.dist;
-    if (sessionNum !== last.sessionNum) {
-      breakReason = "session_change";
-    } else if (dt < 0 || dt > options.maxSampleGapS) {
+    if (dt < 0 || dt > options.maxSampleGapS) {
       breakReason = "time_gap";
     } else if (Math.abs(step) > options.maxDistanceStep) {
       breakReason = "position_jump";
@@ -595,7 +694,14 @@ export function stepTracker(
     base = 0;
     best = { progress: dist, timeS: time, fuel };
     if (breakReason === "session_change") {
-      endStint("session_change", last?.lap ?? frame.Lap);
+      endStint("session_change", last?.lap ?? state.lap.lastLap);
+      lap = { ...lap, label: null };
+      stintLaps = [];
+      greenLapTimes = [];
+      fuelMin = null;
+      refuel = null;
+      cars = [];
+      checkered = null;
     }
   } else {
     wraps += wrapChange(last.dist, dist);
@@ -619,6 +725,7 @@ export function stepTracker(
         }
         const lapNumber = lap.label ?? lap.lastLap;
         const green = lap.reasons.length === 0;
+        crossed = true;
         events.push({
           type: "lap_completed",
           lap: lapNumber,
@@ -695,8 +802,6 @@ export function stepTracker(
   }
 
   // 4. Refuel: a rise above the lowest level since the last refuel.
-  let fuelMin = state.fuelMin;
-  let refuel = state.refuel;
   if (refuel === null) {
     if (fuelMin === null || fuel < fuelMin.liters) {
       fuelMin = { liters: fuel, timeS: time };
@@ -730,10 +835,14 @@ export function stepTracker(
     fuelMin = { liters: fuel, timeS: time };
   }
 
+  // 5. Checkered flag.
+  checkered = nextCheckered(checkered, frame, options, crossed);
+
   return {
     state: {
       options,
-      last: { timeS: time, dist, sessionNum, lap: frame.Lap },
+      last: { timeS: time, dist, lap: frame.Lap },
+      sessionNum,
       started: true,
       wraps,
       base,
@@ -747,7 +856,8 @@ export function stepTracker(
       fuelLiters: fuel,
       fuelMin,
       refuel,
-      cars: updateCars(state.cars, frame, options),
+      cars: updateCars(cars, frame, options),
+      checkered,
     },
     events,
   };
@@ -847,6 +957,8 @@ export type LapsLeftUnknownReason =
   | "invalid_session_laps"
   | "no_time_remaining"
   | "clock_not_started"
+  /** `SessionTimeRemain` at `UNLIMITED_TIME_S` in a session with no lap limit. */
+  | "unlimited_time"
   | "no_positions"
   | "leader_unknown"
   | "leader_not_in_frame"
@@ -854,6 +966,19 @@ export type LapsLeftUnknownReason =
   | "unknown_player_lap_time";
 
 export type LapsLeft =
+  | {
+      status: "ok";
+      /**
+       * The checkered flag shows: only the lap in progress is left, or
+       * nothing once the player has crossed the line under it. Lap-limited
+       * and timed sessions alike.
+       */
+      kind: "checkered";
+      /** 1, or 0 once finished. */
+      lapsRemaining: number;
+      finished: boolean;
+      distance: RaceDistance;
+    }
   | {
       status: "ok";
       kind: "laps";
@@ -883,17 +1008,30 @@ export type LapsLeft =
   | { status: "unknown"; reasons: LapsLeftUnknownReason[] };
 
 /**
- * Laps the player still has to start. Lap-limited sessions use
- * `SessionLapsRemainEx`. Timed sessions (32767) follow the overall leader's
- * clock: the race ends at the leader's first crossing at or after zero. The
- * leader is the car with `CarIdxPosition` 1; when its data is not in the
- * frame the result is unknown, never the player as a stand-in. Call with the
- * same frame just passed to `stepTracker`.
+ * Laps the player still has to start. Once the checkered flag shows, that is
+ * the lap in progress, or none once the player has crossed under it.
+ * Otherwise lap-limited sessions use `SessionLapsRemainEx`. Timed sessions
+ * (32767) follow the overall leader's clock: the race ends at the leader's
+ * first crossing at or after zero. The leader is the car with
+ * `CarIdxPosition` 1; when its data is not in the frame the result is
+ * unknown, never the player as a stand-in. A session with neither a lap nor
+ * a time limit (`UNLIMITED_TIME_S`) is unknown. Call with the same frame
+ * just passed to `stepTracker`.
  */
 export function lapsLeft(
   state: LapTrackerState,
   frame: TrackerFrame,
 ): LapsLeft {
+  if (state.checkered !== null) {
+    const lapsRemaining = state.checkered.finished ? 0 : 1;
+    return {
+      status: "ok",
+      kind: "checkered",
+      lapsRemaining,
+      finished: state.checkered.finished,
+      distance: { kind: "laps", lapsRemaining },
+    };
+  }
   const raw = frame.SessionLapsRemainEx;
   if (raw === undefined) {
     return { status: "unknown", reasons: ["no_session_laps"] };
@@ -917,6 +1055,9 @@ export function lapsLeft(
   }
   if (secondsRemaining < 0) {
     return { status: "unknown", reasons: ["clock_not_started"] };
+  }
+  if (secondsRemaining >= UNLIMITED_TIME_S) {
+    return { status: "unknown", reasons: ["unlimited_time"] };
   }
   const positions = frame.CarIdxPosition;
   if (positions === undefined) {
