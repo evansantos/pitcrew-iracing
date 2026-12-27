@@ -56,6 +56,9 @@ export function ReplayPlayer({ laps, units, loadLap }: ReplayPlayerProps) {
   );
   const [compareLap, setCompareLap] = useState<number | null>(null);
   const [lapPicked, setLapPicked] = useState(false);
+  const [bridgedLaps, setBridgedLaps] = useState<ReadonlySet<number>>(
+    () => new Set(),
+  );
   const primary = useLapFrames(selectedLap, loadLap);
   const compare = useLapFrames(compareLap, loadLap);
   const emptyDefault =
@@ -73,15 +76,33 @@ export function ReplayPlayer({ laps, units, loadLap }: ReplayPlayerProps) {
     }
   }, [emptyDefault, laps, selectedLap]);
 
+  // Learn bridged status from the loads the player already makes. Laps stay
+  // unmarked until they have been opened as the selected or comparison lap.
+  useEffect(() => {
+    rememberBridged(selectedLap, primary, setBridgedLaps);
+  }, [primary, selectedLap]);
+  useEffect(() => {
+    rememberBridged(compareLap, compare, setBridgedLaps);
+  }, [compare, compareLap]);
+
   if (laps.length === 0 || selectedLap === null) {
     return <p>{t("noLaps")}</p>;
   }
 
-  const lapLabel = (lap: ReplayLap) =>
-    t(lap.isValid ? "lapOption" : "lapOptionInvalid", {
+  const lapLabel = (lap: ReplayLap) => {
+    const bridged = bridgedLaps.has(lap.lap);
+    const key = lap.isValid
+      ? bridged
+        ? "lapOptionBridged"
+        : "lapOption"
+      : bridged
+        ? "lapOptionInvalidBridged"
+        : "lapOptionInvalid";
+    return t(key, {
       lap: lap.lap,
       time: formatLapTime(lap.lapTimeSeconds, locale),
     });
+  };
 
   return (
     <div className="grid gap-6">
@@ -359,6 +380,31 @@ function ComparisonPanel({
       )}
     </Panel>
   );
+}
+
+/** Records a bridged lap once its existing load has been analysed. */
+function rememberBridged(
+  lap: number | null,
+  load: LapLoad,
+  setBridgedLaps: (
+    update: (current: ReadonlySet<number>) => ReadonlySet<number>,
+  ) => void,
+) {
+  if (lap === null || load.status !== "ready" || load.frames.length === 0) {
+    return;
+  }
+  const analysis = analyzeLoadedLap(load, lap);
+  if (analysis.status !== "ok" || !analysis.lap.bridged) {
+    return;
+  }
+  setBridgedLaps((current) => {
+    if (current.has(lap)) {
+      return current;
+    }
+    const next = new Set(current);
+    next.add(lap);
+    return next;
+  });
 }
 
 function FrameReadout({
