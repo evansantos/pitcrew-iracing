@@ -248,9 +248,11 @@ function parseLapCounts(encoded: string): Map<number, number> | null {
  * a lap, and null when every chunk has an index.
  *
  * The recording key is track, session number and type, so a later event can
- * reuse the same recording and `Lap` restarts. The bound still only treats a
- * lap as recorded when a later indexed chunk reached it; no false lap row
- * from that reuse has been found (EVA-83).
+ * reuse the same recording and `Lap` restarts. Rows from the two events then
+ * mix, and the later event's early laps are dropped because those lap numbers
+ * already have rows. That waits on a stabler session id (EVA-10). The
+ * unindexed bound still only treats a lap as recorded when a later indexed
+ * chunk reached it (EVA-83).
  */
 function recordedLaps(
   prefix: string,
