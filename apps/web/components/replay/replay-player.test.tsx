@@ -456,6 +456,83 @@ describe("ReplayPlayer", () => {
     });
   });
 
+  it("loads only the selected lap, then only the compare lap, and keeps learned bridged marks", async () => {
+    const many: ReplayLap[] = [
+      { lap: 3, lapTimeSeconds: 90, isValid: true },
+      { lap: 4, lapTimeSeconds: 89.5, isValid: true },
+      { lap: 5, lapTimeSeconds: 91, isValid: true },
+      { lap: 6, lapTimeSeconds: 92, isValid: true },
+    ];
+    const three = lapLoad(3, [30, 30, 30]);
+    const loads: Record<number, LoadedLap> = {
+      3: {
+        ...three,
+        frames: three.frames.map((frame, index) =>
+          index === 40 ? { ...frame, Speed: Number.NaN } : frame,
+        ),
+      },
+      4: lapLoad(4, [30, 29.5, 30], 300),
+      5: lapLoad(5, [30, 30, 30], 500),
+      6: lapLoad(6, [30, 30, 30], 700),
+    };
+    const loadLap = vi.fn(async (lap: number) => {
+      const load = loads[lap];
+      if (load === undefined) {
+        throw new Error(`no lap ${lap}`);
+      }
+      return load;
+    });
+    renderPlayer({ laps: many, loadLap });
+    await screen.findByRole("slider");
+    expect(loadLap.mock.calls.map(([lap]) => lap)).toEqual([3]);
+    const lapSelect = screen.getByRole("combobox", { name: "Lap" });
+    await waitFor(() => {
+      expect(
+        within(lapSelect)
+          .getAllByRole("option")
+          .map((option) => option.textContent),
+      ).toEqual([
+        "Lap 3 · 1:30.000 · bridged",
+        "Lap 4 · 1:29.500",
+        "Lap 5 · 1:31.000",
+        "Lap 6 · 1:32.000",
+      ]);
+    });
+
+    fireEvent.change(screen.getByRole("combobox", { name: "Compare with" }), {
+      target: { value: "5" },
+    });
+    await waitFor(() => {
+      expect(loadLap.mock.calls.map(([lap]) => lap)).toEqual([3, 5]);
+    });
+
+    fireEvent.change(lapSelect, { target: { value: "4" } });
+    await screen.findByRole("slider");
+    await waitFor(() => {
+      expect(loadLap.mock.calls.map(([lap]) => lap)).toEqual([3, 5, 4]);
+    });
+    expect(
+      within(lapSelect)
+        .getAllByRole("option")
+        .map((option) => option.textContent),
+    ).toEqual([
+      "Lap 3 · 1:30.000 · bridged",
+      "Lap 4 · 1:29.500",
+      "Lap 5 · 1:31.000",
+      "Lap 6 · 1:32.000",
+    ]);
+    expect(
+      within(screen.getByRole("combobox", { name: "Compare with" }))
+        .getAllByRole("option")
+        .map((option) => option.textContent),
+    ).toEqual([
+      "No comparison",
+      "Lap 3 · 1:30.000 · bridged",
+      "Lap 5 · 1:31.000",
+      "Lap 6 · 1:32.000",
+    ]);
+  });
+
   it("says when the comparison lap has a bridged gap", async () => {
     const four = lapLoad(4, [30, 29.5, 30], 300);
     const loads: Record<number, LoadedLap> = {
@@ -529,8 +606,7 @@ describe("ReplayPlayer", () => {
     }));
     renderPlayer({ loadLap });
     expect(await screen.findByRole("slider")).toBeTruthy();
-    expect(loadLap).toHaveBeenCalledWith(3);
-    expect(loadLap).toHaveBeenCalledWith(4);
+    expect(loadLap.mock.calls.map(([lap]) => lap)).toEqual([3, 4]);
     expect(
       (screen.getByRole("combobox", { name: "Lap" }) as HTMLSelectElement)
         .value,

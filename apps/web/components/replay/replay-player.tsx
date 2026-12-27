@@ -61,39 +61,6 @@ export function ReplayPlayer({ laps, units, loadLap }: ReplayPlayerProps) {
   );
   const primary = useLapFrames(selectedLap, loadLap);
   const compare = useLapFrames(compareLap, loadLap);
-
-  // Bridged is known only after a lap's frames are analysed. Load each
-  // listed lap so the dropdowns can mark it before it is picked (EVA-92).
-  useEffect(() => {
-    let cancelled = false;
-    setBridgedLaps(new Set());
-    for (const lap of laps) {
-      void loadLap(lap.lap).then(
-        (loaded) => {
-          if (cancelled || loaded.frames.length === 0) {
-            return;
-          }
-          const analysis = analyzeLoadedLap(loaded, lap.lap);
-          if (analysis.status === "ok" && analysis.lap.bridged) {
-            setBridgedLaps((current) => {
-              if (current.has(lap.lap)) {
-                return current;
-              }
-              const next = new Set(current);
-              next.add(lap.lap);
-              return next;
-            });
-          }
-        },
-        () => {
-          // A failed read leaves the option unmarked.
-        },
-      );
-    }
-    return () => {
-      cancelled = true;
-    };
-  }, [laps, loadLap]);
   const emptyDefault =
     !lapPicked && primary.status === "ready" && primary.frames.length === 0;
 
@@ -108,6 +75,15 @@ export function ReplayPlayer({ laps, units, loadLap }: ReplayPlayerProps) {
       }
     }
   }, [emptyDefault, laps, selectedLap]);
+
+  // Learn bridged status from the loads the player already makes. Laps stay
+  // unmarked until they have been opened as the selected or comparison lap.
+  useEffect(() => {
+    rememberBridged(selectedLap, primary, setBridgedLaps);
+  }, [primary, selectedLap]);
+  useEffect(() => {
+    rememberBridged(compareLap, compare, setBridgedLaps);
+  }, [compare, compareLap]);
 
   if (laps.length === 0 || selectedLap === null) {
     return <p>{t("noLaps")}</p>;
@@ -404,6 +380,31 @@ function ComparisonPanel({
       )}
     </Panel>
   );
+}
+
+/** Records a bridged lap once its existing load has been analysed. */
+function rememberBridged(
+  lap: number | null,
+  load: LapLoad,
+  setBridgedLaps: (
+    update: (current: ReadonlySet<number>) => ReadonlySet<number>,
+  ) => void,
+) {
+  if (lap === null || load.status !== "ready" || load.frames.length === 0) {
+    return;
+  }
+  const analysis = analyzeLoadedLap(load, lap);
+  if (analysis.status !== "ok" || !analysis.lap.bridged) {
+    return;
+  }
+  setBridgedLaps((current) => {
+    if (current.has(lap)) {
+      return current;
+    }
+    const next = new Set(current);
+    next.add(lap);
+    return next;
+  });
 }
 
 function FrameReadout({
