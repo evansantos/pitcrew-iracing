@@ -854,6 +854,53 @@ describe("laps left", () => {
       leaderLapTimeSource: "measured",
     });
   });
+
+  it("does not record a later out lap in the leader clock", () => {
+    // Leader car 1 already has a measured 90 s lap, then pits and takes
+    // 120 s to the next line. That out lap must not enter lapTimes: the
+    // median of 90 and 120 would be 105 s.
+    const frames: TrackerFrame[] = [];
+    const push = (
+      sample: number,
+      leader: number,
+      leaderOnPit: boolean,
+      leaderLastLap: number,
+    ) => {
+      frames.push({
+        SessionTime: sample / HZ,
+        Lap: 2,
+        LapDistPct: 0.2,
+        FuelLevel: 30,
+        SessionState: SDK_STATE_RACING,
+        SessionFlags: GREEN_FLAGS,
+        SessionLapsRemainEx: 32767,
+        SessionTimeRemain: 3600 - sample / HZ,
+        OnPitRoad: false,
+        CarIdxLapDistPct: [0.2, leader],
+        CarIdxPosition: [2, 1],
+        CarIdxLastLapTime: [-1, leaderLastLap],
+        CarIdxOnPitRoad: [false, leaderOnPit],
+      });
+    };
+    const raceSamples = 90 * HZ;
+    for (let sample = 0; sample <= raceSamples * 2; sample += 1) {
+      const leader =
+        sample === raceSamples * 2 ? 0 : (sample % raceSamples) / raceSamples;
+      push(sample, leader, false, sample < raceSamples * 2 ? -1 : 90);
+    }
+    const outSamples = 120 * HZ;
+    for (let sample = 1; sample <= outSamples; sample += 1) {
+      const leader = sample === outSamples ? 0 : sample / outSamples;
+      push(
+        raceSamples * 2 + sample,
+        leader,
+        sample < outSamples / 2,
+        sample < outSamples ? 90 : 120,
+      );
+    }
+    const { state } = trackLaps(frames, { playerCarIdx: PLAYER });
+    expect(state.cars[1]?.lapTimes).toEqual([expect.closeTo(90, 9)]);
+  });
 });
 
 describe("breaks, unknowns and housekeeping", () => {

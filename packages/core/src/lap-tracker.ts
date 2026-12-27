@@ -313,9 +313,9 @@ interface CarClock {
   lastTimeS: number;
   lastCrossS: number | null;
   lapTimes: readonly number[];
-  /** True when the lap in progress started on pit road. */
+  /** True when the lap in progress has been on pit road. */
   startedOnPit: boolean;
-  /** True when the last completed lap started on pit road. */
+  /** True when the last completed lap included pit road. */
   lastLapOnPit: boolean;
 }
 
@@ -1306,8 +1306,8 @@ export function lapsLeft(
   const measured = median(leaderClock?.lapTimes ?? []);
   const sdkLast = frame.CarIdxLastLapTime?.[leaderCarIdx];
   // Before a measured racing lap, LastLapTime can still be the pace lap
-  // (SessionState was below racing) or an out lap (the leader started that
-  // lap on pit road). Using either one stretches the laps-remaining estimate.
+  // (SessionState was below racing) or an out lap (that lap included pit
+  // road). Using either one stretches the laps-remaining estimate.
   const sdkLastIsPaceOrOut =
     measured === null &&
     (state.sawNonRacing || leaderClock?.lastLapOnPit === true);
