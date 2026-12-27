@@ -23,10 +23,16 @@ import {
   applyRetention,
   BOOT_TIME_WIDTH,
   chunkFileName,
+  chunkLapCounts,
+  chunkLapIndexKey,
   compareChunkKeys,
+  emptyLapRowState,
   type FramePageQuery,
+  InvalidFrameCursorError,
   iracingSessionKey,
+  type LapRowState,
   nextChunkIndex,
+  nextLapRow,
   pageFrames,
   readRecordingLines,
   recordingPrefix,
@@ -182,24 +188,36 @@ interface TestFrame {
   payload: { Lap: number; SessionTime: number };
 }
 
-/** Writes frames as gzip NDJSON chunks of `perChunk` lines and counts reads. */
+/**
+ * Writes frames as gzip NDJSON chunks of `perChunk` lines and counts reads.
+ * `indexed` also writes each chunk's lap index, as the recorder does; a
+ * function picks which chunks get one.
+ */
 async function chunkedRecording(
-  frames: readonly TestFrame[],
+  frames: readonly unknown[],
   perChunk: number,
+  indexed: boolean | ((chunk: number) => boolean) = false,
 ) {
   const store = new MemoryObjectStore();
   const prefix = "owner/sessions/neighbours/";
   let chunks = 0;
   for (let start = 0; start < frames.length; start += perChunk) {
-    const text = frames
+    const lines = frames
       .slice(start, start + perChunk)
-      .map((frame) => `${JSON.stringify(frame)}\n`)
-      .join("");
+      .map((frame) => `${JSON.stringify(frame)}\n`);
+    const name = `${String(chunks).padStart(6, "0")}.ndjson.gz`;
     await store.put(
-      `${prefix}chunks/${String(chunks).padStart(6, "0")}.ndjson.gz`,
-      new Uint8Array(gzipSync(Buffer.from(text))),
+      `${prefix}chunks/${name}`,
+      new Uint8Array(gzipSync(Buffer.from(lines.join("")))),
       "application/gzip",
     );
+    const counts = chunkLapCounts(lines);
+    const indexKey =
+      counts === null ? null : chunkLapIndexKey(prefix, name, counts);
+    const wanted = typeof indexed === "function" ? indexed(chunks) : indexed;
+    if (wanted && indexKey !== null) {
+      await store.put(indexKey, new Uint8Array(), "application/octet-stream");
+    }
     chunks += 1;
   }
   const reads = { count: 0 };
@@ -478,6 +496,403 @@ describe("frame pages with neighbour frames", () => {
   });
 });
 
+describe("frame pages that split near the lap's edges", () => {
+  async function pagesOf(
+    store: MemoryObjectStore,
+    prefix: string,
+    query: Omit<FramePageQuery, "cursor" | "limit">,
+    limit: number,
+  ): Promise<number[]> {
+    const seen: number[] = [];
+    let cursor: string | null = null;
+    for (let page = 0; page < 50; page += 1) {
+      const result = await pageFrames(store, prefix, {
+        ...query,
+        limit,
+        cursor,
+      });
+      seen.push(
+        ...(result.frames as TestFrame[]).map(
+          (frame) => frame.payload.SessionTime,
+        ),
+      );
+      cursor = result.nextCursor;
+      if (cursor === null) {
+        return seen;
+      }
+    }
+    throw new Error("paging did not end");
+  }
+
+  it("keeps the downsampling phase when a page fills on a late previous-lap frame", async () => {
+    const late = {
+      type: "relay.raw_frame",
+      payload: { Lap: 1, SessionTime: 102.5 },
+    };
+    const { store, prefix } = await chunkedRecording(
+      [
+        ...lapFrames(1, 10, 0),
+        ...lapFrames(2, 3, 100),
+        late,
+        ...lapFrames(2, 7, 103),
+        ...lapFrames(3, 10, 200),
+      ],
+      4,
+    );
+    const query = { fromLap: 2, toLap: 2, neighbourFrames: 3, every: 2 };
+    const whole = await pagesOf(store, prefix, query, 5000);
+    expect(whole).toEqual([
+      7, 8, 9, 100, 102, 102.5, 104, 106, 108, 200, 201, 202,
+    ]);
+    // Five frames fill the first page just before the late frame, while the
+    // lap's sample count is odd.
+    expect(await pagesOf(store, prefix, query, 5)).toEqual(whole);
+  });
+
+  it("counts the next lap's frames across pages", async () => {
+    const late = {
+      type: "relay.raw_frame",
+      payload: { Lap: 2, SessionTime: 103.5 },
+    };
+    const { store, prefix } = await chunkedRecording(
+      [
+        ...lapFrames(1, 5, 0),
+        ...lapFrames(2, 4, 100),
+        ...lapFrames(3, 1, 200),
+        late,
+        ...lapFrames(3, 9, 201),
+      ],
+      3,
+    );
+    const query = { fromLap: 2, toLap: 2, neighbourFrames: 3, every: 1 };
+    const whole = await pagesOf(store, prefix, query, 5000);
+    expect(whole).toEqual([2, 3, 4, 100, 101, 102, 103, 200, 103.5, 201, 202]);
+    // The first page fills on the late lap 2 frame, after one lap 3 frame.
+    expect(await pagesOf(store, prefix, query, 8)).toEqual(whole);
+  });
+});
+
+describe("chunk lap index", () => {
+  const recording = [
+    ...lapFrames(1, 100, 0),
+    ...lapFrames(2, 60, 100),
+    ...lapFrames(3, 100, 160),
+    ...lapFrames(4, 100, 260),
+    ...lapFrames(5, 100, 360),
+  ];
+  const lapQuery = (lap: number, neighbourFrames: number) => ({
+    fromLap: lap,
+    toLap: lap,
+    neighbourFrames,
+    every: 1,
+    limit: 5000,
+    cursor: null,
+  });
+
+  it("reads only the chunks that hold the lap and its neighbour frames", async () => {
+    const plain = await chunkedRecording(recording, 10);
+    const indexed = await chunkedRecording(recording, 10, true);
+    const before = await pageFrames(plain.store, plain.prefix, lapQuery(4, 5));
+    const after = await pageFrames(
+      indexed.store,
+      indexed.prefix,
+      lapQuery(4, 5),
+    );
+    expect(after).toEqual(before);
+    expect(times(after.frames, 3)).toEqual([255, 256, 257, 258, 259]);
+    expect(times(after.frames, 4)).toHaveLength(100);
+    expect(times(after.frames, 5)).toEqual([360, 361, 362, 363, 364]);
+    // Without the index every chunk from the start is read: 0 to 36.
+    expect(plain.reads.count).toBe(37);
+    // Chunk 25 holds frames 250 to 259 (lap 3's last five), 26 to 35 hold
+    // lap 4, and 36 holds lap 5's first five.
+    expect(indexed.reads.count).toBe(12);
+  });
+
+  it("keeps every chunk the previous lap's tail spans", async () => {
+    const indexed = await chunkedRecording(recording, 10, true);
+    const page = await pageFrames(
+      indexed.store,
+      indexed.prefix,
+      lapQuery(4, 15),
+    );
+    expect(times(page.frames, 3)).toEqual(
+      Array.from({ length: 15 }, (_, index) => 245 + index),
+    );
+    expect(times(page.frames, 5)).toHaveLength(15);
+    // Chunks 24 to 37: lap 3's last 15 start in chunk 24, lap 5's first 15
+    // end in chunk 37.
+    expect(indexed.reads.count).toBe(14);
+  });
+
+  it("skips no chunk the reader needs, with late frames and chunks without an index", async () => {
+    const lateOne = {
+      type: "relay.raw_frame",
+      payload: { Lap: 1, SessionTime: 100.5 },
+    };
+    const lateTwo = {
+      type: "relay.raw_frame",
+      payload: { Lap: 2, SessionTime: 160.5 },
+    };
+    const info = { type: "session.info", payload: { track: { id: 1 } } };
+    const frames = [
+      info,
+      ...lapFrames(1, 30, 0),
+      ...lapFrames(2, 3, 100),
+      lateOne,
+      ...lapFrames(2, 27, 103),
+      info,
+      ...lapFrames(3, 2, 160),
+      lateTwo,
+      ...lapFrames(3, 40, 162),
+      ...lapFrames(4, 30, 260),
+    ];
+    const plain = await chunkedRecording(frames, 4);
+    const everyChunk = await chunkedRecording(frames, 4, true);
+    const someChunks = await chunkedRecording(
+      frames,
+      4,
+      (chunk) => chunk % 3 !== 1,
+    );
+    const queries: Array<Omit<FramePageQuery, "cursor" | "limit">> = [];
+    for (const lap of [0, 1, 2, 3, 4, 5]) {
+      for (const neighbourFrames of [undefined, 0, 1, 3, 10, 200]) {
+        for (const every of [1, 3]) {
+          queries.push({ fromLap: lap, toLap: lap, neighbourFrames, every });
+        }
+      }
+      queries.push({ fromLap: lap, every: 1 });
+      queries.push({ toLap: lap, every: 2 });
+      queries.push({
+        fromLap: lap,
+        toLap: lap + 1,
+        neighbourFrames: 2,
+        every: 1,
+      });
+    }
+    for (const query of queries) {
+      for (const limit of [5000, 7, 2]) {
+        const expected = await allPages(plain.store, plain.prefix, {
+          ...query,
+          limit,
+        });
+        for (const recordingWithIndex of [everyChunk, someChunks]) {
+          const pages = await allPages(
+            recordingWithIndex.store,
+            recordingWithIndex.prefix,
+            { ...query, limit },
+          );
+          expect(pages, JSON.stringify({ query, limit })).toEqual(expected);
+        }
+      }
+    }
+    expect(everyChunk.reads.count).toBeLessThan(plain.reads.count);
+  });
+
+  it("counts frames per lap and refuses lines it cannot index", () => {
+    const line = (payload: unknown) =>
+      `${JSON.stringify({ type: "relay.raw_frame", payload })}\n`;
+    expect(
+      chunkLapCounts([
+        line({ Lap: 3 }),
+        line({ Lap: 4 }),
+        line({ Lap: 3 }),
+        `${JSON.stringify({ type: "session.info", payload: {} })}\n`,
+      ]),
+    ).toEqual(
+      new Map([
+        [3, 2],
+        [4, 1],
+      ]),
+    );
+    expect(chunkLapCounts([line({ SessionTime: 1 })])).toEqual(new Map());
+    for (const bad of [-1, 1.5, "2", null]) {
+      expect(chunkLapCounts([line({ Lap: 1 }), line({ Lap: bad })])).toBeNull();
+    }
+    expect(
+      chunkLapIndexKey(
+        "owner/sessions/s/",
+        "000001.ndjson.gz",
+        new Map([
+          [4, 1],
+          [3, 2],
+        ]),
+      ),
+    ).toBe("owner/sessions/s/chunk-laps/000001.ndjson.gz/3x2_4x1");
+    expect(chunkLapIndexKey("p/", "000001.ndjson.gz", new Map())).toBe(
+      "p/chunk-laps/000001.ndjson.gz/none",
+    );
+  });
+
+  it("writes each chunk's lap index beside the chunk", async () => {
+    const store = new MemoryObjectStore();
+    const prefix = recordingPrefix("owner", "indexed");
+    // Frames before session.info never touch the database.
+    const recorder = new SessionRecorder(
+      undefined as unknown as AppDatabase,
+      store,
+      silentLog,
+      1024 * 1024,
+      1024 * 1024,
+      () => new Date("2026-06-01T12:00:00.000Z"),
+      greenBoot,
+    );
+    recorder.accept(ingested("owner", "rig", rawFrame("indexed", 1, 3, 90)));
+    recorder.accept(ingested("owner", "rig", rawFrame("indexed", 2, 4, 90)));
+    recorder.accept(ingested("owner", "rig", rawFrame("indexed", 3, 4, 90)));
+    await recorder.flushAll();
+    expect(await store.list(`${prefix}chunk-laps/`)).toEqual([
+      `${prefix}chunk-laps/${chunkFileName(0, greenBoot)}/3x1_4x2`,
+    ]);
+    // Older readers list only chunks/, so the index never shows up there.
+    expect(await store.list(`${prefix}chunks/`)).toEqual([
+      `${prefix}chunks/${chunkFileName(0, greenBoot)}`,
+    ]);
+  });
+});
+
+/** Runs `[Lap, LapLastLapTime]` steps through nextLapRow and lists the rows. */
+function lapRowsFor(
+  steps: ReadonlyArray<readonly [number | undefined, number]>,
+  start: LapRowState = emptyLapRowState(),
+): { rows: Array<[number, number]>; state: LapRowState } {
+  let state = start;
+  const rows: Array<[number, number]> = [];
+  for (const [lap, time] of steps) {
+    const next = nextLapRow(state, { Lap: lap, LapLastLapTime: time });
+    state = next.state;
+    if (next.row !== null) {
+      rows.push([next.row.lapNumber, next.row.lapTimeSeconds]);
+    }
+  }
+  return { rows, state };
+}
+
+describe("lap rows", () => {
+  it("writes row N only once Lap turns N inside the recording", () => {
+    const { rows, state } = lapRowsFor([
+      [5, 88.1],
+      [5, 88.1],
+      [undefined, 88.1],
+      [6, -1],
+      [6, 87.2],
+      [5, 88.1],
+      [6, 87.2],
+      [7, 86.3],
+    ]);
+    expect(rows).toEqual([
+      [6, 87.2],
+      [7, 86.3],
+    ]);
+    expect(state.highestLap).toBe(7);
+    expect(state.lastRowLap).toBe(7);
+  });
+
+  it("writes no row for a lap with no frames when Lap jumps", () => {
+    // The relay misses laps 6 and 7. Lap 8's first frame carries lap 7's
+    // time, but the recording holds no lap 7 frames.
+    const { rows } = lapRowsFor([
+      [5, 88.1],
+      [8, 85.4],
+      [8, 85.4],
+      [9, 84.6],
+    ]);
+    expect(rows).toEqual([[9, 84.6]]);
+  });
+
+  it("writes no row after a jump even when the earlier turn had no time yet", () => {
+    const { rows } = lapRowsFor([
+      [5, 88.1],
+      [6, 0],
+      [8, 85.4],
+      [9, 84.6],
+    ]);
+    expect(rows).toEqual([[9, 84.6]]);
+  });
+
+  it("keeps a row waiting for its time across a reopen", () => {
+    // The reopened buffer knows the chunks hold laps 5 and 6, and no row yet.
+    const reopened: LapRowState = {
+      highestLap: 6,
+      lastRowLap: null,
+      recordedLaps: new Set([5, 6]),
+      lapsUnknown: false,
+    };
+    expect(
+      lapRowsFor(
+        [
+          [6, 0],
+          [6, 88.2],
+          [7, 87.5],
+        ],
+        reopened,
+      ).rows,
+    ).toEqual([
+      [6, 88.2],
+      [7, 87.5],
+    ]);
+  });
+
+  it("does not write a row again after a reopen", () => {
+    const reopened: LapRowState = {
+      highestLap: 6,
+      lastRowLap: 6,
+      recordedLaps: new Set([5, 6]),
+      lapsUnknown: false,
+    };
+    expect(
+      lapRowsFor(
+        [
+          [6, 88.2],
+          [7, 87.5],
+        ],
+        reopened,
+      ).rows,
+    ).toEqual([[7, 87.5]]);
+  });
+
+  it("keeps the old rule for laps a chunk without an index may hold", () => {
+    const reopened: LapRowState = {
+      highestLap: null,
+      lastRowLap: 5,
+      recordedLaps: new Set(),
+      lapsUnknown: true,
+    };
+    expect(
+      lapRowsFor(
+        [
+          [5, 89.4],
+          [6, 88.2],
+        ],
+        reopened,
+      ).rows,
+    ).toEqual([[6, 88.2]]);
+  });
+
+  it("writes no row for a late frame of an earlier lap", () => {
+    const { rows } = lapRowsFor([
+      [4, 90.1],
+      [5, 0],
+      [6, 0],
+      [5, 89.4],
+      [7, 87.5],
+    ]);
+    expect(rows).toEqual([[7, 87.5]]);
+  });
+
+  it("starts a session-start recording at lap 0 and writes lap 1's row", () => {
+    const first = nextLapRow(emptyLapRowState(), {
+      Lap: 0,
+      LapLastLapTime: -1,
+    });
+    expect(first.row).toBeNull();
+    expect(first.state.highestLap).toBe(0);
+    expect(
+      nextLapRow(first.state, { Lap: 1, LapLastLapTime: 95.2 }).row,
+    ).toEqual({ lapNumber: 1, lapTimeSeconds: 95.2 });
+  });
+});
+
 const blueBoot = { startedAtMs: 1_000, id: "blueblueblueblue" };
 const greenBoot = { startedAtMs: 2_000, id: "greengreengreen" };
 
@@ -667,12 +1082,28 @@ describe("frames cursor across a deploy", () => {
     expect(page.nextCursor).not.toBeNull();
     expect(page.nextCursor).not.toContain("owner");
     expect(page.nextCursor).toMatch(/^[A-Za-z0-9_-]+$/);
-    const broken = await pageFrames(store, prefix, {
+    for (const cursor of [
+      "not a cursor",
+      Buffer.from("secrets.txt:3", "utf8").toString("base64url"),
+      "9:0",
+    ]) {
+      await expect(
+        pageFrames(store, prefix, { every: 1, limit: 1, cursor }),
+      ).rejects.toBeInstanceOf(InvalidFrameCursorError);
+    }
+  });
+
+  it("ends with an empty last page when the cursor's chunk sorts after every chunk", async () => {
+    const store = new MemoryObjectStore();
+    await putChunk(store, prefix, chunkFileName(0, blueBoot), ["b0"]);
+    const page = await pageFrames(store, prefix, {
       every: 1,
       limit: 1,
-      cursor: "not a cursor",
+      cursor: Buffer.from(`${chunkFileName(5, greenBoot)}:0`, "utf8").toString(
+        "base64url",
+      ),
     });
-    expect(broken).toEqual({ frames: [], nextCursor: null });
+    expect(page).toEqual({ frames: [], nextCursor: null });
   });
 });
 
@@ -704,7 +1135,10 @@ describe("session recordings", () => {
     const first = infoMessage(session.id, 0, 1);
     await recorder.accept(ingested(owner.id, device.id, first));
     await recorder.accept(
-      ingested(owner.id, device.id, rawFrame(session.id, 1, 1, 118.4)),
+      ingested(owner.id, device.id, rawFrame(session.id, 1, 1, -1)),
+    );
+    await recorder.accept(
+      ingested(owner.id, device.id, rawFrame(session.id, 2, 2, 118.4)),
     );
     await recorder.settled();
     await recorder.flush(owner.id, session.id);
@@ -976,6 +1410,290 @@ describe("session recordings", () => {
     ).frames.map((frame) => frame.payload.Lap);
     expect(laps).toEqual([1, 2, 2, 2, 3]);
     await app.close();
+  });
+
+  it("answers 400 to a frames cursor it cannot read", async () => {
+    const owner = await createUser(database.db, "clerk_frames_cursor");
+    const device = await createRelayDevice(database.db, owner.id, "rig");
+    const session = await createSession(database.db, {
+      ownerUserId: owner.id,
+      relayDeviceId: device.id,
+      trackName: "Spa",
+      carName: "GT3",
+      sessionType: "race",
+      startedAt: new Date("2026-06-01T12:00:00.000Z"),
+      recordingObjectKey: null,
+    });
+    const store = new MemoryObjectStore();
+    const recorder = new SessionRecorder(database.db, store, silentLog, 32);
+    await recorder.accept(
+      ingested(owner.id, device.id, infoMessage(session.id, 0, 4)),
+    );
+    for (let seq = 1; seq <= 4; seq += 1) {
+      await recorder.accept(
+        ingested(owner.id, device.id, rawFrame(session.id, seq, 1, -1)),
+      );
+    }
+    await recorder.settled();
+    await recorder.flush(owner.id, session.id);
+    const app = await buildServer(
+      loadConfig({ NODE_ENV: "test", DATABASE_URL: database.databaseUrl }),
+      { database: database.db, verifier, objectStore: store },
+    );
+    const headers = { authorization: "Bearer user.clerk_frames_cursor" };
+    const first = await app.inject({
+      method: "GET",
+      url: `/api/sessions/${session.id}/frames?limit=1`,
+      headers,
+    });
+    expect(first.statusCode).toBe(200);
+    const cursor = (first.json() as { nextCursor: string | null }).nextCursor;
+    expect(cursor).not.toBeNull();
+    const next = await app.inject({
+      method: "GET",
+      url: `/api/sessions/${session.id}/frames?limit=1&cursor=${cursor}`,
+      headers,
+    });
+    expect(next.statusCode).toBe(200);
+    for (const bad of [
+      "not-a-cursor",
+      Buffer.from("../secrets:1", "utf8").toString("base64url"),
+      "99:0",
+    ]) {
+      const refused = await app.inject({
+        method: "GET",
+        url: `/api/sessions/${session.id}/frames?cursor=${encodeURIComponent(bad)}`,
+        headers,
+      });
+      expect(refused.statusCode).toBe(400);
+      expect(refused.json()).toMatchObject({ error: "invalid_cursor" });
+      expect(typeof refused.json().requestId).toBe("string");
+    }
+    await app.close();
+  });
+
+  it("writes no lap row for the lap before a recording that starts mid-session", async () => {
+    const owner = await createUser(database.db, "clerk_mid_session");
+    const device = await createRelayDevice(database.db, owner.id, "rig");
+    const session = await createSession(database.db, {
+      ownerUserId: owner.id,
+      relayDeviceId: device.id,
+      trackName: "Spa",
+      carName: "GT3",
+      sessionType: "race",
+      startedAt: new Date("2026-06-01T12:00:00.000Z"),
+      recordingObjectKey: null,
+    });
+    const store = new MemoryObjectStore();
+    const errors: unknown[] = [];
+    const log = {
+      error(payload: unknown) {
+        errors.push(payload);
+      },
+      info() {},
+      warn() {},
+    } as unknown as FastifyBaseLogger;
+    const recorder = new SessionRecorder(database.db, store, log, 32);
+    await recorder.accept(
+      ingested(owner.id, device.id, infoMessage(session.id, 0, 4)),
+    );
+    // The relay connects during lap 5. Its frames already carry lap 4's time.
+    let seq = 1;
+    for (const [lap, lastLap] of [
+      [5, 88.1],
+      [5, 88.1],
+      [6, 87.2],
+      [5, 88.1],
+      [6, 87.2],
+      [7, 86.3],
+    ] as const) {
+      await recorder.accept(
+        ingested(owner.id, device.id, rawFrame(session.id, seq, lap, lastLap)),
+      );
+      seq += 1;
+    }
+    await recorder.settled();
+    const laps = await listLapsForOwner(database.db, owner.id, session.id);
+    expect(
+      laps
+        .map((lap) => [lap.lapNumber, lap.lapTimeSeconds])
+        .sort((a, b) => (a[0] ?? 0) - (b[0] ?? 0)),
+    ).toEqual([
+      [6, 87.2],
+      [7, 86.3],
+    ]);
+
+    // The relay drops and comes back on the same iRacing session. The new
+    // buffer starts from the chunks' lap index, so lap 7 is not written again
+    // and lap 8 is.
+    recorder.release(owner.id, session.id);
+    await recorder.settled();
+    const prefix = recordingPrefix(owner.id, session.id);
+    const chunks = await store.list(`${prefix}chunks/`);
+    const index = await store.list(`${prefix}chunk-laps/`);
+    expect(index).toHaveLength(chunks.length);
+    const again = new SessionRecorder(database.db, store, log, 32);
+    await again.accept(
+      ingested(owner.id, device.id, infoMessage(session.id, seq, 4)),
+    );
+    for (const [lap, lastLap] of [
+      [7, 86.3],
+      [8, 85.4],
+    ] as const) {
+      seq += 1;
+      await again.accept(
+        ingested(owner.id, device.id, rawFrame(session.id, seq, lap, lastLap)),
+      );
+    }
+    await again.settled();
+    const after = await listLapsForOwner(database.db, owner.id, session.id);
+    expect(after.map((lap) => lap.lapNumber).sort()).toEqual([6, 7, 8]);
+    expect(errors).toEqual([]);
+  });
+
+  /**
+   * One relay connection on a fresh recorder. Each step is `[Lap,
+   * LapLastLapTime]`. The socket is released afterwards, which flushes the
+   * open chunk, so the next call reopens the buffer from the store.
+   */
+  async function connectAndDrive(
+    store: MemoryObjectStore,
+    ownerId: string,
+    deviceId: string,
+    sessionId: string,
+    seq: number,
+    steps: ReadonlyArray<readonly [number, number]>,
+    log: FastifyBaseLogger = silentLog,
+  ): Promise<number> {
+    const recorder = new SessionRecorder(database.db, store, log, 1024 * 1024);
+    await recorder.accept(
+      ingested(ownerId, deviceId, infoMessage(sessionId, seq, 4)),
+    );
+    let next = seq;
+    for (const [lap, time] of steps) {
+      next += 1;
+      await recorder.accept(
+        ingested(ownerId, deviceId, rawFrame(sessionId, next, lap, time)),
+      );
+    }
+    recorder.release(ownerId, sessionId);
+    await recorder.settled();
+    return next + 1;
+  }
+
+  async function lapRowsOf(
+    ownerId: string,
+    sessionId: string,
+  ): Promise<Array<[number, number]>> {
+    const laps = await listLapsForOwner(database.db, ownerId, sessionId);
+    return laps
+      .map((lap): [number, number] => [lap.lapNumber, lap.lapTimeSeconds])
+      .sort((a, b) => a[0] - b[0]);
+  }
+
+  async function recordingFor(name: string) {
+    const owner = await createUser(database.db, name);
+    const device = await createRelayDevice(database.db, owner.id, "rig");
+    const session = await createSession(database.db, {
+      ownerUserId: owner.id,
+      relayDeviceId: device.id,
+      trackName: "Spa",
+      carName: "GT3",
+      sessionType: "race",
+      startedAt: new Date("2026-06-01T12:00:00.000Z"),
+      recordingObjectKey: null,
+    });
+    return { owner, device, session };
+  }
+
+  it("writes no row for a lap the relay missed while it was away", async () => {
+    const { owner, device, session } = await recordingFor("clerk_skip_lap");
+    const store = new MemoryObjectStore();
+    let seq = await connectAndDrive(store, owner.id, device.id, session.id, 0, [
+      [4, 90.1],
+      [5, 89.4],
+    ]);
+    expect(await lapRowsOf(owner.id, session.id)).toEqual([[5, 89.4]]);
+    // Laps 6 and 7 go by with no relay. The first resumed frame already
+    // carries lap 7's time, but the recording has no lap 7 frames.
+    seq = await connectAndDrive(store, owner.id, device.id, session.id, seq, [
+      [8, 87.7],
+      [8, 87.7],
+      [9, 86.9],
+    ]);
+    expect(await lapRowsOf(owner.id, session.id)).toEqual([
+      [5, 89.4],
+      [9, 86.9],
+    ]);
+  });
+
+  it("writes a lap row whose time comes in after a flush and a reopen", async () => {
+    const { owner, device, session } = await recordingFor("clerk_late_time");
+    const store = new MemoryObjectStore();
+    // Lap turns 6 but iRacing has not filled in lap 5's time yet. The relay
+    // drops right there, so the flushed chunk already holds a lap 6 frame.
+    let seq = await connectAndDrive(store, owner.id, device.id, session.id, 0, [
+      [5, 90.1],
+      [6, 0],
+    ]);
+    expect(await lapRowsOf(owner.id, session.id)).toEqual([]);
+    seq = await connectAndDrive(store, owner.id, device.id, session.id, seq, [
+      [6, 0],
+      [6, 88.2],
+      [7, 87.5],
+    ]);
+    expect(await lapRowsOf(owner.id, session.id)).toEqual([
+      [6, 88.2],
+      [7, 87.5],
+    ]);
+  });
+
+  it("writes a lap row once when a chunk has no lap index", async () => {
+    const { owner, device, session } = await recordingFor("clerk_no_index");
+    const store = new MemoryObjectStore();
+    const errors: unknown[] = [];
+    const log = {
+      error(payload: unknown) {
+        errors.push(payload);
+      },
+      info() {},
+      warn() {},
+    } as unknown as FastifyBaseLogger;
+    let seq = await connectAndDrive(
+      store,
+      owner.id,
+      device.id,
+      session.id,
+      0,
+      [
+        [5, 90.1],
+        [6, 88.2],
+      ],
+      log,
+    );
+    // The index object never made it, so the reopened buffer cannot tell
+    // which laps the chunk holds.
+    const prefix = recordingPrefix(owner.id, session.id);
+    for (const key of await store.list(`${prefix}chunk-laps/`)) {
+      await store.delete(key);
+    }
+    seq = await connectAndDrive(
+      store,
+      owner.id,
+      device.id,
+      session.id,
+      seq,
+      [
+        [6, 88.2],
+        [7, 87.5],
+      ],
+      log,
+    );
+    expect(await lapRowsOf(owner.id, session.id)).toEqual([
+      [6, 88.2],
+      [7, 87.5],
+    ]);
+    expect(errors).toEqual([]);
   });
 
   it("pages and downsamples without reading every later chunk", async () => {

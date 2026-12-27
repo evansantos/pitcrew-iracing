@@ -29,7 +29,7 @@ import type {
 } from "./db/schema.js";
 import type { LiveGrant } from "./live.js";
 import type { ObjectStore } from "./object-store.js";
-import { pageFrames } from "./recording.js";
+import { InvalidFrameCursorError, pageFrames } from "./recording.js";
 import { SHARE_LIMITS } from "./share-limits.js";
 
 export interface ApiRateLimit {
@@ -316,7 +316,7 @@ export async function registerApi(
             }),
           },
         },
-        async (request) => {
+        async (request, reply) => {
           const ownerUserId = requireUser(request).id;
           const session = await getSessionForOwner(
             deps.db,
@@ -332,19 +332,31 @@ export async function registerApi(
           if (!session.recordingObjectKey.startsWith(`${ownerUserId}/`)) {
             throw httpError(404);
           }
-          const page = await pageFrames(
-            deps.objectStore,
-            session.recordingObjectKey,
-            {
-              fromLap: request.query.fromLap,
-              toLap: request.query.toLap,
-              neighbourFrames: request.query.neighbourFrames,
-              every: request.query.every,
-              limit: request.query.limit,
-              cursor: request.query.cursor ?? null,
-            },
-          );
-          return page;
+          try {
+            return await pageFrames(
+              deps.objectStore,
+              session.recordingObjectKey,
+              {
+                fromLap: request.query.fromLap,
+                toLap: request.query.toLap,
+                neighbourFrames: request.query.neighbourFrames,
+                every: request.query.every,
+                limit: request.query.limit,
+                cursor: request.query.cursor ?? null,
+              },
+            );
+          } catch (error) {
+            // A cursor this server never issued, or one from another query.
+            // Clients only send back the last page's cursor, so this is a
+            // client bug, not the end of the recording (EVA-71).
+            if (error instanceof InvalidFrameCursorError) {
+              request.log.info("invalid frames cursor");
+              return reply
+                .code(400)
+                .send({ error: "invalid_cursor", requestId: request.id });
+            }
+            throw error;
+          }
         },
       );
 

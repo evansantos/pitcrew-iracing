@@ -19,6 +19,7 @@ import {
   getSessionForOwner,
   getShareLinkForOwner,
   hashShareCode,
+  lastLapNumberForOwner,
   listIncidentsForOwner,
   listLapsForOwner,
   listPitStopsForOwner,
@@ -27,6 +28,7 @@ import {
   listShareLinksForOwner,
   listStintsForOwner,
   normalizeShareCode,
+  recordLapOnce,
   revokeShareLinkForOwner,
   SHARE_CODE,
 } from "./records.js";
@@ -462,6 +464,47 @@ describe("owner-scoped records", () => {
         endedOnLap: 4,
       }),
     ).rejects.toThrow();
+  });
+
+  it("keeps the first recorded row for a lap and reports the last lap", async () => {
+    const owner = await createUser(database, "clerk_lap_once");
+    const other = await createUser(database, "clerk_lap_once_other");
+    const session = await createSession(database, {
+      ownerUserId: owner.id,
+      relayDeviceId: null,
+      trackName: "Spa",
+      carName: "GT3",
+      sessionType: "race",
+      startedAt: new Date("2026-06-05T12:00:00.000Z"),
+      recordingObjectKey: null,
+    });
+    expect(await lastLapNumberForOwner(database, owner.id, session.id)).toBe(
+      null,
+    );
+    const input = {
+      ownerUserId: owner.id,
+      sessionId: session.id,
+      lapNumber: 6,
+      lapTimeSeconds: 88.2,
+      fuelUsedLiters: null,
+    };
+    expect(await recordLapOnce(database, input)).not.toBeNull();
+    expect(
+      await recordLapOnce(database, { ...input, lapTimeSeconds: 99 }),
+    ).toBeNull();
+    await recordLapOnce(database, { ...input, lapNumber: 4 });
+    const rows = await listLapsForOwner(database, owner.id, session.id);
+    expect(rows.map((lap) => [lap.lapNumber, lap.lapTimeSeconds])).toEqual([
+      [4, 88.2],
+      [6, 88.2],
+    ]);
+    expect(await lastLapNumberForOwner(database, owner.id, session.id)).toBe(6);
+    expect(await lastLapNumberForOwner(database, other.id, session.id)).toBe(
+      null,
+    );
+    await expect(
+      recordLapOnce(database, { ...input, ownerUserId: other.id }),
+    ).rejects.toThrow(/session not found/);
   });
 
   it("clears only the relay device when that device is deleted", async () => {
