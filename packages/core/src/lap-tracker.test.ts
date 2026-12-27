@@ -1,0 +1,1005 @@
+import { describe, expect, it } from "vitest";
+import { planFuel } from "./fuel-strategy.js";
+import {
+  CAUTION_FLAGS,
+  fuelUseRate,
+  initialTrackerState,
+  type LapCompletedEvent,
+  type LapTrackerOptions,
+  lapsLeft,
+  median,
+  playerLapTimeS,
+  type RefuelEvent,
+  type StintEndedEvent,
+  type StintStartedEvent,
+  stepTracker,
+  stintFuelPerLap,
+  TRACK_SURFACE,
+  type TrackerEvent,
+  type TrackerFrame,
+  trackLaps,
+} from "./lap-tracker.js";
+
+// Synthetic frames only: there is no real GT3 capture yet. Every expected
+// number is worked out by hand in the comment above it. The builder moves
+// lap distance and fuel linearly inside each lap, and lap times are whole
+// multiples of the sample period, so a sample lands exactly on every line
+// and the interpolated lap time and fuel at the line are exact.
+
+const HZ = 10;
+/** Green flag plus the start-go light bit, which makes the int32 negative. */
+const GREEN_FLAGS = 0x0004 | 0x80000000 | 0;
+
+type At = (frac: number) => Partial<TrackerFrame>;
+type Extra = (sample: number) => Partial<TrackerFrame>;
+
+class Drive {
+  readonly frames: TrackerFrame[] = [];
+  private sample = 0;
+  private lap: number;
+  private frac: number;
+  private fuel: number;
+
+  constructor(
+    start: { lap: number; dist: number; fuel: number; at?: At },
+    private readonly extra: Extra = () => ({}),
+    private readonly noise: (sample: number) => number = () => 0,
+  ) {
+    this.lap = start.lap;
+    this.frac = start.dist;
+    this.fuel = start.fuel;
+    this.emit(start.at?.(this.frac) ?? {});
+  }
+
+  private emit(fields: Partial<TrackerFrame>): void {
+    const timeS = this.sample / HZ;
+    this.frames.push({
+      SessionTime: timeS,
+      Lap: this.lap,
+      LapDistPct: this.frac,
+      FuelLevel: this.fuel + this.noise(this.sample),
+      SessionNum: 2,
+      SessionFlags: GREEN_FLAGS,
+      SessionTimeRemain: 3600 - timeS,
+      SessionLapsRemainEx: 32767,
+      OnPitRoad: false,
+      PlayerCarInPitStall: false,
+      PlayerTrackSurface: TRACK_SURFACE.ON_TRACK,
+      ...this.extra(this.sample),
+      ...fields,
+    });
+  }
+
+  /** Move to `toFrac` (1 is the line) at a pace of `lapTimeS` and `lapFuelL` per lap. */
+  drive(toFrac: number, lapTimeS: number, lapFuelL: number, at?: At): this {
+    const perLap = Math.round(lapTimeS * HZ);
+    const steps = Math.round((toFrac - this.frac) * perLap);
+    const frac0 = this.frac;
+    const fuel0 = this.fuel;
+    for (let j = 1; j <= steps; j += 1) {
+      this.sample += 1;
+      const frac = j === steps ? toFrac : frac0 + j / perLap;
+      this.fuel = fuel0 - (lapFuelL * j) / perLap;
+      const fields = at?.(frac) ?? {};
+      if (frac >= 1) {
+        this.lap += 1;
+        this.frac = 0;
+      } else {
+        this.frac = frac;
+      }
+      this.emit(fields);
+    }
+    return this;
+  }
+
+  lap_(lapTimeS: number, lapFuelL: number, at?: At): this {
+    return this.drive(1, lapTimeS, lapFuelL, at);
+  }
+
+  /** Stand still for `seconds`, adding `addL` liters evenly. */
+  stop(seconds: number, addL: number, at?: At): this {
+    const steps = Math.round(seconds * HZ);
+    const fuel0 = this.fuel;
+    for (let j = 1; j <= steps; j += 1) {
+      this.sample += 1;
+      this.fuel = fuel0 + (addL * j) / steps;
+      this.emit(at?.(this.frac) ?? {});
+    }
+    return this;
+  }
+
+  /** The next sample's fuel level is this many liters higher (a reset). */
+  jumpFuel(liters: number): this {
+    this.fuel += liters;
+    return this;
+  }
+
+  /** The next sample is at this lap distance (a reset or tow). */
+  teleport(dist: number): this {
+    this.frac = dist;
+    return this;
+  }
+}
+
+function laps(events: readonly TrackerEvent[]): LapCompletedEvent[] {
+  return events.filter(
+    (event): event is LapCompletedEvent => event.type === "lap_completed",
+  );
+}
+
+function ofType<T extends TrackerEvent["type"]>(
+  events: readonly TrackerEvent[],
+  type: T,
+): (TrackerEvent & { type: T })[] {
+  return events.filter(
+    (event): event is TrackerEvent & { type: T } => event.type === type,
+  );
+}
+
+function summary(lap: LapCompletedEvent): unknown {
+  return {
+    lap: lap.lap,
+    classification: lap.classification,
+    reasons: lap.reasons,
+  };
+}
+
+const PLAYER = 0;
+
+describe("five-lap green stint at 2.4 L/lap", () => {
+  // Join at half distance of lap 1 with 60 L. Laps 1..7 take 90 s and 2.4 L.
+  // Lap 1 is only half seen: 60 - 1.2 = 58.8 L at its finish line.
+  // Laps 2..6 are green: 58.8 -> 46.8 L, 12 L over 5 laps, 2.4 L/lap by hand.
+  // The drive stops 0.1 into lap 7, so lap 7 never finishes.
+  const drive = new Drive({ lap: 1, dist: 0.5, fuel: 60 });
+  drive.lap_(90, 2.4);
+  for (let i = 0; i < 5; i += 1) {
+    drive.lap_(90, 2.4);
+  }
+  drive.drive(0.1, 90, 2.4);
+  const { state, events } = trackLaps(drive.frames);
+
+  it("emits one lap event per line crossing, the first excluded as joined mid-lap", () => {
+    expect(laps(events).map(summary)).toEqual([
+      { lap: 1, classification: "excluded", reasons: ["joined_mid_lap"] },
+      { lap: 2, classification: "green", reasons: [] },
+      { lap: 3, classification: "green", reasons: [] },
+      { lap: 4, classification: "green", reasons: [] },
+      { lap: 5, classification: "green", reasons: [] },
+      { lap: 6, classification: "green", reasons: [] },
+    ]);
+    const first = laps(events)[0];
+    expect(first?.lapTimeS).toBeNull();
+    expect(first?.fuelUsedLiters).toBeNull();
+    for (const lap of laps(events).slice(1)) {
+      expect(lap.lapTimeS).toBeCloseTo(90, 9);
+      expect(lap.fuelUsedLiters).toBeCloseTo(2.4, 9);
+      expect(lap.stint).toBe(1);
+    }
+    // Line crossings at 45 s (end of half lap 1), then every 90 s.
+    expect(laps(events).map((lap) => lap.sessionTimeS)).toEqual(
+      [45, 135, 225, 315, 405, 495].map((t) => expect.closeTo(t, 9)),
+    );
+  });
+
+  it("starts stint 1 once and gives the planner median 2.4 over 5 laps", () => {
+    expect(ofType(events, "stint_started")).toEqual([
+      {
+        type: "stint_started",
+        stint: 1,
+        cause: "session_start",
+        sessionTimeS: 0,
+        lap: 1,
+      },
+    ]);
+    const sample = stintFuelPerLap(state);
+    expect(sample?.liters).toBeCloseTo(2.4, 9);
+    expect(sample?.laps).toBe(5);
+    expect(sample?.lastSampleLap).toBe(6);
+    // Within 2% of the manual (58.8 - 46.8) / 5.
+    expect(
+      Math.abs((sample?.liters ?? 0) - (58.8 - 46.8) / 5) / 2.4,
+    ).toBeLessThan(0.02);
+    expect(playerLapTimeS(state)).toBeCloseTo(90, 9);
+  });
+
+  it("current fuel is the live FuelLevel, and it plans in liters with no density", () => {
+    const last = drive.frames[drive.frames.length - 1];
+    expect(state.fuelLiters).toBe(last?.FuelLevel);
+    // Last sample is 0.1 into lap 7: 46.8 - 0.24 = 46.56 L.
+    expect(state.fuelLiters).toBeCloseTo(46.56, 9);
+    const plan = planFuel({
+      currentLap: 7,
+      player: { lapTimeS: playerLapTimeS(state), lapFraction: 0.1 },
+      fuelLiters: state.fuelLiters ?? 0,
+      tankLiters: 100,
+      fuelPerLap: stintFuelPerLap(state),
+      distance: { kind: "laps", lapsRemaining: 10 },
+    });
+    // 10 laps left with 0.1 done: 9.9 * 2.4 = 23.76 L to finish, no stop.
+    expect(plan.status).toBe("ok");
+    if (plan.status === "ok") {
+      expect(plan.fuelToFinishLiters).toBeCloseTo(23.76, 9);
+      expect(plan.stops).toEqual([]);
+    }
+  });
+});
+
+describe("a stint with one pit stop and refuel", () => {
+  // Join at 0.5 of lap 1 with 60 L.
+  // Lap 1 (half), 2, 3, 4: 90 s, 2.5 L. Line of lap 5 at 60 - 1.25 - 7.5 = 51.25 L.
+  // Lap 5 is the in-lap: pit road from 0.9, 100 s, 2.5 L, 48.75 L at the line.
+  // The box is at the line: 20 s standing, +30 L, to 78.75 L.
+  // Lap 6 is the out-lap: pit road until 0.1, 100 s, 2.3 L, 76.45 L at its line.
+  // Laps 7, 8, 9: 90 s, 2.2, 2.3, 2.2 L. Stint 2 median 2.2 by hand.
+  const inLap: At = (frac) => (frac >= 0.9 ? { OnPitRoad: true } : {});
+  const outLap: At = (frac) => (frac < 0.1 ? { OnPitRoad: true } : {});
+  const drive = new Drive({ lap: 1, dist: 0.5, fuel: 60 });
+  drive.lap_(90, 2.5).lap_(90, 2.5).lap_(90, 2.5).lap_(90, 2.5);
+  drive.lap_(100, 2.5, inLap);
+  const atBoxEnd = () => drive.frames.length;
+  drive.stop(20, 30, () => ({ OnPitRoad: true, PlayerCarInPitStall: true }));
+  const boxFrames = atBoxEnd();
+  drive.lap_(100, 2.3, outLap);
+  drive.lap_(90, 2.2).lap_(90, 2.3).lap_(90, 2.2).drive(0.1, 90, 2.2);
+  const { state, events } = trackLaps(drive.frames, {
+    playerCarIdx: PLAYER,
+  });
+
+  it("excludes the in-lap and out-lap with their reasons", () => {
+    expect(laps(events).map(summary)).toEqual([
+      { lap: 1, classification: "excluded", reasons: ["joined_mid_lap"] },
+      { lap: 2, classification: "green", reasons: [] },
+      { lap: 3, classification: "green", reasons: [] },
+      { lap: 4, classification: "green", reasons: [] },
+      { lap: 5, classification: "excluded", reasons: ["in_lap", "pit"] },
+      // Starts on pit road at the line, takes fuel in the box, leaves at 0.1.
+      {
+        lap: 6,
+        classification: "excluded",
+        reasons: ["pit", "refuel", "out_lap"],
+      },
+      { lap: 7, classification: "green", reasons: [] },
+      { lap: 8, classification: "green", reasons: [] },
+      { lap: 9, classification: "green", reasons: [] },
+    ]);
+    const lap5 = laps(events)[4];
+    expect(lap5?.stint).toBeNull();
+    expect(lap5?.lapTimeS).toBeCloseTo(100, 9);
+    expect(lap5?.fuelUsedLiters).toBeCloseTo(2.5, 9);
+    // Lap 6 includes the 20 s stop: 120 s, and it gained 48.75 - 76.45 = -27.7 L.
+    const lap6 = laps(events)[5];
+    expect(lap6?.lapTimeS).toBeCloseTo(120, 9);
+    expect(lap6?.fuelUsedLiters).toBeCloseTo(-27.7, 9);
+    expect(lap6?.stint).toBe(2);
+  });
+
+  it("emits pit entry, stint end, refuel, pit exit and the new stint in order", () => {
+    const kinds = events
+      .filter((event) => event.type !== "lap_completed")
+      .map((event) => event.type);
+    expect(kinds).toEqual([
+      "stint_started",
+      "pit_entry",
+      "stint_ended",
+      // The level stops rising at 435 s; 1 s later, still on pit road.
+      "refuel",
+      "pit_exit",
+      "stint_started",
+    ]);
+    const ended = ofType(events, "stint_ended")[0] as StintEndedEvent;
+    expect(ended.stint).toBe(1);
+    expect(ended.cause).toBe("pit_entry");
+    expect(ended.greenLaps).toBe(3);
+    expect(ended.fuelPerLap?.liters).toBeCloseTo(2.5, 9);
+    expect(ended.fuelPerLap?.lastSampleLap).toBe(4);
+    // Pit road from 0.9 of lap 5: line of lap 5 at 45 + 3 * 90 = 315 s, plus 90 s.
+    expect(ofType(events, "pit_entry")[0]?.sessionTimeS).toBeCloseTo(405, 9);
+    // The box: line at 415 s, standing until 435 s. Exit at 0.1: 445 s.
+    expect(ofType(events, "pit_exit")[0]?.sessionTimeS).toBeCloseTo(445, 9);
+    const started = ofType(events, "stint_started")[1] as StintStartedEvent;
+    expect(started).toMatchObject({ stint: 2, cause: "pit_exit", lap: 6 });
+    // Refuel from 48.75 L to 78.75 L, ending at the last box sample, 435 s.
+    const refuel = ofType(events, "refuel")[0] as RefuelEvent;
+    expect(refuel.fromLiters).toBeCloseTo(48.75, 9);
+    expect(refuel.toLiters).toBeCloseTo(78.75, 9);
+    expect(refuel.startSessionTimeS).toBeCloseTo(415, 9);
+    expect(refuel.endSessionTimeS).toBeCloseTo(435, 9);
+    expect(refuel.onPitRoad).toBe(true);
+  });
+
+  it("keeps the last stint's median in the box, then resets for the new stint", () => {
+    const inBox = trackLaps(drive.frames.slice(0, boxFrames), {
+      playerCarIdx: PLAYER,
+    }).state;
+    expect(inBox.stint).toBeNull();
+    expect(stintFuelPerLap(inBox)?.liters).toBeCloseTo(2.5, 9);
+    // Just after pit exit, the new stint has no green lap yet.
+    const afterExit = trackLaps(drive.frames.slice(0, boxFrames + 101), {
+      playerCarIdx: PLAYER,
+    }).state;
+    expect(afterExit.stint).toBe(2);
+    expect(stintFuelPerLap(afterExit)).toBeNull();
+    // Stint 2: 2.2, 2.3, 2.2 sorted is 2.2, 2.2, 2.3, median 2.2, never 2.5.
+    const sample = stintFuelPerLap(state);
+    expect(sample?.liters).toBeCloseTo(2.2, 9);
+    expect(sample?.laps).toBe(3);
+    expect(sample?.lastSampleLap).toBe(9);
+  });
+
+  it("reads pit road from CarIdxOnPitRoad when OnPitRoad is not sent", () => {
+    const fromSlots = drive.frames.map(({ OnPitRoad, ...rest }) => ({
+      ...rest,
+      CarIdxOnPitRoad: [OnPitRoad === true, false],
+    }));
+    const again = trackLaps(fromSlots, { playerCarIdx: PLAYER });
+    expect(laps(again.events).map(summary)).toEqual(laps(events).map(summary));
+  });
+});
+
+describe("caution and off-track laps", () => {
+  // Laps 2..6 after a half lap 1, all 90 s.
+  // Lap 2: green, 2.4 L. Lap 3: caution bit 0x4000 from 0.3 to 0.6, 1.6 L.
+  // Lap 4: off track (surface 0) at 0.5, 2.45 L. Lap 5: green, 2.4 L.
+  // Lap 6: waving yellow 0x0100 at 0.2, 2.0 L.
+  // Green laps 2 and 5: median (2.4 + 2.4) / 2 = 2.4.
+  const drive = new Drive({ lap: 1, dist: 0.5, fuel: 60 });
+  drive.lap_(90, 2.4).lap_(90, 2.4);
+  drive.lap_(90, 1.6, (f) =>
+    f >= 0.3 && f <= 0.6
+      ? { SessionFlags: GREEN_FLAGS | CAUTION_FLAGS.CAUTION }
+      : {},
+  );
+  drive.lap_(90, 2.45, (f) =>
+    Math.abs(f - 0.5) < 1e-9
+      ? { PlayerTrackSurface: TRACK_SURFACE.OFF_TRACK }
+      : {},
+  );
+  drive.lap_(90, 2.4);
+  drive.lap_(90, 2.0, (f) =>
+    Math.abs(f - 0.2) < 1e-9
+      ? { SessionFlags: CAUTION_FLAGS.YELLOW_WAVING }
+      : {},
+  );
+  drive.drive(0.1, 90, 2.4);
+  const { state, events } = trackLaps(drive.frames);
+
+  it("excludes the caution, off-track and yellow laps", () => {
+    expect(laps(events).map(summary)).toEqual([
+      { lap: 1, classification: "excluded", reasons: ["joined_mid_lap"] },
+      { lap: 2, classification: "green", reasons: [] },
+      { lap: 3, classification: "excluded", reasons: ["caution"] },
+      { lap: 4, classification: "excluded", reasons: ["off_track"] },
+      { lap: 5, classification: "green", reasons: [] },
+      { lap: 6, classification: "excluded", reasons: ["caution"] },
+    ]);
+    expect(stintFuelPerLap(state)).toEqual({
+      liters: expect.closeTo(2.4, 9),
+      laps: 2,
+      lastSampleLap: 5,
+    });
+  });
+
+  it("does not count the green, start-light or debris bits as caution", () => {
+    const step = stepTracker(initialTrackerState(), {
+      SessionTime: 0,
+      Lap: 1,
+      LapDistPct: 0.5,
+      FuelLevel: 10,
+      OnPitRoad: false,
+      SessionFlags: GREEN_FLAGS | 0x0040 | 0x10000000,
+    });
+    expect(step.state.lap.reasons).toEqual(["joined_mid_lap"]);
+  });
+
+  it("marks not-in-world and tow samples as incomplete", () => {
+    let state = initialTrackerState();
+    state = stepTracker(state, {
+      SessionTime: 0,
+      Lap: 1,
+      LapDistPct: 0.5,
+      FuelLevel: 10,
+      OnPitRoad: false,
+      PlayerTrackSurface: TRACK_SURFACE.NOT_IN_WORLD,
+      PlayerCarTowTime: 12,
+    }).state;
+    expect(state.lap.reasons).toEqual([
+      "joined_mid_lap",
+      "not_in_world",
+      "tow",
+    ]);
+  });
+});
+
+describe("a fuel jump off pit road (a reset)", () => {
+  // Half lap 1, then laps 2 and 3 at 2.4 L (stint 1), from 60 L:
+  // 58.8 at line 2, 56.4 at line 3, 54.0 at line 4.
+  // Lap 4: at half distance (52.8 L) the level jumps by +20 L, off pit road.
+  // Laps 5 and 6: 2.6 L each. Stint 2 median 2.6, not mixed with 2.4.
+  const drive = new Drive({ lap: 1, dist: 0.5, fuel: 60 });
+  drive.lap_(90, 2.4).lap_(90, 2.4).lap_(90, 2.4);
+  drive.drive(0.5, 90, 2.4).jumpFuel(20).drive(1, 90, 2.4);
+  drive.lap_(90, 2.6).lap_(90, 2.6).drive(0.1, 90, 2.6);
+  const { state, events } = trackLaps(drive.frames);
+
+  it("excludes the lap, starts a new stint and resets the median", () => {
+    expect(laps(events).map(summary)).toEqual([
+      { lap: 1, classification: "excluded", reasons: ["joined_mid_lap"] },
+      { lap: 2, classification: "green", reasons: [] },
+      { lap: 3, classification: "green", reasons: [] },
+      { lap: 4, classification: "excluded", reasons: ["refuel"] },
+      { lap: 5, classification: "green", reasons: [] },
+      { lap: 6, classification: "green", reasons: [] },
+    ]);
+    const ended = ofType(events, "stint_ended");
+    expect(ended).toHaveLength(1);
+    expect(ended[0]).toMatchObject({ stint: 1, cause: "refuel", greenLaps: 2 });
+    expect(ofType(events, "stint_started").map((e) => e.cause)).toEqual([
+      "session_start",
+      "refuel",
+    ]);
+    // The jump sample: 52.8 + 20 - 2.4 / 900 L.
+    const refuel = ofType(events, "refuel")[0] as RefuelEvent;
+    expect(refuel.onPitRoad).toBe(false);
+    expect(refuel.fromLiters).toBeCloseTo(52.8, 9);
+    expect(refuel.toLiters).toBeCloseTo(72.8 - 2.4 / 900, 9);
+    expect(stintFuelPerLap(state)).toEqual({
+      liters: expect.closeTo(2.6, 9),
+      laps: 2,
+      lastSampleLap: 6,
+    });
+    expect(ofType(events, "pit_entry")).toEqual([]);
+  });
+
+  it("does not take fuel slosh under the threshold for a refuel", () => {
+    // +/-0.05 L of slosh on every sample. Lap deltas then vary by up to 0.1 L
+    // but the median of 5 laps stays within 2% of 2.4.
+    const noisy = new Drive(
+      { lap: 1, dist: 0.5, fuel: 60 },
+      () => ({}),
+      (k) => 0.05 * Math.sin(k * 0.7),
+    );
+    noisy.lap_(90, 2.4);
+    for (let i = 0; i < 5; i += 1) {
+      noisy.lap_(90, 2.4);
+    }
+    noisy.drive(0.1, 90, 2.4);
+    const result = trackLaps(noisy.frames);
+    expect(ofType(result.events, "refuel")).toEqual([]);
+    expect(
+      laps(result.events).filter((l) => l.classification === "green"),
+    ).toHaveLength(5);
+    const liters = stintFuelPerLap(result.state)?.liters ?? 0;
+    expect(Math.abs(liters - 2.4) / 2.4).toBeLessThan(0.02);
+  });
+});
+
+describe("noisy fuel per lap: why the median", () => {
+  // Green laps of 2.40, 2.38, 2.95, 2.41, 2.39 L (one lap with a fuel reading
+  // that is off, or a lap that is not caught by any flag).
+  // Sorted: 2.38, 2.39, 2.40, 2.41, 2.95. Median 2.40.
+  // Mean: 12.53 / 5 = 2.506, 4.4% above the 2.40 the car really uses.
+  const drive = new Drive({ lap: 1, dist: 0.5, fuel: 60 });
+  drive.lap_(90, 2.4);
+  for (const liters of [2.4, 2.38, 2.95, 2.41, 2.39]) {
+    drive.lap_(90, liters);
+  }
+  drive.drive(0.1, 90, 2.4);
+  const { state } = trackLaps(drive.frames);
+
+  it("returns 2.40, not the 2.506 mean", () => {
+    const sample = stintFuelPerLap(state);
+    expect(sample?.liters).toBeCloseTo(2.4, 9);
+    expect(sample?.laps).toBe(5);
+    const mean = (2.4 + 2.38 + 2.95 + 2.41 + 2.39) / 5;
+    expect(mean).toBeCloseTo(2.506, 9);
+    expect(Math.abs(mean - 2.4) / 2.4).toBeGreaterThan(0.02);
+  });
+
+  it("median handles even counts and empty input", () => {
+    expect(median([])).toBeNull();
+    expect(median([3, 1])).toBe(2);
+    expect(median([5, 1, 3])).toBe(3);
+  });
+});
+
+describe("fuelUseRate: FuelUsePerHour is kg/h", () => {
+  it("converts with a valid density", () => {
+    // 90 kg/h / 0.75 kg/L = 120 L/h. Over a 90 s lap: 120 * 90 / 3600 = 3.0 L.
+    // Read as L/h (the legacy mistake) it would be 2.25 L/lap, so range
+    // would look 120 / 90 = 33% longer than it is.
+    expect(fuelUseRate(90, 0.75, 90)).toEqual({
+      status: "ok",
+      kgPerHour: 90,
+      densityKgPerLiter: 0.75,
+      litersPerHour: 120,
+      litersPerLap: expect.closeTo(3, 9),
+    });
+    expect(fuelUseRate(90, 0.75)).toMatchObject({ litersPerLap: null });
+    expect(fuelUseRate(90, 0.75, 0)).toMatchObject({ litersPerLap: null });
+  });
+
+  it("omits the rate when the density is missing or invalid", () => {
+    expect(fuelUseRate(90, undefined, 90)).toEqual({
+      status: "omitted",
+      reason: "no_density",
+    });
+    expect(fuelUseRate(90, null)).toEqual({
+      status: "omitted",
+      reason: "no_density",
+    });
+    for (const bad of [0, -0.75, 1.5, Number.NaN, 0.1]) {
+      expect(fuelUseRate(90, bad)).toEqual({
+        status: "omitted",
+        reason: "invalid_density",
+      });
+    }
+    expect(fuelUseRate(undefined, 0.75)).toEqual({
+      status: "omitted",
+      reason: "no_fuel_use_rate",
+    });
+    expect(fuelUseRate(-1, 0.75)).toEqual({
+      status: "omitted",
+      reason: "invalid_fuel_use_rate",
+    });
+  });
+});
+
+describe("laps left", () => {
+  it("uses SessionLapsRemainEx for a lap-limited race, with no 10,000-lap shortcut", () => {
+    const state = initialTrackerState();
+    const frame: TrackerFrame = {
+      SessionTime: 0,
+      Lap: 1,
+      LapDistPct: 0,
+      FuelLevel: 10,
+      SessionLapsRemainEx: 12,
+    };
+    expect(lapsLeft(state, frame)).toEqual({
+      status: "ok",
+      kind: "laps",
+      lapsRemaining: 12,
+      distance: { kind: "laps", lapsRemaining: 12 },
+    });
+    // 15,000 laps is a lap count, not "unlimited". Only 32767 means timed.
+    expect(
+      lapsLeft(state, { ...frame, SessionLapsRemainEx: 15000 }),
+    ).toMatchObject({ kind: "laps", lapsRemaining: 15000 });
+    expect(
+      lapsLeft(state, { ...frame, SessionLapsRemainEx: undefined }),
+    ).toEqual({ status: "unknown", reasons: ["no_session_laps"] });
+    expect(lapsLeft(state, { ...frame, SessionLapsRemainEx: -1 })).toEqual({
+      status: "unknown",
+      reasons: ["invalid_session_laps"],
+    });
+  });
+
+  // Timed race. Car 0 is the player, car 1 the overall leader, car 2 is third.
+  // Leader: 95 s laps from the line at t = 0, so it crosses at 95, 190, 285,
+  // 380 s and is at 0.9 of a lap at t = 465.5 s (95 * 4.9).
+  // Player: 100 s laps from 0.845 of lap 1, so line at 15.5 s, green laps 2..5
+  // to 415.5 s, then at 0.5 at 465.5 s.
+  const leaderPerLap = 95 * HZ;
+  const timed = new Drive({ lap: 1, dist: 0.845, fuel: 60 }, (k) => ({
+    CarIdxLapDistPct: [0, (k % leaderPerLap) / leaderPerLap, 0.2],
+    CarIdxPosition: [2, 1, 3],
+    CarIdxLastLapTime: [-1, -1, -1],
+  }));
+  timed.lap_(100, 2.4);
+  for (let i = 0; i < 4; i += 1) {
+    timed.lap_(100, 2.4);
+  }
+  timed.drive(0.5, 100, 2.4);
+  const result = trackLaps(timed.frames, { playerCarIdx: PLAYER });
+  const last = timed.frames[timed.frames.length - 1] as TrackerFrame;
+
+  it("measures the leader's lap and the player's lap", () => {
+    expect(last.SessionTime).toBeCloseTo(465.5, 9);
+    expect(result.state.cars[1]?.lapTimes).toEqual(
+      [95, 95, 95].map((t) => expect.closeTo(t, 9)),
+    );
+    expect(playerLapTimeS(result.state)).toBeCloseTo(100, 9);
+  });
+
+  it("leader crosses 0.5 s before zero: one more lap", () => {
+    // Leader at 0.9: line in 0.1 * 95 = 9.5 s. Clock 10 s: it crosses before
+    // zero, so it runs one more lap and takes the flag at 9.5 + 95 = 104.5 s.
+    // Player at 0.5 of a 100 s lap: line in 50 s, then again at 150 s, which
+    // is the first crossing after 104.5. That is 2 laps counting the current.
+    const left = lapsLeft(result.state, {
+      ...last,
+      SessionLapsRemainEx: 32767,
+      SessionTimeRemain: 10,
+    });
+    expect(left).toMatchObject({
+      status: "ok",
+      kind: "timed",
+      lapsRemaining: 2,
+      leaderCarIdx: 1,
+      leaderIsPlayer: false,
+      leaderLapTimeSource: "measured",
+      playerLapTimeS: expect.closeTo(100, 9),
+      leaderLapFraction: expect.closeTo(0.9, 9),
+      leaderFinishInS: expect.closeTo(104.5, 6),
+      assumptions: [
+        "timed_race_ends_at_leader_first_crossing_after_zero",
+        "player_laps_follow_leader_finish",
+      ],
+    });
+  });
+
+  it("leader crosses 0.5 s after zero: that crossing is the flag", () => {
+    // Clock 9 s, leader line in 9.5 s: the flag falls at 9.5 s. The player's
+    // next line is in 50 s, after the flag: 1 lap, the current one.
+    const left = lapsLeft(result.state, {
+      ...last,
+      SessionTimeRemain: 9,
+    });
+    expect(left).toMatchObject({
+      kind: "timed",
+      lapsRemaining: 1,
+      leaderFinishInS: expect.closeTo(9.5, 6),
+    });
+    if (left.status === "ok" && left.kind === "timed") {
+      expect(left.distance).toEqual({
+        kind: "timed",
+        secondsRemaining: 9,
+        leader: {
+          lapTimeS: expect.closeTo(95, 9),
+          lapFraction: expect.closeTo(0.9, 9),
+        },
+      });
+    }
+  });
+
+  it("follows the leader, not the player: unknown when the leader is missing", () => {
+    expect(
+      lapsLeft(result.state, { ...last, CarIdxPosition: [2, 0, 3] }),
+    ).toEqual({ status: "unknown", reasons: ["leader_unknown"] });
+    expect(
+      lapsLeft(result.state, {
+        ...last,
+        CarIdxLapDistPct: [0.5, -1, 0.2],
+      }),
+    ).toEqual({ status: "unknown", reasons: ["leader_not_in_frame"] });
+    expect(
+      lapsLeft(result.state, { ...last, CarIdxPosition: undefined }),
+    ).toEqual({ status: "unknown", reasons: ["no_positions"] });
+    expect(lapsLeft(result.state, { ...last, SessionTimeRemain: -1 })).toEqual({
+      status: "unknown",
+      reasons: ["clock_not_started"],
+    });
+    expect(
+      lapsLeft(result.state, { ...last, SessionTimeRemain: undefined }),
+    ).toEqual({ status: "unknown", reasons: ["no_time_remaining"] });
+  });
+
+  it("uses the SDK last lap for the leader until a lap is measured, and says so", () => {
+    const fresh = initialTrackerState();
+    const frame: TrackerFrame = {
+      ...last,
+      CarIdxLastLapTime: [-1, 96, -1],
+    };
+    // No player lap time yet either.
+    expect(lapsLeft(fresh, frame)).toEqual({
+      status: "unknown",
+      reasons: ["unknown_player_lap_time"],
+    });
+    expect(lapsLeft(fresh, { ...frame, CarIdxLastLapTime: undefined })).toEqual(
+      {
+        status: "unknown",
+        reasons: ["unknown_leader_lap_time", "unknown_player_lap_time"],
+      },
+    );
+    const withPlayer = { ...fresh, greenLapTimes: [100] };
+    expect(lapsLeft(withPlayer, frame)).toMatchObject({
+      kind: "timed",
+      leaderLapTimeS: 96,
+      leaderLapTimeSource: "sdk_last_lap",
+      leaderIsPlayer: null,
+    });
+  });
+});
+
+describe("breaks, unknowns and housekeeping", () => {
+  const base: TrackerFrame = {
+    SessionTime: 0,
+    Lap: 3,
+    LapDistPct: 0.9,
+    FuelLevel: 30,
+    OnPitRoad: false,
+  };
+
+  function at(
+    timeS: number,
+    dist: number,
+    extra: Partial<TrackerFrame> = {},
+  ): TrackerFrame {
+    return { ...base, SessionTime: timeS, LapDistPct: dist, ...extra };
+  }
+
+  function run(
+    frames: readonly TrackerFrame[],
+    options?: LapTrackerOptions,
+  ): LapCompletedEvent[] {
+    return laps(trackLaps(frames, options).events);
+  }
+
+  it("a time gap breaks the lap: the next crossing has no lap time", () => {
+    const out = run([
+      at(0, 0.96),
+      at(0.5, 0.99),
+      at(1, 0.02, { Lap: 4 }), // line: lap 3 done (joined mid-lap)
+      at(1.5, 0.05, { Lap: 4 }),
+      at(5, 0.5, { Lap: 4 }), // 3.5 s gap
+      at(5.5, 0.53, { Lap: 4 }),
+      at(6, 0.56, { Lap: 4 }),
+    ]);
+    expect(out).toHaveLength(1);
+    const brokenThenLine = run([
+      at(0, 0.97),
+      at(0.5, 0.01, { Lap: 4 }),
+      at(5, 0.96, { Lap: 4 }),
+      at(5.5, 0.99, { Lap: 4 }),
+      at(6, 0.02, { Lap: 5 }),
+    ]);
+    expect(brokenThenLine.map(summary)).toEqual([
+      { lap: 3, classification: "excluded", reasons: ["joined_mid_lap"] },
+      { lap: 4, classification: "excluded", reasons: ["time_gap"] },
+    ]);
+    expect(brokenThenLine[1]?.lapTimeS).toBeNull();
+    expect(brokenThenLine[1]?.fuelUsedLiters).toBeNull();
+  });
+
+  it("a position jump or a session change breaks the lap", () => {
+    const jumped = run([
+      at(0, 0.97),
+      at(0.5, 0.01, { Lap: 4 }),
+      at(1, 0.5, { Lap: 4 }), // half a lap in 0.5 s
+      at(1.5, 0.97, { Lap: 4 }), // and back
+      at(2, 0.01, { Lap: 5 }),
+    ]);
+    expect(jumped.map((l) => l.reasons)).toEqual([
+      ["joined_mid_lap"],
+      ["position_jump"],
+    ]);
+    const changed = trackLaps([
+      at(0, 0.9, { SessionNum: 1 }),
+      at(0.5, 0.92, { SessionNum: 2 }),
+      at(1, 0.94, { SessionNum: 2 }),
+    ]);
+    expect(changed.state.lap.reasons).toEqual([
+      "joined_mid_lap",
+      "session_change",
+    ]);
+    expect(
+      changed.events.filter((e) => e.type !== "lap_completed"),
+    ).toMatchObject([
+      { type: "stint_started", stint: 1, cause: "session_start" },
+      { type: "stint_ended", stint: 1, cause: "session_change" },
+      { type: "stint_started", stint: 2, cause: "session_start" },
+    ]);
+  });
+
+  it("a session change on pit road waits for pit exit to start a stint", () => {
+    const changed = trackLaps([
+      at(0, 0.9, { SessionNum: 1 }),
+      at(0.5, 0.92, { SessionNum: 2, OnPitRoad: true }),
+    ]);
+    expect(changed.state.stint).toBeNull();
+    expect(changed.state.lap.reasons).toEqual([
+      "joined_mid_lap",
+      "session_change",
+      "out_lap",
+      "pit",
+    ]);
+  });
+
+  it("a session change in the pits has no stint to end", () => {
+    const changed = trackLaps([
+      at(0, 0.9, { SessionNum: 1, OnPitRoad: true }),
+      at(0.5, 0.92, { SessionNum: 2, OnPitRoad: true }),
+    ]);
+    expect(changed.events).toEqual([]);
+    expect(changed.state.stint).toBeNull();
+  });
+
+  it("a tow back to the pits is a jump, a pit entry and incomplete", () => {
+    const towed = trackLaps([
+      at(0, 0.97),
+      at(0.5, 0.01, { Lap: 4 }),
+      at(1, 0.04, { Lap: 4 }),
+      at(1.5, 0.6, {
+        Lap: 4,
+        OnPitRoad: true,
+        PlayerCarInPitStall: true,
+        PlayerCarTowTime: 30,
+      }),
+    ]);
+    expect(towed.state.lap.reasons).toEqual([
+      "position_jump",
+      "in_lap",
+      "pit",
+      "tow",
+    ]);
+    expect(towed.state.lap.startTimeS).toBeNull();
+    expect(towed.events.map((e) => e.type)).toEqual([
+      "stint_started",
+      "lap_completed",
+      "pit_entry",
+      "stint_ended",
+    ]);
+  });
+
+  it("a reset that teleports mid-lap leaves the next lap incomplete", () => {
+    const drive = new Drive({ lap: 1, dist: 0.5, fuel: 60 });
+    drive.lap_(90, 2.4).lap_(90, 2.4);
+    drive.drive(0.3, 90, 2.4).teleport(0.7).drive(1, 90, 2.4);
+    drive.lap_(90, 2.4).drive(0.1, 90, 2.4);
+    expect(run(drive.frames).map(summary)).toEqual([
+      { lap: 1, classification: "excluded", reasons: ["joined_mid_lap"] },
+      { lap: 2, classification: "green", reasons: [] },
+      { lap: 3, classification: "excluded", reasons: ["position_jump"] },
+      { lap: 4, classification: "green", reasons: [] },
+    ]);
+  });
+
+  it("an invalid frame breaks the lap and is skipped", () => {
+    const tracked = trackLaps([
+      at(0, 0.97),
+      at(0.5, 0.01, { Lap: 4 }),
+      at(1, Number.NaN, { Lap: 4 }),
+      at(1.5, 0.05, { Lap: 4 }),
+    ]);
+    expect(tracked.state.lap.reasons).toEqual(["invalid_frame"]);
+    expect(tracked.state.lap.startTimeS).toBeNull();
+    expect(tracked.state.fuelLiters).toBe(30);
+    const before = initialTrackerState();
+    const step = stepTracker(before, at(0, 0.5, { FuelLevel: -1 }));
+    expect(step.state.lap.reasons).toEqual(["invalid_frame"]);
+    expect(step.state.started).toBe(false);
+  });
+
+  it("pit road unknown without OnPitRoad or a player slot: the lap is not green", () => {
+    const frames = [
+      at(0, 0.97),
+      at(0.5, 0.01, { Lap: 4 }),
+      at(1, 0.04, { Lap: 4 }),
+    ].map(({ OnPitRoad, ...rest }) => ({
+      ...rest,
+      CarIdxOnPitRoad: [false],
+    }));
+    const tracked = trackLaps(frames);
+    expect(tracked.state.lap.reasons).toEqual(["pit_unknown"]);
+    expect(tracked.state.onPitRoad).toBeNull();
+    // A player slot outside the array is unknown too.
+    const outside = trackLaps(frames, { playerCarIdx: 5 });
+    expect(outside.state.lap.reasons).toEqual(["pit_unknown"]);
+  });
+
+  it("a lap that burns no fuel is not green (fuel off, or a frozen reading)", () => {
+    const out = run([
+      at(0, 0.97),
+      at(0.5, 0.0, { Lap: 4 }),
+      ...Array.from({ length: 25 }, (_, i) =>
+        at(1 + i * 0.5, ((i + 1) * 4) / 100, { Lap: 4 }),
+      ),
+      at(13.5, 0.02, { Lap: 5 }),
+    ]);
+    expect(out.map((l) => l.reasons)).toEqual([
+      ["joined_mid_lap"],
+      ["no_fuel_used"],
+    ]);
+    expect(out[1]?.fuelUsedLiters).toBe(0);
+  });
+
+  it("rolling back never counts as progress", () => {
+    const out = run([
+      at(0, 0.97),
+      at(0.5, 0.99),
+      at(1, 0.01, { Lap: 4 }),
+      at(1.5, 0.99, { Lap: 3 }), // rolled back over the line
+      at(2, 0.02, { Lap: 4 }),
+      at(2.5, 0.04, { Lap: 4 }),
+    ]);
+    expect(out).toHaveLength(1);
+  });
+
+  it("joins on pit road without a stint and starts one at pit exit", () => {
+    const tracked = trackLaps([
+      at(0, 0.1, { OnPitRoad: true, PlayerCarInPitStall: true }),
+      at(0.5, 0.11, { OnPitRoad: true }),
+      at(1, 0.12),
+    ]);
+    expect(tracked.events.map((e) => e.type)).toEqual([
+      "pit_exit",
+      "stint_started",
+    ]);
+    expect(tracked.state.lap.reasons).toEqual([
+      "joined_mid_lap",
+      "out_lap",
+      "pit",
+    ]);
+  });
+
+  it("never mutates the state passed in", () => {
+    const state = initialTrackerState({ playerCarIdx: 0 });
+    const snapshot = JSON.stringify(state);
+    const next = stepTracker(state, at(0, 0.9)).state;
+    stepTracker(next, at(0.5, 0.95));
+    expect(JSON.stringify(state)).toBe(snapshot);
+    expect(next).not.toBe(state);
+  });
+
+  it("rejects bad options at setup", () => {
+    expect(() => initialTrackerState({ maxDistanceStep: 0.6 })).toThrow();
+    expect(() => initialTrackerState({ refuelThresholdLiters: 0 })).toThrow();
+    expect(() => initialTrackerState({ playerCarIdx: -1 })).toThrow();
+    expect(() => initialTrackerState({ lapTimeWindow: 0 })).toThrow();
+    expect(() => initialTrackerState({ maxSampleGapS: 0 })).toThrow();
+    expect(() => initialTrackerState({ refuelSettleS: -1 })).toThrow();
+  });
+
+  it("keeps only the last lapTimeWindow lap times", () => {
+    const drive = new Drive({ lap: 1, dist: 0.5, fuel: 60 });
+    drive.lap_(90, 2.4);
+    for (const lapTime of [80, 90, 100]) {
+      drive.lap_(lapTime, 2.4);
+    }
+    drive.drive(0.1, 90, 2.4);
+    const { state } = trackLaps(drive.frames, { lapTimeWindow: 2 });
+    expect(state.greenLapTimes).toEqual([
+      expect.closeTo(90, 9),
+      expect.closeTo(100, 9),
+    ]);
+  });
+});
+
+describe("leader clocks", () => {
+  it("forgets a car's crossing after an empty slot or a gap", () => {
+    let state = initialTrackerState();
+    const frame = (timeS: number, dist: number): TrackerFrame => ({
+      SessionTime: timeS,
+      Lap: 1,
+      LapDistPct: 0.5,
+      FuelLevel: 10,
+      OnPitRoad: false,
+      CarIdxLapDistPct: [dist],
+    });
+    for (const [t, d] of [
+      [0, 0.99],
+      [0.5, 0.01], // crossing
+      [1, -1], // slot empty
+      [1.5, 0.02],
+      [2, 0.03],
+    ] as const) {
+      state = stepTracker(state, frame(t, d)).state;
+    }
+    expect(state.cars[0]?.lastCrossS).toBeNull();
+    expect(state.cars[0]?.lapTimes).toEqual([]);
+    // A frame with no CarIdx arrays leaves the clocks alone.
+    const kept = stepTracker(state, {
+      SessionTime: 2.5,
+      Lap: 1,
+      LapDistPct: 0.5,
+      FuelLevel: 10,
+      OnPitRoad: false,
+    }).state;
+    expect(kept.cars).toBe(state.cars);
+    // A 2 s gap, or a jump, restarts the car's clock without a lap time.
+    for (const [t, d] of [
+      [3, 0.99],
+      [3.5, 0.01], // crossing
+      [5.5, 0.03], // gap
+      [6, 0.5], // jump
+      [6.5, 0.52],
+    ] as const) {
+      state = stepTracker(state, frame(t, d)).state;
+    }
+    expect(state.cars[0]?.lastCrossS).toBeNull();
+    expect(state.cars[0]?.lapTimes).toEqual([]);
+    // An empty slot that was never seen stays null.
+    const empty = stepTracker(initialTrackerState(), frame(0, -1)).state;
+    expect(empty.cars).toEqual([null]);
+  });
+});

@@ -1,0 +1,992 @@
+/**
+ * Lap, pit and stint tracker with a per-stint fuel median (EVA-17, C-02).
+ *
+ * Feed it the player's frames in order, one at a time with `stepTracker`, or
+ * all at once with `trackLaps`. Each step returns a new state and the events
+ * that frame produced; nothing is mutated. Units are liters, seconds and lap
+ * distance as a fraction of the lap (0 to 1). `FuelUsePerHour` is kg/h and is
+ * only turned into liters with a valid fuel density (`fuelUseRate`).
+ *
+ * How a lap is found: lap distance is unwrapped into continuous progress, as
+ * in `lap-analysis.ts`. The line crossing time and the fuel level at the line
+ * are interpolated between the samples on either side of it. The SDK `Lap`
+ * counter only labels a lap.
+ *
+ * Fuel per lap: the median of green-lap fuel deltas in the current stint. A
+ * stint starts at the first frame off pit road, at every pit exit, and at a
+ * fuel jump off pit road (a reset). The median keeps the last stint's laps
+ * while the car is in the pits, so a fill can still be planned there, and
+ * starts empty when the next stint starts. It needs no fuel density.
+ *
+ * Written fresh. The legacy relay's `update_fuel_history` was read as
+ * reference only; unlike it, a partial lap after pit exit never feeds the
+ * median here.
+ */
+
+import type {
+  FuelAssumption,
+  FuelPerLapSample,
+  RaceDistance,
+} from "./fuel-strategy.js";
+import { playerLapsToFlag, timedRaceEndSeconds } from "./fuel-strategy.js";
+import { wrapChange } from "./lap-analysis.js";
+import { sessionLapsRemaining } from "./telemetry.js";
+
+/**
+ * The fields of a frame this module reads. SDK names. A `relay.raw_frame`
+ * payload fits as is. Optional fields are ones the relay does not send yet,
+ * or that only some callers have; each one missing has a stated effect.
+ */
+export interface TrackerFrame {
+  /** Seconds since session start. */
+  SessionTime: number;
+  /** SDK lap counter. Only used to label laps. */
+  Lap: number;
+  /** Lap distance, 0 to 1. */
+  LapDistPct: number;
+  /** Liters. */
+  FuelLevel: number;
+  /** A change starts a new stint and breaks the lap in progress. */
+  SessionNum?: number;
+  /** irsdk_Flags bits. Missing means no caution check. */
+  SessionFlags?: number;
+  /** Seconds left. -1 before the clock starts. */
+  SessionTimeRemain?: number;
+  /** Laps left. 32767 means the session is not lap-limited. */
+  SessionLapsRemainEx?: number;
+  /**
+   * Player on pit road. Not in the relay frame yet: callers can leave it out
+   * and set `playerCarIdx` so `CarIdxOnPitRoad` is read instead.
+   */
+  OnPitRoad?: boolean;
+  CarIdxOnPitRoad?: readonly boolean[];
+  /** True means on pit road. False says nothing about pit road. */
+  PlayerCarInPitStall?: boolean;
+  /**
+   * irsdk_TrkLoc. Not in the relay frame yet; missing means no off-track
+   * check. See `TRACK_SURFACE`.
+   */
+  PlayerTrackSurface?: number;
+  /** Seconds. Present and above zero while the car is towed. */
+  PlayerCarTowTime?: number;
+  /** -1 is an empty car slot. */
+  CarIdxLapDistPct?: readonly number[];
+  /** 1 is the overall leader. 0 means not classified yet. */
+  CarIdxPosition?: readonly number[];
+  /** Seconds. Used for the leader's lap time until one is measured here. */
+  CarIdxLastLapTime?: readonly number[];
+}
+
+export interface LapTrackerOptions {
+  /** `DriverInfo.DriverCarIdx`. Needed to read `CarIdxOnPitRoad`. */
+  playerCarIdx?: number;
+  /** A rise in fuel level above this many liters is a refuel. Defaults to 0.5. */
+  refuelThresholdLiters?: number;
+  /** A refuel ends once the level stops rising for this long. Defaults to 1 s. */
+  refuelSettleS?: number;
+  /** A longer step in `SessionTime`, or any step back, breaks the lap. Defaults to 1 s. */
+  maxSampleGapS?: number;
+  /** A bigger step in lap distance breaks the lap. Below 0.5. Defaults to 0.05. */
+  maxDistanceStep?: number;
+  /** Lap times kept for the median lap time, per car. Defaults to 5. */
+  lapTimeWindow?: number;
+}
+
+/**
+ * irsdk_TrkLoc values, from the iRacing SDK header. Assumed; to confirm
+ * against a real capture.
+ */
+export const TRACK_SURFACE = {
+  NOT_IN_WORLD: -1,
+  OFF_TRACK: 0,
+  IN_PIT_STALL: 1,
+  APPROACHING_PITS: 2,
+  ON_TRACK: 3,
+} as const;
+
+/**
+ * irsdk_Flags bits that make a lap a caution lap, from the iRacing SDK
+ * header. Assumed; to confirm against a real capture. Debris, blue and the
+ * driver and start-light bits do not count.
+ */
+export const CAUTION_FLAGS = {
+  YELLOW: 0x0008,
+  RED: 0x0010,
+  YELLOW_WAVING: 0x0100,
+  ONE_LAP_TO_GREEN: 0x0200,
+  CAUTION: 0x4000,
+  CAUTION_WAVING: 0x8000,
+} as const;
+
+const CAUTION_MASK = Object.values(CAUTION_FLAGS).reduce((a, b) => a | b, 0);
+
+export const DEFAULT_REFUEL_THRESHOLD_LITERS = 0.5;
+
+/**
+ * Fuel density limits for `DriverCarFuelKgPerLtr`, kg per liter. Road fuels
+ * sit around 0.72 to 0.85; outside this range the value is treated as bad.
+ */
+export const FUEL_DENSITY_RANGE = { min: 0.6, max: 1 } as const;
+
+export type LapExclusionReason =
+  /** On pit road at some point in the lap. */
+  | "pit"
+  /** Entered pit road during the lap. */
+  | "in_lap"
+  /** Left pit road during the lap, or the lap started on pit road. */
+  | "out_lap"
+  /** Pit road status unknown for some sample: no `OnPitRoad`, no `CarIdxOnPitRoad` slot. */
+  | "pit_unknown"
+  /** A caution bit from `CAUTION_FLAGS` was set at some point. */
+  | "caution"
+  /** `PlayerTrackSurface` was `OFF_TRACK` at some point. */
+  | "off_track"
+  /** Fuel level rose by more than the refuel threshold. */
+  | "refuel"
+  /** The fuel level did not go down over the lap. */
+  | "no_fuel_used"
+  // The rest mean the lap is incomplete: no measured start.
+  /** The first frame came mid-lap. */
+  | "joined_mid_lap"
+  /** `SessionTime` jumped or went back. */
+  | "time_gap"
+  /** Lap distance jumped (reset, tow, teleport). */
+  | "position_jump"
+  /** `PlayerCarTowTime` above zero. */
+  | "tow"
+  /** `PlayerTrackSurface` was `NOT_IN_WORLD`. */
+  | "not_in_world"
+  /** A frame had a non-finite or out-of-range field. */
+  | "invalid_frame"
+  /** `SessionNum` changed. */
+  | "session_change";
+
+export type StintStartCause = "session_start" | "pit_exit" | "refuel";
+export type StintEndCause = "pit_entry" | "refuel" | "session_change";
+
+export interface LapCompletedEvent {
+  type: "lap_completed";
+  /** SDK `Lap` value during the lap. */
+  lap: number;
+  /** Stint the lap finished in. Null when it finished in the pits. */
+  stint: number | null;
+  /** `SessionTime` at the finish crossing, interpolated. */
+  sessionTimeS: number;
+  /** Line to line. Null when the lap has no measured start. */
+  lapTimeS: number | null;
+  /** Fuel at the start line minus fuel at the finish line. Null without a start. */
+  fuelUsedLiters: number | null;
+  classification: "green" | "excluded";
+  /** Empty for a green lap. In the order first seen. */
+  reasons: LapExclusionReason[];
+}
+
+export interface PitEvent {
+  type: "pit_entry" | "pit_exit";
+  sessionTimeS: number;
+  lap: number;
+}
+
+export interface StintStartedEvent {
+  type: "stint_started";
+  stint: number;
+  cause: StintStartCause;
+  sessionTimeS: number;
+  lap: number;
+}
+
+export interface StintEndedEvent {
+  type: "stint_ended";
+  stint: number;
+  cause: StintEndCause;
+  sessionTimeS: number;
+  lap: number;
+  greenLaps: number;
+  /** The stint's median. Null when it had no green lap. */
+  fuelPerLap: FuelPerLapSample | null;
+}
+
+export interface RefuelEvent {
+  type: "refuel";
+  /** Lowest level before the rise. */
+  fromLiters: number;
+  /** Highest level reached. */
+  toLiters: number;
+  startSessionTimeS: number;
+  endSessionTimeS: number;
+  /** False for a jump off pit road, such as a reset. */
+  onPitRoad: boolean;
+}
+
+export type TrackerEvent =
+  | LapCompletedEvent
+  | PitEvent
+  | StintStartedEvent
+  | StintEndedEvent
+  | RefuelEvent;
+
+interface ResolvedOptions {
+  playerCarIdx: number | null;
+  refuelThresholdLiters: number;
+  refuelSettleS: number;
+  maxSampleGapS: number;
+  maxDistanceStep: number;
+  lapTimeWindow: number;
+}
+
+interface ProgressPoint {
+  progress: number;
+  timeS: number;
+  fuel: number;
+}
+
+interface LapInProgress {
+  startTimeS: number | null;
+  startFuel: number | null;
+  reasons: readonly LapExclusionReason[];
+  /** SDK `Lap` at the first sample past half distance. */
+  label: number | null;
+  lastLap: number;
+}
+
+interface CarClock {
+  /** Null while the slot is empty. */
+  lastDist: number | null;
+  lastTimeS: number;
+  lastCrossS: number | null;
+  lapTimes: readonly number[];
+}
+
+interface RefuelEpisode {
+  fromLiters: number;
+  peakLiters: number;
+  startTimeS: number;
+  peakTimeS: number;
+  onPitRoad: boolean;
+}
+
+interface StintLap {
+  liters: number;
+  lap: number;
+}
+
+export interface LapTrackerState {
+  readonly options: ResolvedOptions;
+  /** Last frame's `SessionTime`, distance and session. Null before the first frame and after a bad one. */
+  readonly last: {
+    timeS: number;
+    dist: number;
+    sessionNum: number | null;
+    lap: number;
+  } | null;
+  readonly started: boolean;
+  readonly wraps: number;
+  readonly base: number;
+  readonly best: ProgressPoint | null;
+  readonly lap: LapInProgress;
+  readonly onPitRoad: boolean | null;
+  /** Current stint. Null while in the pits. */
+  readonly stint: number | null;
+  readonly stintCount: number;
+  /** Green laps of the latest stint. Kept through a pit stop. */
+  readonly stintLaps: readonly StintLap[];
+  readonly greenLapTimes: readonly number[];
+  /** Live `FuelLevel`, liters. Null before the first frame. */
+  readonly fuelLiters: number | null;
+  readonly fuelMin: { liters: number; timeS: number } | null;
+  readonly refuel: RefuelEpisode | null;
+  readonly cars: readonly (CarClock | null)[];
+}
+
+export interface TrackerStep {
+  state: LapTrackerState;
+  events: TrackerEvent[];
+}
+
+const EPSILON = 1e-9;
+
+function resolveOptions(options: LapTrackerOptions): ResolvedOptions {
+  const resolved: ResolvedOptions = {
+    playerCarIdx: options.playerCarIdx ?? null,
+    refuelThresholdLiters:
+      options.refuelThresholdLiters ?? DEFAULT_REFUEL_THRESHOLD_LITERS,
+    refuelSettleS: options.refuelSettleS ?? 1,
+    maxSampleGapS: options.maxSampleGapS ?? 1,
+    maxDistanceStep: options.maxDistanceStep ?? 0.05,
+    lapTimeWindow: options.lapTimeWindow ?? 5,
+  };
+  const valid =
+    (resolved.playerCarIdx === null ||
+      (Number.isInteger(resolved.playerCarIdx) &&
+        resolved.playerCarIdx >= 0)) &&
+    Number.isFinite(resolved.refuelThresholdLiters) &&
+    resolved.refuelThresholdLiters > 0 &&
+    Number.isFinite(resolved.refuelSettleS) &&
+    resolved.refuelSettleS >= 0 &&
+    Number.isFinite(resolved.maxSampleGapS) &&
+    resolved.maxSampleGapS > 0 &&
+    Number.isFinite(resolved.maxDistanceStep) &&
+    resolved.maxDistanceStep > 0 &&
+    resolved.maxDistanceStep < 0.5 &&
+    Number.isInteger(resolved.lapTimeWindow) &&
+    resolved.lapTimeWindow >= 1;
+  if (!valid) {
+    throw new Error("Invalid lap tracker options");
+  }
+  return resolved;
+}
+
+/** Throws on invalid options, so a misconfigured caller fails at setup. */
+export function initialTrackerState(
+  options: LapTrackerOptions = {},
+): LapTrackerState {
+  return {
+    options: resolveOptions(options),
+    last: null,
+    started: false,
+    wraps: 0,
+    base: 0,
+    best: null,
+    lap: {
+      startTimeS: null,
+      startFuel: null,
+      reasons: [],
+      label: null,
+      lastLap: 0,
+    },
+    onPitRoad: null,
+    stint: null,
+    stintCount: 0,
+    stintLaps: [],
+    greenLapTimes: [],
+    fuelLiters: null,
+    fuelMin: null,
+    refuel: null,
+    cars: [],
+  };
+}
+
+/** Middle value; the mean of the two middle values for an even count. */
+export function median(values: readonly number[]): number | null {
+  if (values.length === 0) {
+    return null;
+  }
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  const upper = sorted[mid] ?? 0;
+  if (sorted.length % 2 === 1) {
+    return upper;
+  }
+  return ((sorted[mid - 1] ?? upper) + upper) / 2;
+}
+
+function lerp(a: number, b: number, f: number): number {
+  return a + f * (b - a);
+}
+
+function pushWindow(
+  values: readonly number[],
+  value: number,
+  size: number,
+): number[] {
+  const next = [...values, value];
+  return next.length > size ? next.slice(next.length - size) : next;
+}
+
+function withReason(
+  lap: LapInProgress,
+  reason: LapExclusionReason,
+): LapInProgress {
+  return lap.reasons.includes(reason)
+    ? lap
+    : { ...lap, reasons: [...lap.reasons, reason] };
+}
+
+function isValidFrame(frame: TrackerFrame): boolean {
+  return (
+    Number.isFinite(frame.SessionTime) &&
+    frame.SessionTime >= 0 &&
+    Number.isFinite(frame.Lap) &&
+    Number.isFinite(frame.LapDistPct) &&
+    frame.LapDistPct >= 0 &&
+    frame.LapDistPct <= 1 &&
+    Number.isFinite(frame.FuelLevel) &&
+    frame.FuelLevel >= 0
+  );
+}
+
+function pitStatus(
+  frame: TrackerFrame,
+  options: ResolvedOptions,
+): boolean | null {
+  if (
+    frame.PlayerCarInPitStall === true ||
+    frame.PlayerTrackSurface === TRACK_SURFACE.IN_PIT_STALL
+  ) {
+    return true;
+  }
+  if (frame.OnPitRoad !== undefined) {
+    return frame.OnPitRoad;
+  }
+  if (options.playerCarIdx !== null && frame.CarIdxOnPitRoad !== undefined) {
+    return frame.CarIdxOnPitRoad[options.playerCarIdx] ?? null;
+  }
+  return null;
+}
+
+function stintSample(laps: readonly StintLap[]): FuelPerLapSample | null {
+  const liters = median(laps.map((lap) => lap.liters));
+  const last = laps[laps.length - 1];
+  if (liters === null || last === undefined) {
+    return null;
+  }
+  return { liters, laps: laps.length, lastSampleLap: last.lap };
+}
+
+function updateCars(
+  cars: readonly (CarClock | null)[],
+  frame: TrackerFrame,
+  options: ResolvedOptions,
+): readonly (CarClock | null)[] {
+  const dists = frame.CarIdxLapDistPct;
+  if (dists === undefined) {
+    return cars;
+  }
+  const time = frame.SessionTime;
+  return dists.map((dist, carIdx): CarClock | null => {
+    const previous = cars[carIdx] ?? null;
+    const lapTimes = previous?.lapTimes ?? [];
+    if (!(Number.isFinite(dist) && dist >= 0 && dist <= 1)) {
+      return previous === null
+        ? null
+        : { ...previous, lastDist: null, lastCrossS: null };
+    }
+    const fresh: CarClock = {
+      lastDist: dist,
+      lastTimeS: time,
+      lastCrossS: null,
+      lapTimes,
+    };
+    if (previous === null || previous.lastDist === null) {
+      return fresh;
+    }
+    const dt = time - previous.lastTimeS;
+    if (dt <= 0 || dt > options.maxSampleGapS) {
+      return fresh;
+    }
+    const wrap = wrapChange(previous.lastDist, dist);
+    const step = dist + wrap - previous.lastDist;
+    if (Math.abs(step) > options.maxDistanceStep || wrap === -1) {
+      return fresh;
+    }
+    if (wrap === 0) {
+      return { ...previous, lastDist: dist, lastTimeS: time };
+    }
+    const crossS = lerp(
+      previous.lastTimeS,
+      time,
+      (1 - previous.lastDist) / (dist + 1 - previous.lastDist),
+    );
+    return {
+      lastDist: dist,
+      lastTimeS: time,
+      lastCrossS: crossS,
+      lapTimes:
+        previous.lastCrossS === null
+          ? lapTimes
+          : pushWindow(
+              lapTimes,
+              crossS - previous.lastCrossS,
+              options.lapTimeWindow,
+            ),
+    };
+  });
+}
+
+/** One frame in, a new state and that frame's events out. Never mutates `state`. */
+export function stepTracker(
+  state: LapTrackerState,
+  frame: TrackerFrame,
+): TrackerStep {
+  const { options } = state;
+  const events: TrackerEvent[] = [];
+
+  if (!isValidFrame(frame)) {
+    return {
+      state: {
+        ...state,
+        last: null,
+        best: null,
+        lap: {
+          ...withReason(state.lap, "invalid_frame"),
+          startTimeS: null,
+          startFuel: null,
+        },
+      },
+      events,
+    };
+  }
+
+  const time = frame.SessionTime;
+  const dist = frame.LapDistPct;
+  const fuel = frame.FuelLevel;
+  const sessionNum = frame.SessionNum ?? null;
+
+  let lap = state.lap;
+  let wraps = state.wraps;
+  let base = state.base;
+  let best = state.best;
+  let stint = state.stint;
+  let stintCount = state.stintCount;
+  let stintLaps = state.stintLaps;
+  let greenLapTimes = state.greenLapTimes;
+
+  const endStint = (cause: StintEndCause, lapNumber: number): void => {
+    if (stint === null) {
+      return;
+    }
+    events.push({
+      type: "stint_ended",
+      stint,
+      cause,
+      sessionTimeS: time,
+      lap: lapNumber,
+      greenLaps: stintLaps.length,
+      fuelPerLap: stintSample(stintLaps),
+    });
+    stint = null;
+  };
+  const startStint = (cause: StintStartCause): void => {
+    stintCount += 1;
+    stint = stintCount;
+    stintLaps = [];
+    events.push({
+      type: "stint_started",
+      stint,
+      cause,
+      sessionTimeS: time,
+      lap: frame.Lap,
+    });
+  };
+
+  // 1. Break, restart or carry on along the lap.
+  const last = state.last;
+  let breakReason: LapExclusionReason | null = null;
+  if (last !== null) {
+    const dt = time - last.timeS;
+    const step = dist + wrapChange(last.dist, dist) - last.dist;
+    if (sessionNum !== last.sessionNum) {
+      breakReason = "session_change";
+    } else if (dt < 0 || dt > options.maxSampleGapS) {
+      breakReason = "time_gap";
+    } else if (Math.abs(step) > options.maxDistanceStep) {
+      breakReason = "position_jump";
+    }
+  }
+
+  if (last === null || breakReason !== null) {
+    if (!state.started) {
+      lap = withReason(lap, "joined_mid_lap");
+    } else if (breakReason !== null) {
+      lap = withReason(lap, breakReason);
+    }
+    lap = { ...lap, startTimeS: null, startFuel: null };
+    wraps = 0;
+    base = 0;
+    best = { progress: dist, timeS: time, fuel };
+    if (breakReason === "session_change") {
+      endStint("session_change", last?.lap ?? frame.Lap);
+    }
+  } else {
+    wraps += wrapChange(last.dist, dist);
+    const progress = dist + wraps;
+    if (best === null || progress > best.progress) {
+      const line = base + 1;
+      if (best !== null && progress >= line) {
+        const f = (line - best.progress) / (progress - best.progress);
+        const crossS = lerp(best.timeS, time, f);
+        const crossFuel = lerp(best.fuel, fuel, f);
+        const lapTimeS =
+          lap.startTimeS === null ? null : crossS - lap.startTimeS;
+        const fuelUsed =
+          lap.startFuel === null ? null : lap.startFuel - crossFuel;
+        if (
+          fuelUsed !== null &&
+          fuelUsed <= EPSILON &&
+          !lap.reasons.includes("refuel")
+        ) {
+          lap = withReason(lap, "no_fuel_used");
+        }
+        const lapNumber = lap.label ?? lap.lastLap;
+        const green = lap.reasons.length === 0;
+        events.push({
+          type: "lap_completed",
+          lap: lapNumber,
+          stint,
+          sessionTimeS: crossS,
+          lapTimeS,
+          fuelUsedLiters: fuelUsed,
+          classification: green ? "green" : "excluded",
+          reasons: [...lap.reasons],
+        });
+        if (green && fuelUsed !== null && lapTimeS !== null) {
+          stintLaps = [...stintLaps, { liters: fuelUsed, lap: lapNumber }];
+          greenLapTimes = pushWindow(
+            greenLapTimes,
+            lapTimeS,
+            options.lapTimeWindow,
+          );
+        }
+        lap = {
+          startTimeS: crossS,
+          startFuel: crossFuel,
+          reasons: [],
+          label: null,
+          lastLap: frame.Lap,
+        };
+        base = line;
+      }
+      best = { progress, timeS: time, fuel };
+      if (lap.label === null && progress - base >= 0.5) {
+        lap = { ...lap, label: frame.Lap };
+      }
+    }
+  }
+  lap = { ...lap, lastLap: frame.Lap };
+
+  // 2. Pit road and stints.
+  const onPit = pitStatus(frame, options);
+  const wasOnPit = state.onPitRoad;
+  if (!state.started || breakReason === "session_change") {
+    if (onPit === true) {
+      lap = withReason(lap, "out_lap");
+    } else {
+      startStint("session_start");
+    }
+  } else if (onPit === true && wasOnPit !== true) {
+    events.push({ type: "pit_entry", sessionTimeS: time, lap: frame.Lap });
+    lap = withReason(lap, "in_lap");
+    endStint("pit_entry", frame.Lap);
+  } else if (onPit === false && wasOnPit === true) {
+    events.push({ type: "pit_exit", sessionTimeS: time, lap: frame.Lap });
+    lap = withReason(lap, "out_lap");
+    startStint("pit_exit");
+  }
+  if (onPit === true) {
+    lap = withReason(lap, "pit");
+  } else if (onPit === null) {
+    lap = withReason(lap, "pit_unknown");
+  }
+
+  // 3. Flags, surface and tow.
+  if (
+    frame.SessionFlags !== undefined &&
+    (frame.SessionFlags & CAUTION_MASK) !== 0
+  ) {
+    lap = withReason(lap, "caution");
+  }
+  if (frame.PlayerTrackSurface === TRACK_SURFACE.OFF_TRACK) {
+    lap = withReason(lap, "off_track");
+  } else if (frame.PlayerTrackSurface === TRACK_SURFACE.NOT_IN_WORLD) {
+    lap = withReason(lap, "not_in_world");
+  }
+  if (frame.PlayerCarTowTime !== undefined && frame.PlayerCarTowTime > 0) {
+    lap = withReason(lap, "tow");
+  }
+
+  // 4. Refuel: a rise above the lowest level since the last refuel.
+  let fuelMin = state.fuelMin;
+  let refuel = state.refuel;
+  if (refuel === null) {
+    if (fuelMin === null || fuel < fuelMin.liters) {
+      fuelMin = { liters: fuel, timeS: time };
+    } else if (fuel - fuelMin.liters > options.refuelThresholdLiters) {
+      refuel = {
+        fromLiters: fuelMin.liters,
+        peakLiters: fuel,
+        startTimeS: fuelMin.timeS,
+        peakTimeS: time,
+        onPitRoad: onPit === true,
+      };
+      lap = withReason(lap, "refuel");
+      if (onPit !== true && stint !== null) {
+        endStint("refuel", frame.Lap);
+        startStint("refuel");
+      }
+    }
+  } else if (fuel > refuel.peakLiters + EPSILON) {
+    refuel = { ...refuel, peakLiters: fuel, peakTimeS: time };
+    lap = withReason(lap, "refuel");
+  } else if (time - refuel.peakTimeS >= options.refuelSettleS) {
+    events.push({
+      type: "refuel",
+      fromLiters: refuel.fromLiters,
+      toLiters: refuel.peakLiters,
+      startSessionTimeS: refuel.startTimeS,
+      endSessionTimeS: refuel.peakTimeS,
+      onPitRoad: refuel.onPitRoad,
+    });
+    refuel = null;
+    fuelMin = { liters: fuel, timeS: time };
+  }
+
+  return {
+    state: {
+      options,
+      last: { timeS: time, dist, sessionNum, lap: frame.Lap },
+      started: true,
+      wraps,
+      base,
+      best,
+      lap,
+      onPitRoad: onPit,
+      stint,
+      stintCount,
+      stintLaps,
+      greenLapTimes,
+      fuelLiters: fuel,
+      fuelMin,
+      refuel,
+      cars: updateCars(state.cars, frame, options),
+    },
+    events,
+  };
+}
+
+/** `stepTracker` over a whole recording, from a fresh state. */
+export function trackLaps(
+  frames: readonly TrackerFrame[],
+  options: LapTrackerOptions = {},
+): TrackerStep {
+  let state = initialTrackerState(options);
+  const events: TrackerEvent[] = [];
+  for (const frame of frames) {
+    const step = stepTracker(state, frame);
+    state = step.state;
+    events.push(...step.events);
+  }
+  return { state, events };
+}
+
+/**
+ * Per-stint median of green-lap fuel deltas, the planner's `fuelPerLap`.
+ * Null until the stint has a green lap. In the pits it is still the last
+ * stint's median.
+ */
+export function stintFuelPerLap(
+  state: LapTrackerState,
+): FuelPerLapSample | null {
+  return stintSample(state.stintLaps);
+}
+
+/** Median of the player's last green lap times. Null before the first one. */
+export function playerLapTimeS(state: LapTrackerState): number | null {
+  return median(state.greenLapTimes);
+}
+
+export type FuelUseRateOmittedReason =
+  | "no_density"
+  | "invalid_density"
+  | "no_fuel_use_rate"
+  | "invalid_fuel_use_rate";
+
+export type FuelUseRate =
+  | {
+      status: "ok";
+      kgPerHour: number;
+      densityKgPerLiter: number;
+      litersPerHour: number;
+      /** Liters per hour over one lap. Null without a lap time. */
+      litersPerLap: number | null;
+    }
+  | { status: "omitted"; reason: FuelUseRateOmittedReason };
+
+/**
+ * `FuelUsePerHour` is kg/h. It becomes liters only with a valid
+ * `DriverCarFuelKgPerLtr`; otherwise the rate is omitted. Nothing else
+ * depends on it: the fuel plan works from liters only.
+ */
+export function fuelUseRate(
+  fuelUsePerHourKg: number | null | undefined,
+  densityKgPerLiter: number | null | undefined,
+  lapTimeS: number | null = null,
+): FuelUseRate {
+  if (densityKgPerLiter === null || densityKgPerLiter === undefined) {
+    return { status: "omitted", reason: "no_density" };
+  }
+  if (
+    !(
+      Number.isFinite(densityKgPerLiter) &&
+      densityKgPerLiter >= FUEL_DENSITY_RANGE.min &&
+      densityKgPerLiter <= FUEL_DENSITY_RANGE.max
+    )
+  ) {
+    return { status: "omitted", reason: "invalid_density" };
+  }
+  if (fuelUsePerHourKg === null || fuelUsePerHourKg === undefined) {
+    return { status: "omitted", reason: "no_fuel_use_rate" };
+  }
+  if (!(Number.isFinite(fuelUsePerHourKg) && fuelUsePerHourKg >= 0)) {
+    return { status: "omitted", reason: "invalid_fuel_use_rate" };
+  }
+  const litersPerHour = fuelUsePerHourKg / densityKgPerLiter;
+  return {
+    status: "ok",
+    kgPerHour: fuelUsePerHourKg,
+    densityKgPerLiter,
+    litersPerHour,
+    litersPerLap:
+      lapTimeS !== null && Number.isFinite(lapTimeS) && lapTimeS > 0
+        ? (litersPerHour * lapTimeS) / 3600
+        : null,
+  };
+}
+
+export type LapsLeftUnknownReason =
+  | "no_session_laps"
+  | "invalid_session_laps"
+  | "no_time_remaining"
+  | "clock_not_started"
+  | "no_positions"
+  | "leader_unknown"
+  | "leader_not_in_frame"
+  | "unknown_leader_lap_time"
+  | "unknown_player_lap_time";
+
+export type LapsLeft =
+  | {
+      status: "ok";
+      kind: "laps";
+      /** `SessionLapsRemainEx` as iRacing sends it. */
+      lapsRemaining: number;
+      distance: RaceDistance;
+    }
+  | {
+      status: "ok";
+      kind: "timed";
+      /** Player line crossings until the flag, counting the current lap. */
+      lapsRemaining: number;
+      secondsRemaining: number;
+      /** Seconds until the leader takes the flag. */
+      leaderFinishInS: number;
+      leaderCarIdx: number;
+      /** Null when `playerCarIdx` was not given. */
+      leaderIsPlayer: boolean | null;
+      leaderLapTimeS: number;
+      /** Measured here from line crossings, or the SDK's last lap until then. */
+      leaderLapTimeSource: "measured" | "sdk_last_lap";
+      leaderLapFraction: number;
+      playerLapTimeS: number;
+      distance: RaceDistance;
+      assumptions: FuelAssumption[];
+    }
+  | { status: "unknown"; reasons: LapsLeftUnknownReason[] };
+
+/**
+ * Laps the player still has to start. Lap-limited sessions use
+ * `SessionLapsRemainEx`. Timed sessions (32767) follow the overall leader's
+ * clock: the race ends at the leader's first crossing at or after zero. The
+ * leader is the car with `CarIdxPosition` 1; when its data is not in the
+ * frame the result is unknown, never the player as a stand-in. Call with the
+ * same frame just passed to `stepTracker`.
+ */
+export function lapsLeft(
+  state: LapTrackerState,
+  frame: TrackerFrame,
+): LapsLeft {
+  const raw = frame.SessionLapsRemainEx;
+  if (raw === undefined) {
+    return { status: "unknown", reasons: ["no_session_laps"] };
+  }
+  if (!(Number.isInteger(raw) && raw >= 0)) {
+    return { status: "unknown", reasons: ["invalid_session_laps"] };
+  }
+  const laps = sessionLapsRemaining(raw);
+  if (laps !== null) {
+    return {
+      status: "ok",
+      kind: "laps",
+      lapsRemaining: laps,
+      distance: { kind: "laps", lapsRemaining: laps },
+    };
+  }
+
+  const secondsRemaining = frame.SessionTimeRemain;
+  if (secondsRemaining === undefined || !Number.isFinite(secondsRemaining)) {
+    return { status: "unknown", reasons: ["no_time_remaining"] };
+  }
+  if (secondsRemaining < 0) {
+    return { status: "unknown", reasons: ["clock_not_started"] };
+  }
+  const positions = frame.CarIdxPosition;
+  if (positions === undefined) {
+    return { status: "unknown", reasons: ["no_positions"] };
+  }
+  const leaderCarIdx = positions.indexOf(1);
+  if (leaderCarIdx < 0) {
+    return { status: "unknown", reasons: ["leader_unknown"] };
+  }
+  const leaderDist = frame.CarIdxLapDistPct?.[leaderCarIdx];
+  if (
+    leaderDist === undefined ||
+    !(Number.isFinite(leaderDist) && leaderDist >= 0 && leaderDist <= 1)
+  ) {
+    return { status: "unknown", reasons: ["leader_not_in_frame"] };
+  }
+
+  const reasons: LapsLeftUnknownReason[] = [];
+  const measured = median(state.cars[leaderCarIdx]?.lapTimes ?? []);
+  const sdkLast = frame.CarIdxLastLapTime?.[leaderCarIdx];
+  let leaderLapTimeS: number | null = null;
+  let leaderLapTimeSource: "measured" | "sdk_last_lap" = "measured";
+  if (measured !== null && measured > 0) {
+    leaderLapTimeS = measured;
+  } else if (sdkLast !== undefined && Number.isFinite(sdkLast) && sdkLast > 0) {
+    leaderLapTimeS = sdkLast;
+    leaderLapTimeSource = "sdk_last_lap";
+  } else {
+    reasons.push("unknown_leader_lap_time");
+  }
+  const playerLap = playerLapTimeS(state);
+  if (playerLap === null) {
+    reasons.push("unknown_player_lap_time");
+  }
+  if (leaderLapTimeS === null || playerLap === null) {
+    return { status: "unknown", reasons };
+  }
+
+  const leaderLapFraction = leaderDist >= 1 ? 0 : leaderDist;
+  const playerLapFraction = frame.LapDistPct >= 1 ? 0 : frame.LapDistPct;
+  const leaderFinishInS = timedRaceEndSeconds(secondsRemaining, {
+    lapTimeS: leaderLapTimeS,
+    lapFraction: leaderLapFraction,
+  });
+  const lapsRemaining = playerLapsToFlag(leaderFinishInS, {
+    lapTimeS: playerLap,
+    lapFraction: playerLapFraction,
+  });
+  const playerCarIdx = state.options.playerCarIdx;
+  return {
+    status: "ok",
+    kind: "timed",
+    lapsRemaining,
+    secondsRemaining,
+    leaderFinishInS,
+    leaderCarIdx,
+    leaderIsPlayer:
+      playerCarIdx === null ? null : playerCarIdx === leaderCarIdx,
+    leaderLapTimeS,
+    leaderLapTimeSource,
+    leaderLapFraction,
+    playerLapTimeS: playerLap,
+    distance: {
+      kind: "timed",
+      secondsRemaining,
+      leader: { lapTimeS: leaderLapTimeS, lapFraction: leaderLapFraction },
+    },
+    assumptions: [
+      "timed_race_ends_at_leader_first_crossing_after_zero",
+      "player_laps_follow_leader_finish",
+    ],
+  };
+}
