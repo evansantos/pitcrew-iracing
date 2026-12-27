@@ -225,6 +225,7 @@
     "throttleSeries": "Throttle (%)",
     "brakeSeries": "Brake (%)",
     "compareEmpty": "The comparison lap has no recorded frames.",
+    "compareTruncated": "Lap {lap} is very long, so only its first part is shown for comparison.",
     "deltaChart": "Time gained or lost against the comparison lap, by lap distance",
     "deltaSeries": "Delta to lap {lap} (s)",
     "comparison": "Lap comparison",

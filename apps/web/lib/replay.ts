@@ -127,23 +127,42 @@ function withNeighbours(
 }
 
 /**
+ * Laps the replay keeps in memory. A long lap is tens of thousands of
+ * frames, so a session of many laps must not keep them all.
+ */
+export const LAP_CACHE_SIZE = 8;
+
+/**
  * Remembers each lap's request so switching back and forth reads it once.
- * A failed request is forgotten, so picking the lap again retries it.
+ * Only the `LAP_CACHE_SIZE` most recently used laps are kept. A failed
+ * request is forgotten, so picking the lap again retries it.
  */
 export function cachedLapLoader(
   load: (lap: number) => Promise<LoadedLap>,
 ): (lap: number) => Promise<LoadedLap> {
+  // A Map keeps insertion order, so the first key is the least recently used.
   const cache = new Map<number, Promise<LoadedLap>>();
   return (lap) => {
     const cached = cache.get(lap);
     if (cached !== undefined) {
+      cache.delete(lap);
+      cache.set(lap, cached);
       return cached;
     }
     const request = load(lap);
     cache.set(lap, request);
     request.catch(() => {
-      cache.delete(lap);
+      if (cache.get(lap) === request) {
+        cache.delete(lap);
+      }
     });
+    while (cache.size > LAP_CACHE_SIZE) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) {
+        break;
+      }
+      cache.delete(oldest);
+    }
     return request;
   };
 }

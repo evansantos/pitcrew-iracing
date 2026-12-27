@@ -225,6 +225,7 @@
     "throttleSeries": "Acelerador (%)",
     "brakeSeries": "Freio (%)",
     "compareEmpty": "A volta de comparação não tem quadros gravados.",
+    "compareTruncated": "A volta {lap} é muito longa, então só a primeira parte aparece na comparação.",
     "deltaChart": "Tempo ganho ou perdido contra a volta de comparação, pela distância na volta",
     "deltaSeries": "Diferença para a volta {lap} (s)",
     "comparison": "Comparação de voltas",

@@ -15,6 +15,7 @@ import { live } from "@/lib/live/test-fixtures";
 import type { LoadedLap, ReplayLap } from "@/lib/replay";
 import { lapLoad } from "@/lib/replay-test-fixtures";
 import en from "@/messages/en.json";
+import ptBR from "@/messages/pt-BR.json";
 import { ReplayPlayer } from "./replay-player";
 
 /** jsdom has no canvas, so uPlot is replaced by a recorder. */
@@ -101,6 +102,7 @@ function renderPlayer(
     laps?: ReplayLap[];
     units?: UnitSystem;
     loadLap?: (lap: number) => Promise<LoadedLap>;
+    locale?: "en" | "pt-BR";
   } = {},
 ) {
   const loadLap =
@@ -112,7 +114,11 @@ function renderPlayer(
       truncated: false,
     }));
   const view = render(
-    <NextIntlClientProvider locale="en" messages={en} timeZone="UTC">
+    <NextIntlClientProvider
+      locale={options.locale ?? "en"}
+      messages={options.locale === "pt-BR" ? ptBR : en}
+      timeZone="UTC"
+    >
       <ReplayPlayer
         laps={options.laps ?? LAPS}
         units={options.units ?? "metric"}
@@ -200,6 +206,37 @@ describe("ReplayPlayer", () => {
     // Play again from the end starts over.
     fireEvent.click(screen.getByRole("button", { name: "Play" }));
     expect((slider as HTMLInputElement).value).toBe("0");
+  });
+
+  it("writes playback speeds the way the user's language does", async () => {
+    renderPlayer({ locale: "pt-BR" });
+    await screen.findByRole("slider");
+    const speeds = within(screen.getByRole("group", { name: ptBR.replay.rate }))
+      .getAllByRole("button")
+      .map((button) => button.textContent);
+    expect(speeds).toEqual(["0,5×", "1×", "2×", "4×"]);
+  });
+
+  it("says when the comparison lap was cut short", async () => {
+    const loadLap = vi.fn(async (lap: number) => ({
+      frames: lapFrames(lap),
+      before: [],
+      after: [],
+      truncated: lap === 4,
+    }));
+    renderPlayer({ loadLap });
+    await screen.findByRole("slider");
+    expect(screen.queryByText(/Lap 4 is very long/)).toBeNull();
+    fireEvent.change(screen.getByRole("combobox", { name: "Compare with" }), {
+      target: { value: "4" },
+    });
+    expect(
+      await screen.findByText(
+        "Lap 4 is very long, so only its first part is shown for comparison.",
+      ),
+    ).toBeTruthy();
+    // The selected lap was read whole, so its own notice stays away.
+    expect(screen.queryByText(en.replay.truncated)).toBeNull();
   });
 
   it("overlays a comparison lap's speed on the speed chart", async () => {

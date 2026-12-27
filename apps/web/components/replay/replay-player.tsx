@@ -147,6 +147,7 @@ function LapReplay({
 }) {
   const t = useTranslations("replay");
   const locale = useLocale();
+  const format = useFormatter();
   const { frames, truncated } = loaded;
   const times = useMemo(
     () => frames.map((frame) => frame.SessionTime),
@@ -215,7 +216,7 @@ function LapReplay({
                 )}
                 onClick={() => playback.setRate(rate)}
               >
-                {t("rateOption", { rate })}
+                {t("rateOption", { rate: format.number(rate) })}
               </button>
             ))}
           </fieldset>
@@ -245,6 +246,14 @@ function LapReplay({
           compare.status === "ready" &&
           compare.frames.length === 0 && (
             <p className="text-sm">{t("compareEmpty")}</p>
+          )}
+        {compareLap !== null &&
+          compare.status === "ready" &&
+          compare.frames.length > 0 &&
+          compare.truncated && (
+            <p className="text-sm">
+              {t("compareTruncated", { lap: compareLap })}
+            </p>
           )}
         <ReplayTraces
           primary={primaryTrace}
