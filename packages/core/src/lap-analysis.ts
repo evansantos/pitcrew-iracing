@@ -92,13 +92,17 @@ export interface RecordedLap {
   /** Samples skipped because lap distance stepped backwards. */
   backwardSamples: number;
   /**
-   * True when a short hole of bad samples was bridged on this lap, including
-   * a hole that straddles the start or finish line.
+   * True when a short hole of invalid samples was bridged on this lap,
+   * including a hole that straddles the start or finish line. Ordinary
+   * missing frames are not counted: they were already interpolated before
+   * EVA-81, and a stored recording never contains `LapDistPct` -1 because
+   * the wire schema rejects it.
    */
   bridged: boolean;
   /**
-   * Bad samples skipped in bridged holes that overlap this lap. A hole on
-   * the line counts on both laps it interpolates.
+   * Invalid samples skipped in bridged holes that overlap this lap. A hole
+   * on the line counts on both laps it interpolates. Missing frames are
+   * not included.
    */
   bridgedSamples: number;
   /**

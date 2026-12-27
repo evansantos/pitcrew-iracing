@@ -917,6 +917,38 @@ describe("splitLaps, bridged holes and the gap limit (EVA-87)", () => {
     expect(analysis.bestLapIndex).toBe(0);
     expect(analysis.deltas[0]?.referenceLap).toBe(analysis.laps[0]?.lap);
   });
+
+  it("when every lap is bridged, the fastest bridged lap is the reference", () => {
+    // Same three laps, one NaN in each: A 90, B 89.5, C 90.25. No clean lap
+    // remains, so B is the best again.
+    const samples = threeLapSamples().map((sample) =>
+      sample.SessionTime === 50 ||
+      sample.SessionTime === 120 ||
+      sample.SessionTime === 220
+        ? { ...sample, Speed: Number.NaN }
+        : sample,
+    );
+    const split = ok(splitLaps(samples));
+    expect(split.laps).toHaveLength(3);
+    expect(split.laps.every((lap) => lap.bridged)).toBe(true);
+    expect(bestLapIndex(split.laps)).toBe(1);
+    const analysis = analyzeLaps(samples, { gridPoints: 7 });
+    if (analysis.status !== "ok") {
+      throw new Error("expected analysis");
+    }
+    expect(analysis.bestLapIndex).toBe(1);
+  });
+
+  it("missing frames are interpolated without marking the lap bridged", () => {
+    // bridged counts skipped invalid samples, not ordinary missing frames.
+    const samples = constantSamples({ endS: 330 }).filter(
+      (sample) => sample.SessionTime !== 150,
+    );
+    const split = ok(splitLaps(samples));
+    expect(split.laps).toHaveLength(3);
+    expect(split.laps.every((lap) => !lap.bridged)).toBe(true);
+    expect(split.laps.every((lap) => lap.bridgedSamples === 0)).toBe(true);
+  });
 });
 
 describe("lapTrace", () => {

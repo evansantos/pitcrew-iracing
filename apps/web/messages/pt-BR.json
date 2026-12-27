@@ -202,7 +202,7 @@
     "lapFailed": "Não foi possível carregar esta volta. Tente de novo em instantes.",
     "lapEmpty": "Esta volta não tem quadros gravados.",
     "truncated": "Esta volta é muito longa, então só a primeira parte aparece.",
-    "bridged": "Esta volta tem um trecho curto preenchido a partir dos quadros vizinhos, então ela não entra como melhor volta.",
+    "bridged": "Esta volta tem um trecho curto preenchido a partir dos quadros vizinhos, então ela não é escolhida como melhor volta quando existe uma volta limpa.",
     "loadingCompare": "Carregando a volta de comparação…",
     "compareFailed": "Não foi possível carregar a volta de comparação.",
     "player": "Reprodução",
