@@ -210,11 +210,12 @@ describe("createApiClient", () => {
     const page = await api.frames("a/b", {
       fromLap: 2,
       toLap: 2,
+      neighbourFrames: 40,
       limit: 5000,
       cursor: "0:500",
     });
     expect(calls[0]?.url).toBe(
-      "https://api.pit.example/api/sessions/a%2Fb/frames?fromLap=2&toLap=2&limit=5000&cursor=0%3A500",
+      "https://api.pit.example/api/sessions/a%2Fb/frames?fromLap=2&toLap=2&neighbourFrames=40&limit=5000&cursor=0%3A500",
     );
     expect(calls[0]?.init.method).toBe("GET");
     expect(page.nextCursor).toBe("1:20");

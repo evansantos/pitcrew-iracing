@@ -40,6 +40,7 @@ export {
   apiShareLinkListSchema,
   apiShareLinkSchema,
   apiShareLiveTicketSchema,
+  MAX_NEIGHBOUR_FRAMES,
 } from "./api.js";
 export type { CarIdxArrays } from "./car-idx.js";
 export { carIdxLengthMismatch } from "./car-idx.js";

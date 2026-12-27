@@ -77,9 +77,10 @@ export interface LoadedLap {
 /**
  * Reads one lap's recorded frames with a few from the laps either side.
  *
- * The server filters by `Lap` and reads in recorded order, so the previous
- * lap comes in whole; only its last `NEIGHBOUR_FRAMES` are kept. Reading
- * stops once that many frames of the next lap have arrived.
+ * The server sends only the last `NEIGHBOUR_FRAMES` of the previous lap and
+ * the first `NEIGHBOUR_FRAMES` of the next, and ends the read after those.
+ * The trim below still runs, so a page with more neighbour frames than asked
+ * gives the same lap.
  */
 export async function loadLapFrames(
   api: Pick<ApiClient, "frames">,
@@ -91,8 +92,9 @@ export async function loadLapFrames(
   let cursor: string | null = null;
   for (let page = 0; page < MAX_FRAME_PAGES; page += 1) {
     const result = await api.frames(sessionId, {
-      fromLap: Math.max(0, lap - 1),
-      toLap: lap + 1,
+      fromLap: lap,
+      toLap: lap,
+      neighbourFrames: NEIGHBOUR_FRAMES,
       limit: FRAME_PAGE_LIMIT,
       cursor,
     });

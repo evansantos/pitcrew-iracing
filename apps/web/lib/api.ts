@@ -46,6 +46,11 @@ export interface FrameQuery {
   fromLap?: number;
   /** Last iRacing `Lap` value to include. */
   toLap?: number;
+  /**
+   * Also return the last N frames of lap `fromLap - 1` and the first N of
+   * lap `toLap + 1`, 0 to `MAX_NEIGHBOUR_FRAMES`. The read ends after those N.
+   */
+  neighbourFrames?: number;
   /** Keep every nth matching frame, 1 to 1000. */
   every?: number;
   /** Frames per page, 1 to 5000. The server's default is 500. */
@@ -207,7 +212,13 @@ export function createApiClient(options: ApiClientOptions): ApiClient {
 
 function frameQueryString(query: FrameQuery): string {
   const params = new URLSearchParams();
-  for (const key of ["fromLap", "toLap", "every", "limit"] as const) {
+  for (const key of [
+    "fromLap",
+    "toLap",
+    "neighbourFrames",
+    "every",
+    "limit",
+  ] as const) {
     const value = query[key];
     if (value !== undefined) {
       params.set(key, String(value));

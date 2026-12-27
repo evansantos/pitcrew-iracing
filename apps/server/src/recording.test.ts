@@ -24,6 +24,7 @@ import {
   BOOT_TIME_WIDTH,
   chunkFileName,
   compareChunkKeys,
+  type FramePageQuery,
   iracingSessionKey,
   nextChunkIndex,
   pageFrames,
@@ -173,6 +174,307 @@ describe("chunk key order", () => {
       next,
     ]);
     expect([stamped, legacy].sort()).toEqual([stamped, legacy]);
+  });
+});
+
+interface TestFrame {
+  type: string;
+  payload: { Lap: number; SessionTime: number };
+}
+
+/** Writes frames as gzip NDJSON chunks of `perChunk` lines and counts reads. */
+async function chunkedRecording(
+  frames: readonly TestFrame[],
+  perChunk: number,
+) {
+  const store = new MemoryObjectStore();
+  const prefix = "owner/sessions/neighbours/";
+  let chunks = 0;
+  for (let start = 0; start < frames.length; start += perChunk) {
+    const text = frames
+      .slice(start, start + perChunk)
+      .map((frame) => `${JSON.stringify(frame)}\n`)
+      .join("");
+    await store.put(
+      `${prefix}chunks/${String(chunks).padStart(6, "0")}.ndjson.gz`,
+      new Uint8Array(gzipSync(Buffer.from(text))),
+      "application/gzip",
+    );
+    chunks += 1;
+  }
+  const reads = { count: 0 };
+  const original = store.get.bind(store);
+  store.get = (key) => {
+    reads.count += 1;
+    return original(key);
+  };
+  return { store, prefix, chunks, reads };
+}
+
+function lapFrames(lap: number, count: number, startTime: number): TestFrame[] {
+  return Array.from({ length: count }, (_, index) => ({
+    type: "relay.raw_frame",
+    payload: { Lap: lap, SessionTime: startTime + index },
+  }));
+}
+
+function times(frames: readonly unknown[], lap: number): number[] {
+  return (frames as TestFrame[])
+    .filter((frame) => frame.payload.Lap === lap)
+    .map((frame) => frame.payload.SessionTime)
+    .sort((a, b) => a - b);
+}
+
+/** Every page of a query, followed by its cursors. */
+async function allPages(
+  store: MemoryObjectStore,
+  prefix: string,
+  query: Omit<FramePageQuery, "cursor">,
+): Promise<unknown[]> {
+  const frames: unknown[] = [];
+  let cursor: string | null = null;
+  for (let page = 0; page < 100; page += 1) {
+    const result = await pageFrames(store, prefix, { ...query, cursor });
+    frames.push(...result.frames);
+    cursor = result.nextCursor;
+    if (cursor === null) {
+      return frames;
+    }
+  }
+  throw new Error("too many pages");
+}
+
+describe("frame pages with neighbour frames", () => {
+  const recording = [
+    ...lapFrames(1, 100, 0),
+    ...lapFrames(2, 60, 100),
+    ...lapFrames(3, 100, 160),
+    ...lapFrames(4, 100, 260),
+    ...lapFrames(5, 100, 360),
+  ];
+
+  it("returns the lap with a bounded tail and head, and stops reading after the head", async () => {
+    const { store, prefix, chunks, reads } = await chunkedRecording(
+      recording,
+      10,
+    );
+    const page = await pageFrames(store, prefix, {
+      fromLap: 3,
+      toLap: 3,
+      neighbourFrames: 5,
+      every: 1,
+      limit: 5000,
+      cursor: null,
+    });
+    expect(page.nextCursor).toBeNull();
+    expect(page.frames).toHaveLength(5 + 100 + 5);
+    expect(times(page.frames, 2)).toEqual([155, 156, 157, 158, 159]);
+    expect(times(page.frames, 3)).toHaveLength(100);
+    expect(times(page.frames, 4)).toEqual([260, 261, 262, 263, 264]);
+    // Chunks up to the head of lap 4 are read; lap 4's rest and lap 5 are not.
+    expect(reads.count).toBe(Math.ceil((100 + 60 + 100 + 5) / 10));
+    expect(reads.count).toBeLessThan(chunks);
+  });
+
+  it("matches the old full read of the neighbouring laps after trimming", async () => {
+    const { store, prefix } = await chunkedRecording(recording, 7);
+    const old = await allPages(store, prefix, {
+      fromLap: 2,
+      toLap: 4,
+      every: 1,
+      limit: 50,
+    });
+    const bounded = await allPages(store, prefix, {
+      fromLap: 3,
+      toLap: 3,
+      neighbourFrames: 40,
+      every: 1,
+      limit: 50,
+    });
+    expect(times(bounded, 2)).toEqual(times(old, 2).slice(-40));
+    expect(times(bounded, 3)).toEqual(times(old, 3));
+    expect(times(bounded, 4)).toEqual(times(old, 4).slice(0, 40));
+    expect(bounded).toHaveLength(40 + 100 + 40);
+  });
+
+  it("keeps frames stamped with the previous lap after the lap began", async () => {
+    const stray = {
+      type: "relay.raw_frame",
+      payload: { Lap: 1, SessionTime: 101.5 },
+    };
+    const { store, prefix } = await chunkedRecording(
+      [
+        ...lapFrames(1, 10, 0),
+        ...lapFrames(2, 2, 100),
+        stray,
+        ...lapFrames(2, 3, 102),
+        ...lapFrames(3, 10, 200),
+      ],
+      4,
+    );
+    const page = await pageFrames(store, prefix, {
+      fromLap: 2,
+      toLap: 2,
+      neighbourFrames: 3,
+      every: 1,
+      limit: 5000,
+      cursor: null,
+    });
+    expect(times(page.frames, 1)).toEqual([7, 8, 9, 101.5]);
+    expect(times(page.frames, 2)).toEqual([100, 101, 102, 103, 104]);
+    expect(times(page.frames, 3)).toEqual([200, 201, 202]);
+  });
+
+  it("asks for no tail at lap 0 and reads to the end when the next lap is short", async () => {
+    const { store, prefix, chunks, reads } = await chunkedRecording(
+      [...lapFrames(0, 20, 0), ...lapFrames(1, 3, 20)],
+      5,
+    );
+    const page = await pageFrames(store, prefix, {
+      fromLap: 0,
+      toLap: 0,
+      neighbourFrames: 10,
+      every: 1,
+      limit: 5000,
+      cursor: null,
+    });
+    expect(page.nextCursor).toBeNull();
+    expect(times(page.frames, 0)).toHaveLength(20);
+    expect(times(page.frames, 1)).toEqual([20, 21, 22]);
+    expect(reads.count).toBe(chunks);
+  });
+
+  it("stops at the first frame of the next lap with zero neighbours", async () => {
+    const { store, prefix } = await chunkedRecording(recording, 10);
+    const page = await pageFrames(store, prefix, {
+      fromLap: 2,
+      toLap: 2,
+      neighbourFrames: 0,
+      every: 1,
+      limit: 5000,
+      cursor: null,
+    });
+    expect(page.nextCursor).toBeNull();
+    expect(times(page.frames, 1)).toEqual([]);
+    expect(times(page.frames, 2)).toHaveLength(60);
+    expect(times(page.frames, 3)).toEqual([]);
+  });
+
+  it("downsamples only the requested laps and keeps the old filter without the param", async () => {
+    const { store, prefix } = await chunkedRecording(recording, 10);
+    const sampled = await pageFrames(store, prefix, {
+      fromLap: 2,
+      toLap: 2,
+      neighbourFrames: 4,
+      every: 10,
+      limit: 5000,
+      cursor: null,
+    });
+    expect(times(sampled.frames, 1)).toHaveLength(4);
+    expect(times(sampled.frames, 2)).toHaveLength(6);
+    expect(times(sampled.frames, 3)).toHaveLength(4);
+    const plain = await pageFrames(store, prefix, {
+      fromLap: 2,
+      toLap: 2,
+      every: 1,
+      limit: 5000,
+      cursor: null,
+    });
+    expect(times(plain.frames, 1)).toEqual([]);
+    expect(times(plain.frames, 2)).toHaveLength(60);
+    expect(times(plain.frames, 3)).toEqual([]);
+  });
+
+  it("redacts the neighbour frames like the rest of the page", async () => {
+    const { store, prefix } = await chunkedRecording(
+      [
+        ...lapFrames(1, 3, 0).map((frame) => ({
+          ...frame,
+          payload: { ...frame.payload, UserName: "Eve", MemberID: 99 },
+        })),
+        ...lapFrames(2, 3, 10),
+        ...lapFrames(3, 3, 20).map((frame) => ({
+          ...frame,
+          payload: { ...frame.payload, UserName: "Eve", MemberID: 99 },
+        })),
+      ],
+      2,
+    );
+    const page = await pageFrames(store, prefix, {
+      fromLap: 2,
+      toLap: 2,
+      neighbourFrames: 2,
+      every: 1,
+      limit: 5000,
+      cursor: null,
+    });
+    expect(page.frames).toHaveLength(7);
+    expect(JSON.stringify(page.frames)).not.toContain("Eve");
+    expect(JSON.stringify(page.frames)).not.toContain("MemberID");
+  });
+
+  it("pages across late previous-lap frames with named cursors and no gaps", async () => {
+    const late = [1, 2, 3, 4, 5].map((step) => ({
+      type: "relay.raw_frame",
+      payload: { Lap: 1, SessionTime: 101 + step / 10 },
+    }));
+    const { store, prefix } = await chunkedRecording(
+      [
+        ...lapFrames(1, 10, 0),
+        ...lapFrames(2, 2, 100),
+        ...late,
+        ...lapFrames(2, 3, 102),
+        ...lapFrames(3, 10, 200),
+      ],
+      4,
+    );
+    const query = {
+      fromLap: 2,
+      toLap: 2,
+      neighbourFrames: 3,
+      every: 1,
+    };
+    const whole = await pageFrames(store, prefix, {
+      ...query,
+      limit: 5000,
+      cursor: null,
+    });
+    const order = (frames: readonly unknown[]) =>
+      (frames as TestFrame[]).map((frame) => frame.payload.SessionTime);
+    expect(order(whole.frames)).toEqual([
+      7, 8, 9, 100, 101, 101.1, 101.2, 101.3, 101.4, 101.5, 102, 103, 104, 200,
+      201, 202,
+    ]);
+
+    const pages: unknown[][] = [];
+    const cursors: string[] = [];
+    let cursor: string | null = null;
+    do {
+      const page = await pageFrames(store, prefix, {
+        ...query,
+        limit: 6,
+        cursor,
+      });
+      pages.push(page.frames);
+      cursor = page.nextCursor;
+      if (cursor !== null) {
+        cursors.push(cursor);
+      }
+    } while (cursor !== null && pages.length < 20);
+
+    // The first page fills on a late lap 1 frame, so its cursor comes from
+    // the late previous-lap path; the second fills inside lap 2.
+    expect(cursors).toHaveLength(2);
+    expect(order(pages[0] ?? [])).toEqual([7, 8, 9, 100, 101, 101.1]);
+    expect(order(pages[1] ?? [])[0]).toBe(101.2);
+    for (const next of cursors) {
+      expect(next).not.toMatch(/^\d+:\d+$/);
+      expect(next).toMatch(/^[A-Za-z0-9_-]+$/);
+      expect(Buffer.from(next, "base64url").toString("utf8")).toMatch(
+        /^\d{6}\.ndjson\.gz:\d+$/,
+      );
+    }
+    expect(order(pages.flat())).toEqual(order(whole.frames));
   });
 });
 
@@ -623,6 +925,57 @@ describe("session recordings", () => {
     expect(allowed.json().frames.length).toBeGreaterThan(0);
     await app.close();
     expect(bob.id).not.toBe(alice.id);
+  });
+
+  it("checks neighbourFrames and serves a lap with its neighbours", async () => {
+    const owner = await createUser(database.db, "clerk_frames_neighbours");
+    const device = await createRelayDevice(database.db, owner.id, "rig");
+    const session = await createSession(database.db, {
+      ownerUserId: owner.id,
+      relayDeviceId: device.id,
+      trackName: "Spa",
+      carName: "GT3",
+      sessionType: "race",
+      startedAt: new Date("2026-06-01T12:00:00.000Z"),
+      recordingObjectKey: null,
+    });
+    const store = new MemoryObjectStore();
+    const recorder = new SessionRecorder(database.db, store, silentLog, 32);
+    await recorder.accept(
+      ingested(owner.id, device.id, infoMessage(session.id, 0, 4)),
+    );
+    for (let seq = 1; seq <= 9; seq += 1) {
+      const lap = Math.ceil(seq / 3);
+      await recorder.accept(
+        ingested(owner.id, device.id, rawFrame(session.id, seq, lap, 90)),
+      );
+    }
+    await recorder.settled();
+    await recorder.flush(owner.id, session.id);
+    const app = await buildServer(
+      loadConfig({ NODE_ENV: "test", DATABASE_URL: database.databaseUrl }),
+      { database: database.db, verifier, objectStore: store },
+    );
+    const headers = { authorization: "Bearer user.clerk_frames_neighbours" };
+    for (const bad of ["201", "-1", "1.5", "many"]) {
+      const refused = await app.inject({
+        method: "GET",
+        url: `/api/sessions/${session.id}/frames?fromLap=2&toLap=2&neighbourFrames=${bad}`,
+        headers,
+      });
+      expect(refused.statusCode).toBe(400);
+    }
+    const page = await app.inject({
+      method: "GET",
+      url: `/api/sessions/${session.id}/frames?fromLap=2&toLap=2&neighbourFrames=1`,
+      headers,
+    });
+    expect(page.statusCode).toBe(200);
+    const laps = (
+      page.json() as { frames: Array<{ payload: { Lap: number } }> }
+    ).frames.map((frame) => frame.payload.Lap);
+    expect(laps).toEqual([1, 2, 2, 2, 3]);
+    await app.close();
   });
 
   it("pages and downsamples without reading every later chunk", async () => {

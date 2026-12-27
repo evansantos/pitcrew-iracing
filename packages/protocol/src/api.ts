@@ -106,12 +106,19 @@ export type ApiShareLinkCreated = z.infer<typeof apiShareLinkCreatedSchema>;
  * messages around them. Items stay unknown here so a new message type in a
  * recording does not break the page; readers check each item by its type.
  * Pass `nextCursor` back as `cursor` for the next page. Null on the last one.
+ *
+ * With `neighbourFrames=N` the page also holds the last N frames of lap
+ * `fromLap - 1` and the first N of lap `toLap + 1`, and the read ends after
+ * those N. N runs from 0 to `MAX_NEIGHBOUR_FRAMES`.
  */
 export const apiFramePageSchema = z.object({
   frames: z.array(z.unknown()),
   nextCursor: z.string().min(1).nullable(),
 });
 export type ApiFramePage = z.infer<typeof apiFramePageSchema>;
+
+/** Most `neighbourFrames` one frames request may ask for. */
+export const MAX_NEIGHBOUR_FRAMES = 200;
 
 /** Every error the API sends. `requestId` matches the `x-request-id` header. */
 export const apiErrorSchema = z.object({
