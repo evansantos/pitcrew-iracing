@@ -23,6 +23,7 @@ describe("lap tracker race generator", () => {
       checkered: true,
       flagDrop: true,
       inheritP1AfterReturn: false,
+      inheritP1OnReturn: false,
       leaderSlotMinusOne: true,
     });
     expect(race.frames.length).toBe(race.truth.length);

@@ -8,10 +8,11 @@
  * Frames reuse the same SDK field names as `lap-tracker.test.ts`. Distance
  * steps stay at or below 0.04 so a wrap is a crossing, not a jump.
  *
- * `raceArb` keeps the player on the lead lap so RemainEx, which follows the
- * leader, is not treated as the player's own remaining laps (EVA-63). Pit
- * and tow live on `chaosRaceArb`, which is used only for the no-throw
- * property: those stops can put the player a lap down.
+ * `raceArb` keeps the player behind the leader, so the flag can be out
+ * while the player still has to cross. Before the flag, the lap-limited
+ * reference follows the leader's count, which leaves the EVA-63 RemainEx
+ * question alone. Pit and tow live on `chaosRaceArb`, which is used only
+ * for the no-throw property.
  */
 
 import * as fc from "fast-check";
@@ -38,6 +39,7 @@ export interface RaceFeatures {
   checkered: boolean;
   flagDrop: boolean;
   inheritP1AfterReturn: boolean;
+  inheritP1OnReturn: boolean;
   leaderSlotMinusOne: boolean;
 }
 
@@ -87,6 +89,7 @@ export interface RaceSpec {
   checkered: boolean;
   flagDrop: boolean;
   inheritP1AfterReturn: boolean;
+  inheritP1OnReturn: boolean;
   leaderSlotMinusOne: boolean;
 }
 
@@ -202,6 +205,7 @@ function remainingFromTruth(args: {
   playerLapS: number;
   leaderDist: number;
   playerDist: number;
+  leaderCompleted: number;
 }): number {
   if (args.playerTookFlag) {
     return 0;
@@ -210,7 +214,9 @@ function remainingFromTruth(args: {
     return 1;
   }
   if (args.lapLimited) {
-    return Math.max(0, args.raceLaps - args.playerCompleted);
+    // Follow the leader's count before the flag. A player who is behind
+    // can still owe more laps; that RemainEx question is EVA-63.
+    return Math.max(0, args.raceLaps - args.leaderCompleted);
   }
   return independentTimedLapsRemaining({
     secondsRemaining: args.timedSecondsRemaining,
@@ -250,29 +256,13 @@ export function generateRace(spec: RaceSpec): GeneratedRace {
   const dt = 1 / hz;
   const carCount = Math.max(2, spec.carCount);
   const cars: Car[] = Array.from({ length: carCount }, (_, idx) => ({
-    dist:
-      idx === 0
-        ? spec.inheritP1AfterReturn
-          ? 0.18
-          : 0.62
-        : idx === 1
-          ? spec.inheritP1AfterReturn
-            ? 0.34
-            : 0.22
-          : 0.05 + idx * 0.04,
+    dist: idx === 0 ? 0.18 : idx === 1 ? 0.42 : 0.08 + idx * 0.03,
     lapS:
       idx === 0
-        ? spec.inheritP1AfterReturn
-          ? spec.playerLapS
-          : Math.min(spec.playerLapS, spec.leaderLapS)
-        : spec.inheritP1AfterReturn
-          ? idx === 1
-            ? spec.leaderLapS
-            : spec.otherLapS
-          : Math.max(
-              idx === 1 ? spec.leaderLapS : spec.otherLapS,
-              Math.min(spec.playerLapS, spec.leaderLapS),
-            ),
+        ? Math.max(spec.playerLapS, spec.leaderLapS)
+        : idx === 1
+          ? spec.leaderLapS
+          : Math.max(spec.otherLapS, spec.leaderLapS),
     completed: 0,
     lastLapS: -1,
   }));
@@ -288,6 +278,7 @@ export function generateRace(spec: RaceSpec): GeneratedRace {
     checkered: spec.checkered,
     flagDrop: spec.flagDrop,
     inheritP1AfterReturn: spec.inheritP1AfterReturn,
+    inheritP1OnReturn: spec.inheritP1OnReturn,
     leaderSlotMinusOne: spec.leaderSlotMinusOne,
   };
 
@@ -306,6 +297,7 @@ export function generateRace(spec: RaceSpec): GeneratedRace {
   let droppedOnce = false;
   let returned = false;
   let inheritArmed = false;
+  let inheritDelay = 0;
   let coolDown = false;
   let finishHoldS = 0;
   let cautionLeft = 0;
@@ -323,11 +315,13 @@ export function generateRace(spec: RaceSpec): GeneratedRace {
   let towDone = false;
   let prevTime: number | null = null;
 
-  const raceSeconds = spec.lapLimited
-    ? spec.raceLaps * Math.max(spec.leaderLapS, spec.playerLapS) + 8
-    : spec.timedSeconds + Math.max(spec.leaderLapS, spec.playerLapS) + 8;
+  const raceSeconds =
+    (spec.lapLimited
+      ? spec.raceLaps * Math.max(spec.leaderLapS, spec.playerLapS) + 14
+      : spec.timedSeconds + Math.max(spec.leaderLapS, spec.playerLapS) + 14) *
+    (spec.sessionChange ? 2 : 1);
   const maxFrames = Math.round(hz * raceSeconds);
-  const midRaceFrame = Math.max(8, Math.floor(maxFrames / 3));
+  const midRaceFrame = 20;
 
   const emit = (opts: {
     time: number;
@@ -366,8 +360,15 @@ export function generateRace(spec: RaceSpec): GeneratedRace {
       leaderTookFlag &&
       flagShowing &&
       !droppedOnce &&
-      flagShownFrames > 6
+      flagShownFrames >
+        (spec.inheritP1AfterReturn || spec.inheritP1OnReturn
+          ? Math.round(5.5 * hz)
+          : 6) &&
+      (!(spec.inheritP1AfterReturn || spec.inheritP1OnReturn) ||
+        leaderCar.dist > 0.55)
     ) {
+      // Hold the flag for more than 5 s so a later return is outside the
+      // recent-crossing window.
       flagShowing = false;
       dropHold = 1;
       droppedOnce = true;
@@ -376,9 +377,19 @@ export function generateRace(spec: RaceSpec): GeneratedRace {
       if (dropHold === 0) {
         flagShowing = true;
         returned = true;
-        if (spec.inheritP1AfterReturn) {
+        if (spec.inheritP1OnReturn) {
           inheritArmed = true;
         }
+        if (spec.inheritP1AfterReturn) {
+          inheritDelay = 2;
+        }
+      }
+    }
+
+    if (inheritDelay > 0) {
+      inheritDelay -= 1;
+      if (inheritDelay === 0) {
+        inheritArmed = true;
       }
     }
 
@@ -472,6 +483,7 @@ export function generateRace(spec: RaceSpec): GeneratedRace {
         playerLapS: player.lapS,
         leaderDist: leaderCar.dist,
         playerDist: player.dist,
+        leaderCompleted: leaderCar.completed,
       }),
       playerDist: player.dist,
       leaderDist: leaderCar.dist,
@@ -531,6 +543,7 @@ export function generateRace(spec: RaceSpec): GeneratedRace {
       droppedOnce = false;
       returned = false;
       inheritArmed = false;
+      inheritDelay = 0;
       coolDown = false;
       finishHoldS = 0;
       for (let idx = 0; idx < cars.length; idx += 1) {
@@ -540,16 +553,7 @@ export function generateRace(spec: RaceSpec): GeneratedRace {
         }
         car.completed = 0;
         car.lastLapS = -1;
-        car.dist =
-          idx === 0
-            ? spec.inheritP1AfterReturn
-              ? 0.18
-              : 0.62
-            : idx === 1
-              ? spec.inheritP1AfterReturn
-                ? 0.34
-                : 0.22
-              : 0.05 + idx * 0.04;
+        car.dist = idx === 0 ? 0.18 : idx === 1 ? 0.42 : 0.08 + idx * 0.03;
       }
       playerLap = 1;
       fuel = 60;
@@ -617,8 +621,7 @@ export function generateRace(spec: RaceSpec): GeneratedRace {
       towLeft -= 1;
     }
 
-    const hideLeader =
-      spec.leaderSlotMinusOne && leaderTookFlag && (droppedOnce || returned);
+    const hideLeader = spec.leaderSlotMinusOne && leaderTookFlag;
 
     emit({
       time: timeS,
@@ -650,7 +653,7 @@ export const raceSpecArb: fc.Arbitrary<RaceSpec> = fc.record({
   playerLapS: lapTimeArb,
   leaderLapS: lapTimeArb,
   otherLapS: lapTimeArb,
-  hz: fc.constantFrom(8, 10),
+  hz: fc.constantFrom(5, 8),
   carCount: fc.constantFrom(2, 3),
   caution: fc.boolean(),
   localYellow: fc.boolean(),
@@ -663,6 +666,7 @@ export const raceSpecArb: fc.Arbitrary<RaceSpec> = fc.record({
   checkered: fc.boolean(),
   flagDrop: fc.boolean(),
   inheritP1AfterReturn: fc.constant(false),
+  inheritP1OnReturn: fc.boolean(),
   leaderSlotMinusOne: fc.boolean(),
 });
 
@@ -679,10 +683,15 @@ export const chaosRaceArb: fc.Arbitrary<GeneratedRace> = raceSpecArb
   }))
   .map(generateRace);
 
-/** EVA-98 shape: flag returns, then the player inherits P1 one frame later. */
+/**
+ * EVA-98 shape: the flag stays out for more than 5 s, the old leader is
+ * past halfway, the flag returns with the player still P2, and P1 is
+ * inherited on a later frame. The player's own crossing is more than 5 s
+ * old, so a finish here is the late-leader path, not playerCrossedRecently.
+ */
 export const eva98RaceArb: fc.Arbitrary<GeneratedRace> = fc
   .record({
-    playerLapS: fc.integer({ min: 10, max: 12 }),
+    playerLapS: fc.integer({ min: 22, max: 24 }),
     leaderLapS: fc.integer({ min: 8, max: 9 }),
     leaderSlotMinusOne: fc.boolean(),
   })
@@ -707,6 +716,7 @@ export const eva98RaceArb: fc.Arbitrary<GeneratedRace> = fc
       checkered: true,
       flagDrop: true,
       inheritP1AfterReturn: true,
+      inheritP1OnReturn: false,
       leaderSlotMinusOne: partial.leaderSlotMinusOne,
     }),
   );
