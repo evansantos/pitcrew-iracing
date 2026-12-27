@@ -9,6 +9,7 @@ import {
   indexAtOrBefore,
   inputChartData,
   interpolateAt,
+  LAP_CACHE_SIZE,
   lapTrace,
   loadLapFrames,
   MAX_FRAME_PAGES,
@@ -215,6 +216,31 @@ describe("cachedLapLoader", () => {
     await expect(load(2)).rejects.toThrow("network");
     await load(2);
     expect(calls).toEqual([1, 2, 2]);
+  });
+
+  it(`keeps the ${LAP_CACHE_SIZE} most recently used laps`, async () => {
+    const calls: number[] = [];
+    const load = cachedLapLoader(async (lap) => {
+      calls.push(lap);
+      return { frames: [], before: [], after: [], truncated: false };
+    });
+    for (let lap = 1; lap <= LAP_CACHE_SIZE; lap += 1) {
+      await load(lap);
+    }
+    // Lap 1 is used again, so lap 2 is now the least recently used.
+    await load(1);
+    await load(LAP_CACHE_SIZE + 1);
+    expect(calls).toHaveLength(LAP_CACHE_SIZE + 1);
+    // Lap 2 was dropped and reads again; lap 1 and the rest are kept.
+    await load(2);
+    expect(calls.at(-1)).toBe(2);
+    expect(calls).toHaveLength(LAP_CACHE_SIZE + 2);
+    await load(1);
+    await load(LAP_CACHE_SIZE + 1);
+    expect(calls).toHaveLength(LAP_CACHE_SIZE + 2);
+    // Reading lap 2 again dropped lap 3, the next least recently used.
+    await load(3);
+    expect(calls).toHaveLength(LAP_CACHE_SIZE + 3);
   });
 });
 

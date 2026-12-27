@@ -20,7 +20,7 @@ export interface UplotChartProps {
   /** Where to draw the scrub line, in x-axis units. Null draws none. */
   markerX: number | null;
   height: number;
-  /** What the chart shows, for screen readers. */
+  /** What the chart shows, for screen readers. Names the plot area. */
   label: string;
 }
 
@@ -28,6 +28,10 @@ export interface UplotChartProps {
  * A uPlot chart. uPlot draws on a canvas it adds itself, so it is created in
  * an effect after mount and destroyed on unmount. Data and the scrub line
  * update the existing chart; only new options rebuild it.
+ *
+ * The plot area is one image with `label` as its name. uPlot's legend is
+ * moved out of it, below the plot, because screen readers skip everything
+ * inside an image and the legend names the series and their values.
  */
 export function UplotChart({
   options,
@@ -37,6 +41,7 @@ export function UplotChart({
   label,
 }: UplotChartProps) {
   const container = useRef<HTMLDivElement>(null);
+  const legendSlot = useRef<HTMLDivElement>(null);
   const chart = useRef<uPlot | null>(null);
   const latestData = useRef(data);
   const marker = useRef(markerX);
@@ -60,6 +65,12 @@ export function UplotChart({
           ...(options.plugins ?? []),
           markerPlugin(() => marker.current),
         ],
+        legend: {
+          ...options.legend,
+          mount: (_plot, legend) => {
+            legendSlot.current?.append(legend);
+          },
+        },
         width: widthOf(element),
         height,
       },
@@ -98,12 +109,10 @@ export function UplotChart({
   }, [markerX]);
 
   return (
-    <div
-      ref={container}
-      role="img"
-      aria-label={label}
-      className="w-full min-w-0 text-muted-foreground"
-    />
+    <div className="w-full min-w-0 text-muted-foreground">
+      <div ref={container} role="img" aria-label={label} />
+      <div ref={legendSlot} />
+    </div>
   );
 }
 

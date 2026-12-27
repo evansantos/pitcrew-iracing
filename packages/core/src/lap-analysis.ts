@@ -90,6 +90,11 @@ export type DroppedLapReason =
   | "time_gap"
   /** Lap distance jumped past `maxDistanceStep` in one sample. */
   | "position_jump"
+  /**
+   * A sample with a field that is not a finite number, or lap distance
+   * outside 0 to 1. The sample is skipped and the recording breaks there.
+   */
+  | "invalid_sample"
   /** Line to line, but fewer samples than `minSamplesPerLap`. */
   | "too_few_samples";
 
@@ -267,7 +272,7 @@ function isValidSample(sample: LapSample): boolean {
   );
 }
 
-type BreakReason = "time_gap" | "position_jump";
+type BreakReason = "time_gap" | "position_jump" | "invalid_sample";
 
 interface Run {
   samples: LapSample[];
@@ -294,11 +299,19 @@ function splitRuns(
   const runs: Run[] = [];
   let current: Run | null = null;
   let previous: LapSample | null = null;
+  // Set by bad samples. It only cuts once a good sample follows, so bad
+  // samples at either end of the recording leave the end reasons alone.
+  let skipped = false;
   for (const sample of samples) {
+    if (!isValidSample(sample)) {
+      skipped = true;
+      continue;
+    }
     if (current === null || previous === null) {
       current = { samples: [sample], startBreak: null, endBreak: null };
       runs.push(current);
       previous = sample;
+      skipped = false;
       continue;
     }
     const dt = sample.SessionTime - previous.SessionTime;
@@ -307,7 +320,10 @@ function splitRuns(
       wrapChange(previous.LapDistPct, sample.LapDistPct) -
       previous.LapDistPct;
     let cut: BreakReason | null = null;
-    if (dt < 0 || dt > options.maxSampleGapS) {
+    if (skipped) {
+      cut = "invalid_sample";
+      skipped = false;
+    } else if (dt < 0 || dt > options.maxSampleGapS) {
       cut = "time_gap";
     } else if (Math.abs(unwrappedStep) > options.maxDistanceStep) {
       cut = "position_jump";
@@ -485,13 +501,17 @@ function closeLap(fragment: Fragment): RecordedLap {
 /**
  * Splits recorded samples into completed laps, line to line. Fragments that
  * are not a full lap come back in `dropped` with the reason.
+ *
+ * A bad sample (see `invalid_sample`) is skipped and breaks the recording
+ * where it sits, so it costs only the lap or laps it falls in. With no good
+ * sample at all the result is `invalid_input`.
  */
 export function splitLaps(
   samples: readonly LapSample[],
   options: LapSplitOptions = {},
 ): LapSplitResult {
   const resolved = resolveSplitOptions(options);
-  if (resolved === null || !samples.every(isValidSample)) {
+  if (resolved === null) {
     return {
       status: "insufficient_data",
       reasons: ["invalid_input"],
@@ -505,7 +525,15 @@ export function splitLaps(
       dropped: [],
     };
   }
-  if (samples.length === 1) {
+  const validCount = samples.filter(isValidSample).length;
+  if (validCount === 0) {
+    return {
+      status: "insufficient_data",
+      reasons: ["invalid_input"],
+      dropped: [],
+    };
+  }
+  if (validCount === 1) {
     return {
       status: "insufficient_data",
       reasons: ["single_sample"],

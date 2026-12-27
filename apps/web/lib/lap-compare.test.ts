@@ -68,6 +68,26 @@ describe("analyzeLoadedLap", () => {
   });
 });
 
+describe("analyzeLoadedLap with a bad frame", () => {
+  it("keeps the lap when the bad frame is past its finish line", () => {
+    const after = LAP_3.after.map((frame, index) =>
+      index === 20 ? { ...frame, LapDistPct: -1 } : frame,
+    );
+    const lap = okLap(analyzeLoadedLap({ ...LAP_3, after }, 3));
+    expect(lap.lapTimeS).toBeCloseTo(90, 9);
+  });
+
+  it("says a bad frame broke the lap when it falls inside it", () => {
+    const frames = LAP_3.frames.map((frame, index) =>
+      index === 100 ? { ...frame, LapDistPct: -1 } : frame,
+    );
+    expect(analyzeLoadedLap({ ...LAP_3, frames }, 3)).toEqual({
+      status: "unavailable",
+      reason: "invalid_sample",
+    });
+  });
+});
+
 describe("compareLaps", () => {
   const comparison = compareLaps(
     okLap(analyzeLoadedLap(LAP_3, 3)),

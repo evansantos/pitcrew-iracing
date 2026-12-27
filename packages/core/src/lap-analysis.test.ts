@@ -195,18 +195,30 @@ describe("splitLaps, insufficient data", () => {
     ]) {
       expect(splitLaps(samples, options).status).toBe("insufficient_data");
     }
-    const broken = constantSamples({ endS: 230 });
-    const sample = broken[10];
-    if (sample !== undefined) {
-      sample.LapDistPct = 1.2;
+  });
+
+  it("every sample outside the SDK ranges", () => {
+    const broken = constantSamples({ endS: 230 }).map((sample) => ({
+      ...sample,
+      LapDistPct: -1,
+    }));
+    expect(splitLaps(broken)).toEqual({
+      status: "insufficient_data",
+      reasons: ["invalid_input"],
+      dropped: [],
+    });
+  });
+
+  it("one usable sample among bad ones", () => {
+    const [first, second] = constantSamples({ endS: 1 });
+    if (first === undefined || second === undefined) {
+      throw new Error("no samples");
     }
-    expect(splitLaps(broken)).toMatchObject({ reasons: ["invalid_input"] });
-    const nan = constantSamples({ endS: 230 });
-    const nanSample = nan[3];
-    if (nanSample !== undefined) {
-      nanSample.SessionTime = Number.NaN;
-    }
-    expect(splitLaps(nan)).toMatchObject({ reasons: ["invalid_input"] });
+    expect(splitLaps([first, { ...second, Speed: Number.NaN }])).toEqual({
+      status: "insufficient_data",
+      reasons: ["single_sample"],
+      dropped: [],
+    });
   });
 
   it("never crosses the line", () => {
@@ -408,6 +420,108 @@ describe("splitLaps, jitter", () => {
 });
 
 describe("splitLaps, breaks in the recording", () => {
+  /** The constant 100 s recording to t = 330 with one sample changed. */
+  function withBadSample(atS: number, change: Partial<LapSample>): LapSample[] {
+    return constantSamples({ endS: 330 }).map((sample) =>
+      sample.SessionTime === atS ? { ...sample, ...change } : sample,
+    );
+  }
+
+  it("one sample out of range drops only the lap it falls in", () => {
+    // Laps start at 10.25, 110.25 and 210.25. The sample at t = 150 reads
+    // LapDistPct -1, so the lap 110.25..210.25 breaks there: 110.25..149.5
+    // (79 samples, 110.5..149.5) and 150.5..210.25 (120 samples,
+    // 150.5..210.0), both invalid_sample. The bad sample counts in neither.
+    const split = ok(splitLaps(withBadSample(150, { LapDistPct: -1 })));
+    expectAllClose(
+      split.laps.map((lap) => lap.startSessionTimeS),
+      [10.25, 210.25],
+    );
+    expectAllClose(
+      split.laps.map((lap) => lap.lapTimeS),
+      [100, 100],
+    );
+    expect(reasons(split.dropped)).toEqual([
+      "no_start_crossing",
+      "invalid_sample",
+      "invalid_sample",
+      "no_end_crossing",
+    ]);
+    expect(split.dropped[1]).toMatchObject({ lap: 3, sampleCount: 79 });
+    expect(split.dropped[1]?.startSessionTimeS).toBeCloseTo(110.25, 9);
+    expect(split.dropped[1]?.endSessionTimeS).toBe(149.5);
+    expect(split.dropped[2]).toMatchObject({
+      lap: 3,
+      startSessionTimeS: 150.5,
+      sampleCount: 120,
+    });
+    expect(split.dropped[2]?.endSessionTimeS).toBeCloseTo(210.25, 9);
+  });
+
+  it("any field that is not a finite number in range is a bad sample", () => {
+    for (const change of [
+      { LapDistPct: 1.2 },
+      { LapDistPct: Number.NaN },
+      { SessionTime: Number.NaN },
+      { Lap: Number.POSITIVE_INFINITY },
+      { Speed: Number.NaN },
+      { Throttle: Number.NaN },
+      { Brake: Number.NEGATIVE_INFINITY },
+    ]) {
+      const split = ok(splitLaps(withBadSample(150, change)));
+      expect(split.laps).toHaveLength(2);
+      expect(reasons(split.dropped)).toContain("invalid_sample");
+    }
+  });
+
+  it("a bad first or last sample only shortens the fragments at the ends", () => {
+    // t = 0 and t = 330 are the out-lap's first and in-lap's last samples.
+    // Every lap stays, and the fragments keep their usual reasons.
+    const samples = constantSamples({ endS: 330 });
+    const last = samples.length - 1;
+    const split = ok(
+      splitLaps(
+        samples.map((sample, i) =>
+          i === 0 || i === last ? { ...sample, LapDistPct: -1 } : sample,
+        ),
+      ),
+    );
+    expect(split.laps).toHaveLength(3);
+    expect(reasons(split.dropped)).toEqual([
+      "no_start_crossing",
+      "no_end_crossing",
+    ]);
+    expect(split.dropped[0]).toMatchObject({
+      startSessionTimeS: 0.5,
+      sampleCount: 20,
+    });
+    expect(split.dropped[1]).toMatchObject({
+      endSessionTimeS: 329.5,
+      sampleCount: 39,
+    });
+  });
+
+  it("a run of bad samples is one break", () => {
+    // t = 150..155 all read -1: still one break, the same two fragments.
+    const split = ok(
+      splitLaps(
+        constantSamples({ endS: 330 }).map((sample) =>
+          sample.SessionTime >= 150 && sample.SessionTime <= 155
+            ? { ...sample, LapDistPct: -1 }
+            : sample,
+        ),
+      ),
+    );
+    expect(split.laps).toHaveLength(2);
+    expect(reasons(split.dropped)).toEqual([
+      "no_start_crossing",
+      "invalid_sample",
+      "invalid_sample",
+      "no_end_crossing",
+    ]);
+    expect(split.dropped[2]?.startSessionTimeS).toBe(155.5);
+  });
+
   it("a gap in SessionTime drops the lap it falls in", () => {
     // Constant 100 s recording to t = 330 with t = 150.5..159.5 missing: a
     // 10 s step, over the 1 s limit. The lap 110.25..210.25 becomes two
