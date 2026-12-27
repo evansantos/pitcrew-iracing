@@ -34,7 +34,7 @@ import {
 import { applyRetention, SessionRecorder } from "./recording.js";
 import { DEFAULT_RELAY_PAIR_RATE_LIMIT, registerRelay } from "./relay.js";
 import { DEFAULT_SHARE_JOIN_RATE_LIMIT, registerShare } from "./share.js";
-import { StrategyEngine } from "./strategy.js";
+import { StrategyEngine, type StrategyEngineOptions } from "./strategy.js";
 
 const REQUEST_ID = /^[A-Za-z0-9._-]{1,200}$/;
 
@@ -71,6 +71,8 @@ export interface BuildServerOptions {
   liveTickets?: LiveTicketStore;
   /** Defaults to S3 from config, or memory outside production. */
   objectStore?: ObjectStore;
+  /** Reconnect grace and timers for the strategy engine, for tests. */
+  strategy?: Pick<StrategyEngineOptions, "releaseGraceMs" | "timers">;
 }
 
 export async function buildServer(
@@ -193,7 +195,16 @@ export async function buildServer(
   });
   const hub = options.liveHub ?? new LiveHub();
   const liveTickets = options.liveTickets ?? new LiveTicketStore();
-  const strategy = new StrategyEngine();
+  // A relay that drops and reconnects keeps its tracker for a grace period
+  // (EVA-72). A session another relay connection still streams is never
+  // released.
+  const strategy = new StrategyEngine({
+    ...options.strategy,
+    isConnected: (sessionId) => gateway.hasSession(sessionId),
+  });
+  app.addHook("onClose", async () => {
+    strategy.close();
+  });
   // Session info goes straight to viewers. Raw frames feed the lap tracker
   // and become strategy recommendations (EVA-61); domain snapshots wait for
   // EVA-16.
@@ -207,7 +218,7 @@ export async function buildServer(
     }
   });
   gateway.onClosed((connection) => {
-    strategy.release(connection.sessionId);
+    strategy.releaseLater(connection.sessionId);
   });
   await app.register(websocket, {
     options: { maxPayload: gateway.limits.maxMessageBytes },

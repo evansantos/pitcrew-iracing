@@ -16,7 +16,9 @@
  * stint starts at the first frame off pit road, at every pit exit, and at a
  * fuel jump off pit road (a reset). The median keeps the last stint's laps
  * while the car is in the pits, so a fill can still be planned there, and
- * starts empty when the next stint starts. It needs no fuel density.
+ * starts empty when the next stint starts. It needs no fuel density. A lap
+ * with any sample under a `SessionState` below racing (the pace lap) is
+ * never green, so it never feeds the median.
  *
  * Written fresh. The legacy relay's `update_fuel_history` was read as
  * reference only; unlike it, a partial lap after pit exit never feeds the
@@ -51,13 +53,19 @@ export interface TrackerFrame {
    * per-session state (see `stepTracker`).
    */
   SessionNum?: number;
-  /** irsdk_SessionState. Missing means only `SessionFlags` can show the flag. */
+  /**
+   * irsdk_SessionState. Missing means only `SessionFlags` can show the flag,
+   * and a pace lap can only be told apart by its flag bits (see
+   * `not_racing`).
+   */
   SessionState?: number;
   /** irsdk_Flags bits. Missing means no caution or checkered check. */
   SessionFlags?: number;
   /**
-   * Seconds left. -1 before the clock starts. `UNLIMITED_TIME_S` for a
-   * session with no time limit.
+   * Seconds left. Negative is read as the clock not started yet (-1 is
+   * assumed; open until a real capture, EVA-63). `UNLIMITED_TIME_S` for a
+   * session with no time limit; anything at or above
+   * `UNLIMITED_TIME_CUTOFF_S` is read that way.
    */
   SessionTimeRemain?: number;
   /** Laps left. 32767 means the session is not lap-limited. */
@@ -136,11 +144,19 @@ const CAUTION_MASK = Object.values(CAUTION_FLAGS).reduce((a, b) => a | b, 0);
 export const CHECKERED_FLAG = 0x0001;
 
 /**
- * irsdk_SessionState values read here, from the iRacing SDK header. Assumed;
- * to confirm against a real capture. CHECKERED is the flag; COOL_DOWN comes
- * after it, once the session is over.
+ * irsdk_SessionState values, from the iRacing SDK header. Assumed; to
+ * confirm against a real capture. A race goes GET_IN_CAR, WARMUP,
+ * PARADE_LAPS (the pace lap), RACING, CHECKERED (the flag), then COOL_DOWN
+ * once the session is over. Practice and qualifying are taken to show
+ * RACING for the whole time they are under way, so their laps can be green;
+ * that is the SDK's meaning of the value, still to confirm on a capture
+ * (EVA-63). A lap with any sample below RACING is excluded as `not_racing`.
  */
 export const SESSION_STATE = {
+  INVALID: 0,
+  GET_IN_CAR: 1,
+  WARMUP: 2,
+  PARADE_LAPS: 3,
   RACING: 4,
   CHECKERED: 5,
   COOL_DOWN: 6,
@@ -149,11 +165,18 @@ export const SESSION_STATE = {
 /**
  * IRSDK_UNLIMITED_TIME, the `SessionTimeRemain` value for a session with no
  * time limit, from the iRacing SDK header (604800 s, one week). Assumed; to
- * confirm against a real capture. Any value at or above it is read as no
- * limit: the header defines it as a float, so a relay that rounds or adds a
- * hair still lands on or above it, and no real session runs a week.
+ * confirm against a real capture. Not compared against directly: see
+ * `UNLIMITED_TIME_CUTOFF_S`.
  */
 export const UNLIMITED_TIME_S = 604800;
+
+/**
+ * `SessionTimeRemain` at or above this is read as no time limit: 172800 s,
+ * 48 hours. It sits well under `UNLIMITED_TIME_S`, so a session that counts
+ * down from one week (as iRacing may do; not confirmed on a capture) is still
+ * caught for days, and well over the longest real race, 24 hours.
+ */
+export const UNLIMITED_TIME_CUTOFF_S = 172800;
 
 export const DEFAULT_REFUEL_THRESHOLD_LITERS = 0.5;
 
@@ -176,6 +199,11 @@ export type LapExclusionReason =
   | "caution"
   /** `PlayerTrackSurface` was `OFF_TRACK` at some point. */
   | "off_track"
+  /**
+   * `SessionState` was below `RACING` at some point: a pace lap, warmup or
+   * get-in-car. Never set when `SessionState` is missing.
+   */
+  | "not_racing"
   /** Fuel level rose by more than the refuel threshold. */
   | "refuel"
   /** The fuel level did not go down over the lap. */
@@ -329,6 +357,11 @@ export interface LapTrackerState {
   readonly base: number;
   readonly best: ProgressPoint | null;
   readonly lap: LapInProgress;
+  /**
+   * Last known pit road status. A frame with no pit status keeps it, so one
+   * unknown frame cannot hide a pit entry or exit. Null until one is known,
+   * and after a session change with no status.
+   */
   readonly onPitRoad: boolean | null;
   /** Current stint. Null while in the pits. */
   readonly stint: number | null;
@@ -499,6 +532,11 @@ function checkeredShows(frame: TrackerFrame): boolean {
  * same first frame by a car that does not lead is not counted, so one more
  * lap is planned than may be needed, never one less. Cool-down means the
  * session is over.
+ *
+ * Open (EVA-73, EVA-63): this takes the flag bit to appear at the leader's
+ * crossing. If it appears earlier, a car that crosses between the bit and
+ * the leader's crossing is taken as finished with a lap still to run. Only a
+ * real capture can say when the bit appears.
  */
 function nextCheckered(
   previous: CheckeredState | null,
@@ -763,7 +801,7 @@ export function stepTracker(
 
   // 2. Pit road and stints.
   const onPit = pitStatus(frame, options);
-  const wasOnPit = state.onPitRoad;
+  const wasOnPit = breakReason === "session_change" ? null : state.onPitRoad;
   if (!state.started || breakReason === "session_change") {
     if (onPit === true) {
       lap = withReason(lap, "out_lap");
@@ -785,7 +823,13 @@ export function stepTracker(
     lap = withReason(lap, "pit_unknown");
   }
 
-  // 3. Flags, surface and tow.
+  // 3. Flags, session state, surface and tow.
+  if (
+    frame.SessionState !== undefined &&
+    frame.SessionState < SESSION_STATE.RACING
+  ) {
+    lap = withReason(lap, "not_racing");
+  }
   if (
     frame.SessionFlags !== undefined &&
     (frame.SessionFlags & CAUTION_MASK) !== 0
@@ -848,7 +892,7 @@ export function stepTracker(
       base,
       best,
       lap,
-      onPitRoad: onPit,
+      onPitRoad: onPit ?? wasOnPit,
       stint,
       stintCount,
       stintLaps,
@@ -956,8 +1000,12 @@ export type LapsLeftUnknownReason =
   | "no_session_laps"
   | "invalid_session_laps"
   | "no_time_remaining"
+  /**
+   * `SessionTimeRemain` below zero. Taken to mean the clock has not started;
+   * it could also show after zero. Open until a real capture (EVA-63).
+   */
   | "clock_not_started"
-  /** `SessionTimeRemain` at `UNLIMITED_TIME_S` in a session with no lap limit. */
+  /** `SessionTimeRemain` at or above `UNLIMITED_TIME_CUTOFF_S` in a session with no lap limit. */
   | "unlimited_time"
   | "no_positions"
   | "leader_unknown"
@@ -965,6 +1013,23 @@ export type LapsLeftUnknownReason =
   | "unknown_leader_lap_time"
   | "unknown_player_lap_time";
 
+/**
+ * What `lapsRemaining` counts differs by kind, because the sources differ:
+ *
+ * - `checkered`: laps the player still has to start, counting the one in
+ *   progress: 1, or 0 once they crossed under the flag.
+ * - `timed`: the same, worked out here from the leader's clock and the
+ *   player's lap time.
+ * - `laps`: `SessionLapsRemainEx` passed through unchanged. It is iRacing's
+ *   count for the session, which follows the leader, not the player, and it
+ *   is not confirmed on a capture whether it counts the lap in progress
+ *   (EVA-63). `planFuel` reads it as counting the lap in progress (lap 10 of
+ *   40 is 31). If it does not, the plan is short by one lap; a lapped player
+ *   gets a plan one lap long per lap down. Not changed here: either guess
+ *   is a guess until the capture settles it.
+ *
+ * All three feed `distance` the same way, so `planFuel` sees one meaning.
+ */
 export type LapsLeft =
   | {
       status: "ok";
@@ -974,7 +1039,7 @@ export type LapsLeft =
        * and timed sessions alike.
        */
       kind: "checkered";
-      /** 1, or 0 once finished. */
+      /** 1 (the lap in progress), or 0 once finished. */
       lapsRemaining: number;
       finished: boolean;
       distance: RaceDistance;
@@ -982,14 +1047,21 @@ export type LapsLeft =
   | {
       status: "ok";
       kind: "laps";
-      /** `SessionLapsRemainEx` as iRacing sends it. */
+      /**
+       * `SessionLapsRemainEx` as iRacing sends it: the session's laps left,
+       * which follow the leader. Whether it counts the lap in progress is
+       * open (EVA-63); see `LapsLeft`.
+       */
       lapsRemaining: number;
       distance: RaceDistance;
     }
   | {
       status: "ok";
       kind: "timed";
-      /** Player line crossings until the flag, counting the current lap. */
+      /**
+       * Player line crossings until the flag, counting the current lap: the
+       * laps the player still has to start.
+       */
       lapsRemaining: number;
       secondsRemaining: number;
       /** Seconds until the leader takes the flag. */
@@ -1015,7 +1087,10 @@ export type LapsLeft =
  * first crossing at or after zero. The leader is the car with
  * `CarIdxPosition` 1; when its data is not in the frame the result is
  * unknown, never the player as a stand-in. A session with neither a lap nor
- * a time limit (`UNLIMITED_TIME_S`) is unknown. Call with the same frame
+ * a time limit (`SessionTimeRemain` at or above `UNLIMITED_TIME_CUTOFF_S`) is
+ * unknown. A negative `SessionTimeRemain` is read as the clock not started
+ * yet (`clock_not_started`); what iRacing really sends before the start and
+ * after zero is open until a real capture (EVA-63). Call with the same frame
  * just passed to `stepTracker`.
  */
 export function lapsLeft(
@@ -1056,7 +1131,7 @@ export function lapsLeft(
   if (secondsRemaining < 0) {
     return { status: "unknown", reasons: ["clock_not_started"] };
   }
-  if (secondsRemaining >= UNLIMITED_TIME_S) {
+  if (secondsRemaining >= UNLIMITED_TIME_CUTOFF_S) {
     return { status: "unknown", reasons: ["unlimited_time"] };
   }
   const positions = frame.CarIdxPosition;

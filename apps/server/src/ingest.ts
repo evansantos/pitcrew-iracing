@@ -203,6 +203,16 @@ export class IngestGateway {
     return { ownerUserId, deviceId, sessionId };
   }
 
+  /** Whether any live relay connection streams this session now. */
+  hasSession(sessionId: string): boolean {
+    for (const live of this.byDevice.values()) {
+      if (live.sessionId === sessionId) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /**
    * Binds a freshly upgraded socket to its relay device and session. A newer
    * connection for the same device closes the older one.
