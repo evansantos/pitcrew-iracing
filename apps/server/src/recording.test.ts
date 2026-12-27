@@ -18,7 +18,7 @@ import {
 } from "./db/records.js";
 import { startTestDatabase, type TestDatabase } from "./db/test-database.js";
 import type { IngestedMessage, RelayMessage } from "./ingest.js";
-import { MemoryObjectStore } from "./object-store.js";
+import { MemoryObjectStore, type ObjectStore } from "./object-store.js";
 import {
   applyRetention,
   BOOT_TIME_WIDTH,
@@ -1694,6 +1694,141 @@ describe("session recordings", () => {
       [7, 87.5],
     ]);
     expect(errors).toEqual([]);
+  });
+
+  it("indexes a chunk from the lines it uploaded when closeOpen runs during the upload", async () => {
+    const { owner, device, session } = await recordingFor("clerk_index_race");
+    const memory = new MemoryObjectStore();
+    const prefix = recordingPrefix(owner.id, session.id);
+    let chunkPuts = 0;
+    let entered: () => void = () => {};
+    const uploadStarted = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    // The second chunk upload (the lap 3 frame) hangs until released. The
+    // first is session.info alone, written as soon as it lands.
+    const store: ObjectStore = {
+      get: (key) => memory.get(key),
+      delete: (key) => memory.delete(key),
+      list: (keyPrefix) => memory.list(keyPrefix),
+      async put(key, body, contentType) {
+        if (key.startsWith(`${prefix}chunks/`)) {
+          chunkPuts += 1;
+          if (chunkPuts === 2) {
+            entered();
+            await gate;
+          }
+        }
+        await memory.put(key, body, contentType);
+      },
+    };
+    const recorder = new SessionRecorder(database.db, store, silentLog, 32);
+    recorder.accept(
+      ingested(owner.id, device.id, infoMessage(session.id, 0, 4)),
+    );
+    recorder.accept(
+      ingested(owner.id, device.id, rawFrame(session.id, 1, 3, 90.1)),
+    );
+    await uploadStarted;
+    // closeOpen runs outside the per-session queue, so it flushes the same
+    // buffer while the queue's upload is still in flight.
+    const closing = recorder.closeOpen(owner.id, session.id);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    release();
+    await closing;
+    await recorder.settled();
+
+    const chunks = sortChunkKeys(await memory.list(`${prefix}chunks/`));
+    expect(chunks).toHaveLength(2);
+    const second = chunks[1]?.slice(chunks[1].lastIndexOf("/") + 1);
+    expect(
+      (await memory.list(`${prefix}chunk-laps/`)).filter((key) =>
+        key.includes(`/${second}/`),
+      ),
+    ).toEqual([`${prefix}chunk-laps/${second}/3x1`]);
+    const page = await pageFrames(memory, prefix, {
+      fromLap: 3,
+      toLap: 3,
+      every: 1,
+      limit: 100,
+      cursor: null,
+    });
+    expect(page.frames).toHaveLength(1);
+  });
+
+  it("keeps frames a second relay socket adds while a chunk uploads", async () => {
+    const { owner, device, session } = await recordingFor("clerk_two_sockets");
+    // A second relay session joins the same iRacing session, so its frames
+    // go into the first recording's buffer from another queue.
+    const other = await createSession(database.db, {
+      ownerUserId: owner.id,
+      relayDeviceId: device.id,
+      trackName: "Spa",
+      carName: "GT3",
+      sessionType: "race",
+      startedAt: new Date("2026-06-01T12:00:00.000Z"),
+      recordingObjectKey: null,
+    });
+    const memory = new MemoryObjectStore();
+    const prefix = recordingPrefix(owner.id, session.id);
+    let chunkPuts = 0;
+    let entered: () => void = () => {};
+    const uploadStarted = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const store: ObjectStore = {
+      get: (key) => memory.get(key),
+      delete: (key) => memory.delete(key),
+      list: (keyPrefix) => memory.list(keyPrefix),
+      async put(key, body, contentType) {
+        if (key.startsWith(`${prefix}chunks/`)) {
+          chunkPuts += 1;
+          if (chunkPuts === 1) {
+            entered();
+            await gate;
+          }
+        }
+        await memory.put(key, body, contentType);
+      },
+    };
+    // Two session.info lines and one frame fill a chunk.
+    const recorder = new SessionRecorder(database.db, store, silentLog, 3000);
+    recorder.accept(
+      ingested(owner.id, device.id, infoMessage(session.id, 0, 4)),
+    );
+    await recorder.settled();
+    recorder.accept(ingested(owner.id, device.id, infoMessage(other.id, 0, 4)));
+    await recorder.settled();
+    recorder.accept(
+      ingested(owner.id, device.id, rawFrame(session.id, 1, 3, 90.1)),
+    );
+    await uploadStarted;
+    recorder.accept(
+      ingested(owner.id, device.id, rawFrame(other.id, 1, 3, 90.1)),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    release();
+    await recorder.settled();
+    await recorder.flush(owner.id, session.id);
+
+    const lines = (await readRecordingLines(memory, prefix)).map(
+      (line) => JSON.parse(line) as { type: string; sessionId: string },
+    );
+    expect(
+      lines
+        .filter((line) => line.type === "relay.raw_frame")
+        .map((line) => line.sessionId)
+        .sort(),
+    ).toEqual([session.id, other.id].sort());
+    expect(lines).toHaveLength(4);
   });
 
   it("pages and downsamples without reading every later chunk", async () => {

@@ -583,7 +583,32 @@ export class SessionRecorder {
     return buffer;
   }
 
-  private async writeChunk(
+  /**
+   * Uploads the buffer's lines as one chunk, then its lap index.
+   *
+   * One write per buffer at a time (EVA-75). `closeOpen` and a second relay
+   * socket on the same recording reach a buffer outside its session's queue,
+   * so a flush can start while another upload is still in flight. It waits
+   * for that upload and then writes only the lines that came in after it.
+   */
+  private writeChunk(
+    ownerUserId: string,
+    sessionId: string,
+    buffer: ChunkBuffer,
+  ): Promise<void> {
+    const previous = buffer.writing ?? Promise.resolve();
+    const current = previous
+      .catch(() => undefined)
+      .then(() => this.writeChunkNow(ownerUserId, sessionId, buffer));
+    buffer.writing = current;
+    return current.finally(() => {
+      if (buffer.writing === current) {
+        buffer.writing = undefined;
+      }
+    });
+  }
+
+  private async writeChunkNow(
     ownerUserId: string,
     sessionId: string,
     buffer: ChunkBuffer,
@@ -591,9 +616,16 @@ export class SessionRecorder {
     if (buffer.lines.length === 0) {
       return;
     }
-    const body = gzipSync(Buffer.from(buffer.lines.join(""), "utf8"));
+    // Everything the chunk and its index describe is fixed before the first
+    // await, so lines that arrive during the upload are in neither.
+    const lines = buffer.lines.slice();
+    const bytes = buffer.bytes;
+    const counts = chunkLapCounts(lines);
+    const body = gzipSync(Buffer.from(lines.join(""), "utf8"));
     const prefix = recordingPrefix(ownerUserId, sessionId);
     const name = chunkFileName(buffer.index, this.boot);
+    const indexKey =
+      counts === null ? null : chunkLapIndexKey(prefix, name, counts);
     await this.store.put(
       `${prefix}chunks/${name}`,
       new Uint8Array(body),
@@ -601,9 +633,6 @@ export class SessionRecorder {
     );
     // Written after the chunk, so an index never points at a missing chunk.
     // A chunk without one is still read, just never skipped.
-    const counts = chunkLapCounts(buffer.lines);
-    const indexKey =
-      counts === null ? null : chunkLapIndexKey(prefix, name, counts);
     if (indexKey !== null) {
       try {
         await this.store.put(
@@ -616,8 +645,9 @@ export class SessionRecorder {
       }
     }
     buffer.index += 1;
-    buffer.lines = [];
-    buffer.bytes = 0;
+    // Lines only ever join at the end, so the uploaded ones are the first.
+    buffer.lines = buffer.lines.slice(lines.length);
+    buffer.bytes -= bytes;
   }
 
   async flush(ownerUserId: string, sessionId: string): Promise<void> {
@@ -1116,6 +1146,8 @@ interface ChunkBuffer {
   laps: LapRowState;
   ownerUserId?: string;
   capped?: boolean;
+  /** The upload in flight, so writes to one buffer never overlap (EVA-75). */
+  writing?: Promise<void>;
 }
 
 function emptyBuffer(): ChunkBuffer {
