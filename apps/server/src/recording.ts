@@ -610,7 +610,9 @@ export async function pageFrames(
   // Bounded by `neighbours`, so memory and the page stay small even though
   // the previous lap's chunks are still read and decompressed.
   const tail: unknown[] = [];
-  let reachedRange = false;
+  // Every cursor points at or after the first requested frame, so a resumed
+  // page holds no tail: a previous-lap frame there is a late one, served as is.
+  let reachedRange = query.cursor !== null;
   let nextLapSeen = 0;
   const flushTail = () => {
     if (reachedRange) {
@@ -661,7 +663,10 @@ export async function pageFrames(
           // A frame iRacing stamped with the previous lap after the requested
           // laps began. Rare, and kept so the caller sees every late frame.
           if (frames.length >= query.limit) {
-            return { frames, nextCursor: `${index}:${line}` };
+            return {
+              frames,
+              nextCursor: encodeFrameCursor({ chunk: chunkName(key), line }),
+            };
           }
           frames.push(redactForViewer(message));
           continue;

@@ -412,6 +412,70 @@ describe("frame pages with neighbour frames", () => {
     expect(JSON.stringify(page.frames)).not.toContain("Eve");
     expect(JSON.stringify(page.frames)).not.toContain("MemberID");
   });
+
+  it("pages across late previous-lap frames with named cursors and no gaps", async () => {
+    const late = [1, 2, 3, 4, 5].map((step) => ({
+      type: "relay.raw_frame",
+      payload: { Lap: 1, SessionTime: 101 + step / 10 },
+    }));
+    const { store, prefix } = await chunkedRecording(
+      [
+        ...lapFrames(1, 10, 0),
+        ...lapFrames(2, 2, 100),
+        ...late,
+        ...lapFrames(2, 3, 102),
+        ...lapFrames(3, 10, 200),
+      ],
+      4,
+    );
+    const query = {
+      fromLap: 2,
+      toLap: 2,
+      neighbourFrames: 3,
+      every: 1,
+    };
+    const whole = await pageFrames(store, prefix, {
+      ...query,
+      limit: 5000,
+      cursor: null,
+    });
+    const order = (frames: readonly unknown[]) =>
+      (frames as TestFrame[]).map((frame) => frame.payload.SessionTime);
+    expect(order(whole.frames)).toEqual([
+      7, 8, 9, 100, 101, 101.1, 101.2, 101.3, 101.4, 101.5, 102, 103, 104, 200,
+      201, 202,
+    ]);
+
+    const pages: unknown[][] = [];
+    const cursors: string[] = [];
+    let cursor: string | null = null;
+    do {
+      const page = await pageFrames(store, prefix, {
+        ...query,
+        limit: 6,
+        cursor,
+      });
+      pages.push(page.frames);
+      cursor = page.nextCursor;
+      if (cursor !== null) {
+        cursors.push(cursor);
+      }
+    } while (cursor !== null && pages.length < 20);
+
+    // The first page fills on a late lap 1 frame, so its cursor comes from
+    // the late previous-lap path; the second fills inside lap 2.
+    expect(cursors).toHaveLength(2);
+    expect(order(pages[0] ?? [])).toEqual([7, 8, 9, 100, 101, 101.1]);
+    expect(order(pages[1] ?? [])[0]).toBe(101.2);
+    for (const next of cursors) {
+      expect(next).not.toMatch(/^\d+:\d+$/);
+      expect(next).toMatch(/^[A-Za-z0-9_-]+$/);
+      expect(Buffer.from(next, "base64url").toString("utf8")).toMatch(
+        /^\d{6}\.ndjson\.gz:\d+$/,
+      );
+    }
+    expect(order(pages.flat())).toEqual(order(whole.frames));
+  });
 });
 
 const blueBoot = { startedAtMs: 1_000, id: "blueblueblueblue" };
