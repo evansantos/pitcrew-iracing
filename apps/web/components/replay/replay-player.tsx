@@ -6,6 +6,11 @@ import { useFormatter, useLocale, useTranslations } from "next-intl";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Panel } from "@/components/live/panel";
 import { formatLapTime } from "@/lib/format";
+import {
+  analyzeLoadedLap,
+  compareLaps,
+  type LoadedLapAnalysis,
+} from "@/lib/lap-compare";
 import { gearLabel } from "@/lib/live/dashboard";
 import {
   type LapTrace,
@@ -18,6 +23,7 @@ import {
 } from "@/lib/replay";
 import { displaySpeed } from "@/lib/units";
 import { cn } from "@/lib/utils";
+import { LapComparisonSummary, LapUnavailable } from "./lap-comparison";
 import { ReplayTraces } from "./replay-traces";
 
 export interface ReplayPlayerProps {
@@ -31,7 +37,7 @@ type LapLoad =
   | { status: "idle" }
   | { status: "loading" }
   | { status: "error" }
-  | { status: "ready"; frames: RawSdkFrame[]; truncated: boolean };
+  | ({ status: "ready" } & LoadedLap);
 
 const IDLE: LapLoad = { status: "idle" };
 const LOADING: LapLoad = { status: "loading" };
@@ -116,8 +122,7 @@ export function ReplayPlayer({ laps, units, loadLap }: ReplayPlayerProps) {
         <LapReplay
           key={selectedLap}
           lap={selectedLap}
-          frames={primary.frames}
-          truncated={primary.truncated}
+          loaded={primary}
           compareLap={compareLap}
           compare={compare}
           units={units}
@@ -129,21 +134,20 @@ export function ReplayPlayer({ laps, units, loadLap }: ReplayPlayerProps) {
 
 function LapReplay({
   lap,
-  frames,
-  truncated,
+  loaded,
   compareLap,
   compare,
   units,
 }: {
   lap: number;
-  frames: RawSdkFrame[];
-  truncated: boolean;
+  loaded: LoadedLap;
   compareLap: number | null;
   compare: LapLoad;
   units: UnitSystem;
 }) {
   const t = useTranslations("replay");
   const locale = useLocale();
+  const { frames, truncated } = loaded;
   const times = useMemo(
     () => frames.map((frame) => frame.SessionTime),
     [frames],
@@ -158,6 +162,27 @@ function LapReplay({
         ? lapTrace(compare.frames, units)
         : null,
     [compare, units],
+  );
+
+  const primaryAnalysis = useMemo(
+    () => analyzeLoadedLap(loaded, lap),
+    [loaded, lap],
+  );
+  const compareAnalysis = useMemo<LoadedLapAnalysis | null>(
+    () =>
+      compareLap !== null &&
+      compare.status === "ready" &&
+      compare.frames.length > 0
+        ? analyzeLoadedLap(compare, compareLap)
+        : null,
+    [compare, compareLap],
+  );
+  const comparison = useMemo(
+    () =>
+      primaryAnalysis.status === "ok" && compareAnalysis?.status === "ok"
+        ? compareLaps(primaryAnalysis.lap, compareAnalysis.lap)
+        : null,
+    [primaryAnalysis, compareAnalysis],
   );
 
   if (frame === undefined) {
@@ -216,6 +241,11 @@ function LapReplay({
             {t("compareFailed")}
           </p>
         )}
+        {compareLap !== null &&
+          compare.status === "ready" &&
+          compare.frames.length === 0 && (
+            <p className="text-sm">{t("compareEmpty")}</p>
+          )}
         <ReplayTraces
           primary={primaryTrace}
           compare={compareTrace}
@@ -223,8 +253,26 @@ function LapReplay({
           compareLap={compareTrace === null ? null : compareLap}
           markerDistance={frame.LapDistPct}
           speedUnit={displaySpeed(0, units).unit}
+          delta={comparison?.delta ?? null}
         />
       </Panel>
+      {compareLap !== null && compareAnalysis !== null && (
+        <Panel title={t("comparison")}>
+          {primaryAnalysis.status === "unavailable" && (
+            <LapUnavailable lap={lap} reason={primaryAnalysis.reason} />
+          )}
+          {compareAnalysis.status === "unavailable" && (
+            <LapUnavailable lap={compareLap} reason={compareAnalysis.reason} />
+          )}
+          {comparison !== null && (
+            <LapComparisonSummary
+              comparison={comparison}
+              lap={lap}
+              compareLap={compareLap}
+            />
+          )}
+        </Panel>
+      )}
     </>
   );
 }

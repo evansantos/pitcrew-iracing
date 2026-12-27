@@ -223,6 +223,31 @@
     "inputsChart": "Throttle and brake against lap distance",
     "speedSeries": "Lap {lap} speed ({unit})",
     "throttleSeries": "Throttle (%)",
-    "brakeSeries": "Brake (%)"
+    "brakeSeries": "Brake (%)",
+    "compareEmpty": "The comparison lap has no recorded frames.",
+    "deltaChart": "Time gained or lost against the comparison lap, by lap distance",
+    "deltaSeries": "Delta to lap {lap} (s)",
+    "comparison": "Lap comparison",
+    "finalDelta": "Lap {lap} against lap {compareLap}:",
+    "deltaValue": "{delta} s",
+    "sectorTable": "Sector times, lap {lap} against lap {compareLap}. Positive deltas are time lost.",
+    "sector": "Sector",
+    "sectorName": "S{sector}",
+    "lapColumn": "Lap {lap}",
+    "deltaColumn": "Delta",
+    "weakestSector": "Most time lost",
+    "lapTotal": "Lap",
+    "lapNotAnalyzed": "Lap {lap} can't be compared: {reason}.",
+    "analysisReason": {
+      "no_start_crossing": "the recording starts partway through it",
+      "no_end_crossing": "the recording ends before it reaches the line",
+      "time_gap": "the recording has a gap in it",
+      "position_jump": "the car jumped, as with a tow or a reset",
+      "too_few_samples": "too few frames were recorded",
+      "no_samples": "it has no recorded frames",
+      "single_sample": "it has only one recorded frame",
+      "no_complete_lap": "no complete lap was found in its frames",
+      "invalid_input": "some of its frames are out of range"
+    }
   }
 }

@@ -12,6 +12,7 @@ import {
   lapTrace,
   loadLapFrames,
   MAX_FRAME_PAGES,
+  NEIGHBOUR_FRAMES,
   replayLaps,
   speedChartData,
   stepPlayback,
@@ -61,10 +62,11 @@ describe("loadLapFrames", () => {
     const pages: FramePage[] = [
       {
         frames: [
+          message({ Lap: 3, SessionTime: 9 }),
           message({ Lap: 4, SessionTime: 11 }),
           message({ Lap: 4, SessionTime: 10 }),
         ],
-        nextCursor: "0:2",
+        nextCursor: "0:3",
       },
       {
         frames: [
@@ -90,10 +92,73 @@ describe("loadLapFrames", () => {
     );
     expect(loaded.truncated).toBe(false);
     expect(loaded.frames.map((f) => f.SessionTime)).toEqual([10, 11, 12]);
+    expect(loaded.before.map((f) => f.SessionTime)).toEqual([9]);
+    expect(loaded.after.map((f) => f.SessionTime)).toEqual([13]);
     expect(queries).toEqual([
-      { fromLap: 4, toLap: 4, limit: FRAME_PAGE_LIMIT, cursor: null },
-      { fromLap: 4, toLap: 4, limit: FRAME_PAGE_LIMIT, cursor: "0:2" },
+      { fromLap: 3, toLap: 5, limit: FRAME_PAGE_LIMIT, cursor: null },
+      { fromLap: 3, toLap: 5, limit: FRAME_PAGE_LIMIT, cursor: "0:3" },
     ]);
+  });
+
+  it("keeps only the neighbouring frames next to the lap", async () => {
+    const previous = Array.from({ length: NEIGHBOUR_FRAMES + 5 }, (_, i) =>
+      message({ Lap: 1, SessionTime: i }),
+    );
+    const next = Array.from({ length: NEIGHBOUR_FRAMES + 5 }, (_, i) =>
+      message({ Lap: 3, SessionTime: 200 + i }),
+    );
+    const loaded = await loadLapFrames(
+      {
+        frames: async () => ({
+          frames: [...previous, message({ Lap: 2, SessionTime: 100 }), ...next],
+          nextCursor: null,
+        }),
+      },
+      "session-1",
+      2,
+    );
+    expect(loaded.before).toHaveLength(NEIGHBOUR_FRAMES);
+    expect(loaded.before[0]?.SessionTime).toBe(5);
+    expect(loaded.after).toHaveLength(NEIGHBOUR_FRAMES);
+    expect(loaded.after.at(-1)?.SessionTime).toBe(200 + NEIGHBOUR_FRAMES - 1);
+  });
+
+  it("stops reading once enough of the next lap has arrived", async () => {
+    let calls = 0;
+    const loaded = await loadLapFrames(
+      {
+        frames: async () => {
+          calls += 1;
+          return {
+            frames: Array.from({ length: NEIGHBOUR_FRAMES }, (_, i) =>
+              message({ Lap: 1, SessionTime: i }),
+            ),
+            nextCursor: "0:40",
+          };
+        },
+      },
+      "session-1",
+      0,
+    );
+    expect(calls).toBe(1);
+    expect(loaded.truncated).toBe(false);
+    expect(loaded.before).toEqual([]);
+    expect(loaded.after).toHaveLength(NEIGHBOUR_FRAMES);
+  });
+
+  it("asks for lap 0 without a lap before it", async () => {
+    const queries: FrameQuery[] = [];
+    await loadLapFrames(
+      {
+        frames: async (_sessionId, query = {}) => {
+          queries.push(query);
+          return { frames: [], nextCursor: null };
+        },
+      },
+      "session-1",
+      0,
+    );
+    expect(queries[0]).toMatchObject({ fromLap: 0, toLap: 1 });
   });
 
   it("stops after the page budget and says the lap was cut", async () => {
@@ -127,7 +192,7 @@ describe("cachedLapLoader", () => {
         fail = false;
         throw new Error("network");
       }
-      return { frames: [], truncated: false };
+      return { frames: [], before: [], after: [], truncated: false };
     });
     await load(1);
     await load(1);
