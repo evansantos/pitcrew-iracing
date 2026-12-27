@@ -13,6 +13,7 @@
 
 export type {
   ApiErrorBody,
+  ApiFramePage,
   ApiLap,
   ApiLiveTicket,
   ApiMe,
@@ -25,6 +26,7 @@ export type {
 } from "./api.js";
 export {
   apiErrorSchema,
+  apiFramePageSchema,
   apiLapListSchema,
   apiLapSchema,
   apiLiveTicketSchema,

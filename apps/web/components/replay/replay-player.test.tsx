@@ -1,0 +1,242 @@
+// @vitest-environment jsdom
+import type { UnitSystem } from "@pitcrew/core";
+import type { RawSdkFrame } from "@pitcrew/protocol";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  within,
+} from "@testing-library/react";
+import { NextIntlClientProvider } from "next-intl";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { live } from "@/lib/live/test-fixtures";
+import type { LoadedLap, ReplayLap } from "@/lib/replay";
+import en from "@/messages/en.json";
+import { ReplayPlayer } from "./replay-player";
+
+/** jsdom has no canvas, so uPlot is replaced by a recorder. */
+const charts = vi.hoisted(() => {
+  interface FakeChart {
+    options: { series: { label?: string }[] };
+    data: unknown[][];
+    redraws: number;
+    destroyed: boolean;
+  }
+  return { created: [] as FakeChart[] };
+});
+
+vi.mock("uplot", () => ({
+  default: class {
+    readonly record: (typeof charts.created)[number];
+    width = 600;
+    constructor(options: { series: { label?: string }[] }, data: unknown[][]) {
+      this.record = { options, data, redraws: 0, destroyed: false };
+      charts.created.push(this.record);
+    }
+    setData(data: unknown[][]) {
+      this.record.data = data;
+    }
+    setSize() {}
+    redraw() {
+      this.record.redraws += 1;
+    }
+    destroy() {
+      this.record.destroyed = true;
+    }
+  },
+}));
+
+const LAPS: ReplayLap[] = [
+  { lap: 3, lapTimeSeconds: 92.5, isValid: true },
+  { lap: 4, lapTimeSeconds: 93.25, isValid: false },
+];
+
+function lapFrames(lap: number): RawSdkFrame[] {
+  const base = live("relay.raw_frame", 0).payload;
+  return [0, 1, 2, 3, 4].map((step) => ({
+    ...base,
+    Lap: lap,
+    SessionTime: 100 + step * 0.1,
+    LapDistPct: 0.1 + step * 0.1,
+    LapCurrentLapTime: 1 + step * 0.1,
+    Speed: 10 * (step + 1),
+    Gear: 2 + Math.min(step, 2),
+    Throttle: step / 4,
+    Brake: step === 0 ? 0.5 : 0,
+  }));
+}
+
+let frameCallbacks: FrameRequestCallback[] = [];
+
+beforeEach(() => {
+  charts.created.length = 0;
+  frameCallbacks = [];
+  vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+    frameCallbacks.push(callback);
+    return frameCallbacks.length;
+  });
+  vi.stubGlobal("cancelAnimationFrame", () => {});
+});
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+function runFrame(now: number) {
+  const pending = frameCallbacks;
+  frameCallbacks = [];
+  act(() => {
+    for (const callback of pending) {
+      callback(now);
+    }
+  });
+}
+
+function renderPlayer(
+  options: {
+    laps?: ReplayLap[];
+    units?: UnitSystem;
+    loadLap?: (lap: number) => Promise<LoadedLap>;
+  } = {},
+) {
+  const loadLap =
+    options.loadLap ??
+    vi.fn(async (lap: number) => ({
+      frames: lapFrames(lap),
+      truncated: false,
+    }));
+  const view = render(
+    <NextIntlClientProvider locale="en" messages={en} timeZone="UTC">
+      <ReplayPlayer
+        laps={options.laps ?? LAPS}
+        units={options.units ?? "metric"}
+        loadLap={loadLap}
+      />
+    </NextIntlClientProvider>,
+  );
+  return { ...view, loadLap };
+}
+
+function readout(label: string): string {
+  const term = screen.getByText(label, { selector: "dt" });
+  return term.nextElementSibling?.textContent ?? "";
+}
+
+describe("ReplayPlayer", () => {
+  it("says so when the recording has no completed laps", () => {
+    renderPlayer({ laps: [] });
+    expect(screen.getByText(en.replay.noLaps)).toBeTruthy();
+    expect(charts.created).toHaveLength(0);
+  });
+
+  it("loads the first lap and shows its first frame", async () => {
+    const { loadLap } = renderPlayer();
+    expect(screen.getByText(en.replay.loadingLap)).toBeTruthy();
+    expect(await screen.findByRole("slider")).toBeTruthy();
+    expect(loadLap).toHaveBeenCalledWith(3);
+    expect(readout("Speed")).toBe("36 km/h");
+    expect(readout("Gear")).toBe("2");
+    expect(readout("Throttle")).toBe("0%");
+    expect(readout("Brake")).toBe("50%");
+    expect(readout("Lap time")).toBe("0:01.000");
+
+    const lapSelect = screen.getByRole("combobox", { name: "Lap" });
+    expect(
+      within(lapSelect)
+        .getAllByRole("option")
+        .map((option) => option.textContent),
+    ).toEqual(["Lap 3 · 1:32.500", "Lap 4 · 1:33.250 · invalid"]);
+  });
+
+  it("uses the user's speed unit", async () => {
+    renderPlayer({ units: "imperial" });
+    await screen.findByRole("slider");
+    expect(readout("Speed")).toBe("22 mph");
+  });
+
+  it("scrubs to a frame and moves the chart marker", async () => {
+    renderPlayer();
+    const slider = await screen.findByRole("slider");
+    expect(charts.created).toHaveLength(2);
+    const [speedChart] = charts.created;
+    expect(speedChart?.data[0]).toEqual([
+      0.1, 0.2, 0.30000000000000004, 0.4, 0.5,
+    ]);
+    const redraws = speedChart?.redraws ?? 0;
+
+    fireEvent.change(slider, { target: { value: "3" } });
+    expect(readout("Speed")).toBe("144 km/h");
+    expect(readout("Gear")).toBe("4");
+    expect(readout("Lap distance")).toBe("40%");
+    expect(slider.getAttribute("aria-valuetext")).toBe("0:01.300");
+    expect(speedChart?.redraws).toBeGreaterThan(redraws);
+  });
+
+  it("plays by session time at the chosen rate and stops at the end", async () => {
+    renderPlayer();
+    const slider = await screen.findByRole("slider");
+    fireEvent.click(screen.getByRole("button", { name: "2×" }));
+    expect(
+      screen.getByRole("button", { name: "2×" }).getAttribute("aria-pressed"),
+    ).toBe("true");
+    fireEvent.click(screen.getByRole("button", { name: "Play" }));
+    expect(screen.getByRole("button", { name: "Pause" })).toBeTruthy();
+
+    runFrame(1000);
+    runFrame(1100);
+    // 0.1 s of real time at 2x is 0.2 s of session time: two frames on.
+    expect((slider as HTMLInputElement).value).toBe("2");
+    runFrame(1200);
+    expect((slider as HTMLInputElement).value).toBe("4");
+    expect(screen.getByRole("button", { name: "Play" })).toBeTruthy();
+    expect(frameCallbacks).toHaveLength(0);
+
+    // Play again from the end starts over.
+    fireEvent.click(screen.getByRole("button", { name: "Play" }));
+    expect((slider as HTMLInputElement).value).toBe("0");
+  });
+
+  it("overlays a comparison lap's speed on the speed chart", async () => {
+    const { loadLap } = renderPlayer();
+    await screen.findByRole("slider");
+    fireEvent.change(screen.getByRole("combobox", { name: "Compare with" }), {
+      target: { value: "4" },
+    });
+    expect(loadLap).toHaveBeenCalledWith(4);
+    await vi.waitFor(() => {
+      const speedCharts = charts.created.filter(
+        (chart) =>
+          !chart.destroyed &&
+          chart.options.series.some((series) =>
+            series.label?.includes("speed"),
+          ),
+      );
+      expect(speedCharts).toHaveLength(1);
+      expect(
+        speedCharts[0]?.options.series.map((series) => series.label),
+      ).toEqual(["Lap distance", "Lap 3 speed (km/h)", "Lap 4 speed (km/h)"]);
+      expect(speedCharts[0]?.data).toHaveLength(3);
+    });
+  });
+
+  it("shows an error when a lap can't be loaded", async () => {
+    renderPlayer({
+      loadLap: async () => {
+        throw new Error("network");
+      },
+    });
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      en.replay.lapFailed,
+    );
+  });
+
+  it("destroys its charts on unmount", async () => {
+    const { unmount } = renderPlayer();
+    await screen.findByRole("slider");
+    unmount();
+    expect(charts.created.every((chart) => chart.destroyed)).toBe(true);
+  });
+});

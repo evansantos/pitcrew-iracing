@@ -49,7 +49,8 @@
     "started": "Started",
     "recording": "Recording saved",
     "watchLive": "Watch live",
-    "glance": "Glance"
+    "glance": "Glance",
+    "replay": "Replay"
   },
   "footer": {
     "disclaimer": "PitCrew is not affiliated with or endorsed by iRacing.com Motorsport Simulations. iRacing is a trademark of iRacing.com Motorsport Simulations."
@@ -181,5 +182,47 @@
     "empty": "No relay is paired yet.",
     "revoke": "Revoke",
     "revoked": "Revoked"
+  },
+  "replay": {
+    "metaTitle": "Replay · PitCrew",
+    "title": "Replay",
+    "subtitle": "{track} · {car}",
+    "back": "All sessions",
+    "signInRequired": "Sign in to replay your sessions.",
+    "apiUnavailable": "The PitCrew server address isn't set, so the replay can't load.",
+    "loadFailed": "Couldn't load this session. Try again in a moment.",
+    "noRecording": "This session has no recording to replay.",
+    "noLaps": "No completed laps in this recording yet.",
+    "lap": "Lap",
+    "lapOption": "Lap {lap} · {time}",
+    "lapOptionInvalid": "Lap {lap} · {time} · invalid",
+    "compare": "Compare with",
+    "compareNone": "No comparison",
+    "loadingLap": "Loading the lap…",
+    "lapFailed": "Couldn't load this lap. Try again in a moment.",
+    "lapEmpty": "This lap has no recorded frames.",
+    "truncated": "This lap is very long, so only its first part is shown.",
+    "loadingCompare": "Loading the comparison lap…",
+    "compareFailed": "Couldn't load the comparison lap.",
+    "player": "Player",
+    "play": "Play",
+    "pause": "Pause",
+    "rate": "Playback speed",
+    "rateOption": "{rate}×",
+    "scrub": "Position in the lap",
+    "speed": "Speed",
+    "speedValue": "{speed} {unit}",
+    "gear": "Gear",
+    "throttle": "Throttle",
+    "brake": "Brake",
+    "lapTime": "Lap time",
+    "distance": "Lap distance",
+    "noLapTime": "--:--.---",
+    "traces": "Traces",
+    "speedChart": "Speed against lap distance",
+    "inputsChart": "Throttle and brake against lap distance",
+    "speedSeries": "Lap {lap} speed ({unit})",
+    "throttleSeries": "Throttle (%)",
+    "brakeSeries": "Brake (%)"
   }
 }

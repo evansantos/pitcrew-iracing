@@ -100,6 +100,19 @@ export const apiShareLinkCreatedSchema = apiShareLinkSchema
   .extend({ code: z.string().min(1) });
 export type ApiShareLinkCreated = z.infer<typeof apiShareLinkCreatedSchema>;
 
+/**
+ * One page of `GET /api/sessions/:id/frames`: recorded wire messages in the
+ * order they arrived, mostly `relay.raw_frame` plus the `session.info`
+ * messages around them. Items stay unknown here so a new message type in a
+ * recording does not break the page; readers check each item by its type.
+ * Pass `nextCursor` back as `cursor` for the next page. Null on the last one.
+ */
+export const apiFramePageSchema = z.object({
+  frames: z.array(z.unknown()),
+  nextCursor: z.string().min(1).nullable(),
+});
+export type ApiFramePage = z.infer<typeof apiFramePageSchema>;
+
 /** Every error the API sends. `requestId` matches the `x-request-id` header. */
 export const apiErrorSchema = z.object({
   error: z.enum(["request_error", "internal_error"]),

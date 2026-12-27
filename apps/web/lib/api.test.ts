@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { ApiError, ApiUnavailableError, createApiClient } from "./api";
+import { live } from "./live/test-fixtures";
 
 const ID = "6f1c2a8e-3b4d-4e5f-8a9b-0c1d2e3f4a5b";
 
@@ -187,5 +188,70 @@ describe("createApiClient", () => {
     await api.revokeShareLink(ID);
     expect(calls[1]?.init.method).toBe("DELETE");
     expect(calls[1]?.url).toContain(`/api/share-links/${ID}`);
+  });
+
+  it("reads a page of frames and keeps only raw frames", async () => {
+    const frame = live("relay.raw_frame", 3);
+    const { fetch, calls } = fakeFetch(() =>
+      json(200, {
+        frames: [
+          live("session.info", 0),
+          frame,
+          { type: "something.new", payload: {} },
+        ],
+        nextCursor: "1:20",
+      }),
+    );
+    const api = createApiClient({
+      baseUrl: "https://api.pit.example",
+      getToken: async () => "t",
+      fetch,
+    });
+    const page = await api.frames("a/b", {
+      fromLap: 2,
+      toLap: 2,
+      limit: 5000,
+      cursor: "0:500",
+    });
+    expect(calls[0]?.url).toBe(
+      "https://api.pit.example/api/sessions/a%2Fb/frames?fromLap=2&toLap=2&limit=5000&cursor=0%3A500",
+    );
+    expect(calls[0]?.init.method).toBe("GET");
+    expect(page.nextCursor).toBe("1:20");
+    expect(page.frames).toEqual([frame]);
+  });
+
+  it("sends no query for the server's defaults", async () => {
+    const { fetch, calls } = fakeFetch(() =>
+      json(200, { frames: [], nextCursor: null }),
+    );
+    const api = createApiClient({
+      baseUrl: "https://api.pit.example",
+      getToken: async () => "t",
+      fetch,
+    });
+    expect(await api.frames(ID, { cursor: null })).toEqual({
+      frames: [],
+      nextCursor: null,
+    });
+    expect(calls[0]?.url).toBe(
+      `https://api.pit.example/api/sessions/${ID}/frames`,
+    );
+  });
+
+  it("refuses a raw frame that breaks the protocol", async () => {
+    const frame = live("relay.raw_frame", 3);
+    const { fetch } = fakeFetch(() =>
+      json(200, {
+        frames: [{ ...frame, payload: { ...frame.payload, Throttle: 2 } }],
+        nextCursor: null,
+      }),
+    );
+    const api = createApiClient({
+      baseUrl: "https://api.pit.example",
+      getToken: async () => "t",
+      fetch,
+    });
+    await expect(api.frames(ID)).rejects.toThrow();
   });
 });

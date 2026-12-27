@@ -49,7 +49,8 @@
     "started": "Início",
     "recording": "Gravação salva",
     "watchLive": "Assistir ao vivo",
-    "glance": "Relance"
+    "glance": "Relance",
+    "replay": "Replay"
   },
   "footer": {
     "disclaimer": "O PitCrew não é afiliado nem endossado pela iRacing.com Motorsport Simulations. iRacing é uma marca da iRacing.com Motorsport Simulations."
@@ -181,5 +182,47 @@
     "empty": "Nenhum relay pareado ainda.",
     "revoke": "Revogar",
     "revoked": "Revogado"
+  },
+  "replay": {
+    "metaTitle": "Replay · PitCrew",
+    "title": "Replay",
+    "subtitle": "{track} · {car}",
+    "back": "Todas as sessões",
+    "signInRequired": "Entre para rever suas sessões.",
+    "apiUnavailable": "O endereço do servidor do PitCrew não está configurado, então o replay não carrega.",
+    "loadFailed": "Não foi possível carregar esta sessão. Tente de novo em instantes.",
+    "noRecording": "Esta sessão não tem gravação para rever.",
+    "noLaps": "Ainda não há voltas completas nesta gravação.",
+    "lap": "Volta",
+    "lapOption": "Volta {lap} · {time}",
+    "lapOptionInvalid": "Volta {lap} · {time} · inválida",
+    "compare": "Comparar com",
+    "compareNone": "Sem comparação",
+    "loadingLap": "Carregando a volta…",
+    "lapFailed": "Não foi possível carregar esta volta. Tente de novo em instantes.",
+    "lapEmpty": "Esta volta não tem quadros gravados.",
+    "truncated": "Esta volta é muito longa, então só a primeira parte aparece.",
+    "loadingCompare": "Carregando a volta de comparação…",
+    "compareFailed": "Não foi possível carregar a volta de comparação.",
+    "player": "Reprodução",
+    "play": "Reproduzir",
+    "pause": "Pausar",
+    "rate": "Velocidade de reprodução",
+    "rateOption": "{rate}×",
+    "scrub": "Posição na volta",
+    "speed": "Velocidade",
+    "speedValue": "{speed} {unit}",
+    "gear": "Marcha",
+    "throttle": "Acelerador",
+    "brake": "Freio",
+    "lapTime": "Tempo de volta",
+    "distance": "Distância na volta",
+    "noLapTime": "--:--.---",
+    "traces": "Gráficos",
+    "speedChart": "Velocidade pela distância na volta",
+    "inputsChart": "Acelerador e freio pela distância na volta",
+    "speedSeries": "Velocidade da volta {lap} ({unit})",
+    "throttleSeries": "Acelerador (%)",
+    "brakeSeries": "Freio (%)"
   }
 }

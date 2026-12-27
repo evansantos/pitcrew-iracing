@@ -151,6 +151,15 @@ The live dashboard (EVA-30) is at `/<locale>/sessions/<id>/live`, and the sessio
 
 Component tests use Testing Library and run in jsdom; put `// @vitest-environment jsdom` at the top of a `components/**/*.test.tsx` file. Use `LiveStoreProvider` with a store you drive by hand.
 
+### Replay
+
+The replay page (EVA-33) is at `/<locale>/sessions/<id>/replay`, and the sessions list links to it when a session has a recording. It reads the session and its laps on the server, then pages through `GET /api/sessions/<id>/frames` one lap at a time from the browser (`fromLap` = `toLap`, 5000 frames a page). The client keeps only `relay.raw_frame` items and checks each one with the protocol schema.
+
+- Pick a completed lap, scrub it with the slider, or play it at 0.5x to 4x. Playback picks frames by `SessionTime`, so it keeps the recording's own pace.
+- uPlot draws speed, throttle and brake against `LapDistPct`, with a line at the scrub position. A second lap's speed can be overlaid; it is resampled onto the first lap's distances. The lap delta trace waits on EVA-20.
+- Only the player's own car is shown. `CarIdx` arrays are never rendered.
+- The logic is in `apps/web/lib/replay.ts` as pure functions. Component tests mock `uplot`, since jsdom has no canvas.
+
 ### Database tests
 
 The server's database tests start a `postgres:16-alpine` container, so they need Docker. Without Docker, point `PITCREW_TEST_DATABASE_URL` at a Postgres 16 server where the tests may create and drop databases (for example `postgresql://pitcrew@127.0.0.1:5432/postgres`). Each test file makes its own database there and drops it afterwards.
