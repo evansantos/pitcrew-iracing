@@ -102,8 +102,16 @@ export default async function SessionsPage({
                 </p>
               )}
               {session.hasRecording && (
-                <p className="mt-2 text-sm text-muted-foreground">
-                  {t("recording")}
+                <p className="mt-2 flex gap-4 text-sm">
+                  <span className="text-muted-foreground">
+                    {t("recording")}
+                  </span>
+                  <Link
+                    href={`/sessions/${session.id}/replay`}
+                    className="font-medium underline-offset-4 hover:underline"
+                  >
+                    {t("replay")}
+                  </Link>
                 </p>
               )}
             </li>

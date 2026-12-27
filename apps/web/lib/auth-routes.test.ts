@@ -25,6 +25,7 @@ describe("auth routes", () => {
       "/en/sessions",
       "/pt-BR/sessions/",
       "/en/sessions/6f1c2a8e-3b4d-4e5f-8a9b-0c1d2e3f4a5b",
+      "/pt-BR/sessions/6f1c2a8e-3b4d-4e5f-8a9b-0c1d2e3f4a5b/replay",
       "/en/relay",
       "/pt-BR/relay",
     ]) {

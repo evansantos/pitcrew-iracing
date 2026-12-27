@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  apiFramePageSchema,
   apiLiveTicketSchema,
   apiMeSchema,
   apiSessionListSchema,
@@ -58,5 +59,21 @@ describe("API response schemas", () => {
         shareExpiresAt: "2026-12-10T04:00:00.000Z",
       }).shareExpiresAt,
     ).toBe("2026-12-10T04:00:00.000Z");
+  });
+
+  it("read a frames page and its cursor", () => {
+    const page = apiFramePageSchema.parse({
+      frames: [{ type: "relay.raw_frame" }, { type: "session.info" }],
+      nextCursor: "0:500",
+    });
+    expect(page.frames).toHaveLength(2);
+    expect(page.nextCursor).toBe("0:500");
+    expect(
+      apiFramePageSchema.parse({ frames: [], nextCursor: null }).nextCursor,
+    ).toBeNull();
+    expect(
+      apiFramePageSchema.safeParse({ frames: [], nextCursor: "" }).success,
+    ).toBe(false);
+    expect(apiFramePageSchema.safeParse({ frames: [] }).success).toBe(false);
   });
 });

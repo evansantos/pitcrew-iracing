@@ -9,6 +9,7 @@ import {
   type ApiShareLinkCreated,
   type ApiShareLiveTicket,
   apiErrorSchema,
+  apiFramePageSchema,
   apiLapListSchema,
   apiLiveTicketSchema,
   apiMeSchema,
@@ -19,6 +20,8 @@ import {
   apiShareLinkCreatedSchema,
   apiShareLinkListSchema,
   apiShareLiveTicketSchema,
+  type RelayRawFrameMessage,
+  relayRawFrameMessageSchema,
 } from "@pitcrew/protocol";
 
 export class ApiError extends Error {
@@ -37,6 +40,26 @@ export class ApiUnavailableError extends Error {
   override name = "ApiUnavailableError";
 }
 
+/** Query for `GET /api/sessions/:id/frames`. Unset fields use the server's defaults. */
+export interface FrameQuery {
+  /** First iRacing `Lap` value to include. */
+  fromLap?: number;
+  /** Last iRacing `Lap` value to include. */
+  toLap?: number;
+  /** Keep every nth matching frame, 1 to 1000. */
+  every?: number;
+  /** Frames per page, 1 to 5000. The server's default is 500. */
+  limit?: number;
+  /** The previous page's `nextCursor`. */
+  cursor?: string | null;
+}
+
+export interface FramePage {
+  /** The page's raw frames in recorded order. Other message types are left out. */
+  frames: RelayRawFrameMessage[];
+  nextCursor: string | null;
+}
+
 export interface ApiClientOptions {
   baseUrl: string | null;
   /** The Clerk session token, or null when signed out. */
@@ -49,6 +72,8 @@ export interface ApiClient {
   sessions(): Promise<ApiSession[]>;
   session(id: string): Promise<ApiSession>;
   laps(sessionId: string): Promise<ApiLap[]>;
+  /** One page of a recording's frames. */
+  frames(sessionId: string, query?: FrameQuery): Promise<FramePage>;
   deleteSession(id: string): Promise<void>;
   relayDevices(): Promise<ApiRelayDevice[]>;
   createPairingCode(): Promise<ApiPairingCode>;
@@ -127,6 +152,19 @@ export function createApiClient(options: ApiClientOptions): ApiClient {
           apiLapListSchema,
         )
       ).laps,
+    frames: async (sessionId, query = {}) => {
+      const page = await json(
+        "GET",
+        `/api/sessions/${id(sessionId)}/frames${frameQueryString(query)}`,
+        apiFramePageSchema,
+      );
+      return {
+        frames: page.frames
+          .filter(isRawFrame)
+          .map((frame) => relayRawFrameMessageSchema.parse(frame)),
+        nextCursor: page.nextCursor,
+      };
+    },
     deleteSession: async (sessionId) => {
       await request("DELETE", `/api/sessions/${id(sessionId)}`);
     },
@@ -165,6 +203,33 @@ export function createApiClient(options: ApiClientOptions): ApiClient {
       await request("DELETE", `/api/share-links/${id(linkId)}`);
     },
   };
+}
+
+function frameQueryString(query: FrameQuery): string {
+  const params = new URLSearchParams();
+  for (const key of ["fromLap", "toLap", "every", "limit"] as const) {
+    const value = query[key];
+    if (value !== undefined) {
+      params.set(key, String(value));
+    }
+  }
+  if (query.cursor != null) {
+    params.set("cursor", query.cursor);
+  }
+  const text = params.toString();
+  return text.length === 0 ? "" : `?${text}`;
+}
+
+/**
+ * Recordings also hold `session.info` and may gain other types. Only raw
+ * frames are read; each one is still checked against the protocol schema.
+ */
+function isRawFrame(item: unknown): boolean {
+  return (
+    typeof item === "object" &&
+    item !== null &&
+    (item as { type?: unknown }).type === "relay.raw_frame"
+  );
 }
 
 async function requestIdOf(response: Response): Promise<string | null> {
