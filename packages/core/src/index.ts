@@ -87,6 +87,7 @@ export {
   FUEL_DENSITY_RANGE,
   fuelUseRate,
   initialTrackerState,
+  LEADER_FLAG_GRACE_S,
   lapsLeft,
   median,
   playerLapTimeS,
@@ -95,6 +96,7 @@ export {
   stintFuelPerLap,
   TRACK_SURFACE,
   trackLaps,
+  UNLIMITED_TIME_CUTOFF_S,
   UNLIMITED_TIME_S,
 } from "./lap-tracker.js";
 export type { AppLocale, UnitSystem, UserPreferences } from "./preferences.js";
