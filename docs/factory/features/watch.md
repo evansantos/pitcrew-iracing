@@ -14,6 +14,7 @@ A friend opens `/<locale>/view#CODE` on a phone and follows a driver's fuel with
 
 ## Gotchas
 
+- The status line says "Waiting for data from the relay…" the whole time, even while the fuel card updates. `selectHasData` only looks at snapshots, which don't exist yet (EVA-16). The first proof run found this.
 - The plan needs two clean laps, and the lap a stream starts or a stop ends on doesn't count.
 - The relay may send 40 messages a second. Faster ones are dropped without an error to the relay.
 - Joining is limited to 10 codes a minute per address, and one proof run shares one address.
