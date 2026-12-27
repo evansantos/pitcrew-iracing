@@ -9,6 +9,7 @@ import {
   type LapTrackerOptions,
   lapsLeft,
   median,
+  noteDriverChange,
   playerLapTimeS,
   type RefuelEvent,
   SESSION_STATE,
@@ -2203,5 +2204,415 @@ describe("pit status gaps (EVA-69)", () => {
     expect(ofType(tracked.events, "pit_entry")).toHaveLength(1);
     // The unknown sample still keeps the lap out of the median.
     expect(tracked.state.lap.reasons).toContain("pit_unknown");
+  });
+});
+
+describe("reconnect gaps (EVA-82)", () => {
+  const worn = {
+    LFwearL: 0.82,
+    LFwearM: 0.81,
+    LFwearR: 0.8,
+    RFwearL: 0.82,
+    RFwearM: 0.81,
+    RFwearR: 0.8,
+    LRwearL: 0.84,
+    LRwearM: 0.83,
+    LRwearR: 0.82,
+    RRwearL: 0.84,
+    RRwearM: 0.83,
+    RRwearR: 0.82,
+  };
+  const fresh = {
+    LFwearL: 0.99,
+    LFwearM: 0.98,
+    LFwearR: 0.97,
+    RFwearL: 0.99,
+    RFwearM: 0.98,
+    RFwearR: 0.97,
+    LRwearL: 1,
+    LRwearM: 0.99,
+    LRwearR: 0.98,
+    RRwearL: 1,
+    RRwearM: 0.99,
+    RRwearR: 0.98,
+  };
+
+  function withWear(
+    frames: TrackerFrame[],
+    wear: typeof worn | typeof newSet,
+  ): TrackerFrame[] {
+    return frames.map((frame) => ({ ...frame, ...wear }));
+  }
+
+  const newSet = {
+    LFwearL: 1,
+    LFwearM: 1,
+    LFwearR: 1,
+    RFwearL: 1,
+    RFwearM: 1,
+    RFwearR: 1,
+    LRwearL: 1,
+    LRwearM: 1,
+    LRwearR: 1,
+    RRwearL: 1,
+    RRwearM: 1,
+    RRwearR: 1,
+  };
+
+  it("a tyre change during a gap starts a new stint and clears the median", () => {
+    // Wear is a stall reading, frozen on track. First stint stays at 1.0.
+    // After a stop hidden in the gap the stall now reads 0.80: a drop, not
+    // a rise. The old 2.4 L median must not carry on.
+    const drive = new Drive({ lap: 1, dist: 0.5, fuel: 60 });
+    drive.lap_(90, 2.4).lap_(90, 2.4).drive(0.5, 90, 2.4);
+    const before = withWear(drive.frames, newSet);
+    const last = before[before.length - 1] as TrackerFrame;
+    const tracked = trackLaps(
+      [
+        ...before,
+        {
+          ...last,
+          SessionTime: last.SessionTime + 30,
+          LapDistPct: last.LapDistPct + 0.01,
+          FuelLevel: last.FuelLevel - 0.05,
+          ...worn,
+        },
+      ],
+      { playerCarIdx: PLAYER },
+    );
+    expect(ofType(tracked.events, "stint_ended").at(-1)).toMatchObject({
+      stint: 1,
+      cause: "missed_stop",
+    });
+    expect(ofType(tracked.events, "stint_started").at(-1)).toMatchObject({
+      stint: 2,
+      cause: "missed_stop",
+    });
+    expect(tracked.state.stint).toBe(2);
+    expect(stintFuelPerLap(tracked.state)).toBeNull();
+  });
+
+  it("a new set that still reads 1.0 after the gap is not detected", () => {
+    const drive = new Drive({ lap: 1, dist: 0.5, fuel: 60 });
+    drive.lap_(90, 2.4).lap_(90, 2.4).drive(0.5, 90, 2.4);
+    const before = withWear(drive.frames, newSet);
+    const last = before[before.length - 1] as TrackerFrame;
+    const tracked = trackLaps(
+      [
+        ...before,
+        {
+          ...last,
+          SessionTime: last.SessionTime + 30,
+          LapDistPct: last.LapDistPct + 0.01,
+          FuelLevel: last.FuelLevel - 0.05,
+        },
+      ],
+      { playerCarIdx: PLAYER },
+    );
+    expect(tracked.state.stint).toBe(1);
+    expect(stintFuelPerLap(tracked.state)?.liters).toBeCloseTo(2.4, 9);
+  });
+
+  it("a worn channel missing on reconnect is not a tyre change", () => {
+    const drive = new Drive({ lap: 1, dist: 0.5, fuel: 60 });
+    drive.lap_(90, 2.4).lap_(90, 2.4).drive(0.5, 90, 2.4);
+    const before = withWear(drive.frames, worn);
+    const last = before[before.length - 1] as TrackerFrame;
+    const { LFwearR: _dropped, ...withoutWorn } = worn;
+    const tracked = trackLaps(
+      [
+        ...before,
+        {
+          ...last,
+          SessionTime: last.SessionTime + 30,
+          LapDistPct: last.LapDistPct + 0.01,
+          FuelLevel: last.FuelLevel - 0.05,
+          ...withoutWorn,
+        },
+      ],
+      { playerCarIdx: PLAYER },
+    );
+    expect(ofType(tracked.events, "stint_ended")).toEqual([]);
+    expect(tracked.state.stint).toBe(1);
+    expect(stintFuelPerLap(tracked.state)?.liters).toBeCloseTo(2.4, 9);
+  });
+
+  it("a gap with the same tyres and fuel keeps the stint median", () => {
+    const drive = new Drive({ lap: 1, dist: 0.5, fuel: 60 });
+    drive.lap_(90, 2.4).lap_(90, 2.4).drive(0.5, 90, 2.4);
+    const before = withWear(drive.frames, worn);
+    const last = before[before.length - 1] as TrackerFrame;
+    const tracked = trackLaps(
+      [
+        ...before,
+        {
+          ...last,
+          SessionTime: last.SessionTime + 30,
+          LapDistPct: last.LapDistPct + 0.01,
+          FuelLevel: last.FuelLevel - 0.05,
+        },
+      ],
+      { playerCarIdx: PLAYER },
+    );
+    expect(ofType(tracked.events, "stint_ended")).toEqual([]);
+    expect(tracked.state.stint).toBe(1);
+    expect(stintFuelPerLap(tracked.state)?.liters).toBeCloseTo(2.4, 9);
+  });
+
+  it("a fuel jump across a gap still starts a new stint", () => {
+    const drive = new Drive({ lap: 1, dist: 0.5, fuel: 60 });
+    drive.lap_(90, 2.4).lap_(90, 2.4).drive(0.5, 90, 2.4);
+    const before = withWear(drive.frames, worn);
+    const last = before[before.length - 1] as TrackerFrame;
+    const tracked = trackLaps(
+      [
+        ...before,
+        {
+          ...last,
+          SessionTime: last.SessionTime + 30,
+          LapDistPct: last.LapDistPct + 0.01,
+          FuelLevel: last.FuelLevel + 20,
+        },
+      ],
+      { playerCarIdx: PLAYER },
+    );
+    expect(ofType(tracked.events, "stint_started").map((e) => e.cause)).toEqual(
+      ["session_start", "refuel"],
+    );
+    expect(tracked.state.stint).toBe(2);
+    expect(stintFuelPerLap(tracked.state)).toBeNull();
+  });
+
+  it("tyres and fuel both changing in the gap start only one new stint", () => {
+    const drive = new Drive({ lap: 1, dist: 0.5, fuel: 60 });
+    drive.lap_(90, 2.4).lap_(90, 2.4).drive(0.5, 90, 2.4);
+    const before = withWear(drive.frames, worn);
+    const last = before[before.length - 1] as TrackerFrame;
+    const tracked = trackLaps(
+      [
+        ...before,
+        {
+          ...last,
+          SessionTime: last.SessionTime + 30,
+          LapDistPct: last.LapDistPct + 0.01,
+          FuelLevel: last.FuelLevel + 20,
+          ...fresh,
+        },
+      ],
+      { playerCarIdx: PLAYER },
+    );
+    expect(ofType(tracked.events, "stint_started")).toHaveLength(2);
+    expect(tracked.state.stint).toBe(2);
+  });
+
+  it("an invalid frame before the gap still lets a wear change start a new stint", () => {
+    const drive = new Drive({ lap: 1, dist: 0.5, fuel: 60 });
+    drive.lap_(90, 2.4).lap_(90, 2.4).drive(0.5, 90, 2.4);
+    const before = withWear(drive.frames, newSet);
+    const last = before[before.length - 1] as TrackerFrame;
+    const tracked = trackLaps(
+      [
+        ...before,
+        { ...last, SessionTime: last.SessionTime + 0.1, FuelLevel: Number.NaN },
+        {
+          ...last,
+          SessionTime: last.SessionTime + 30,
+          LapDistPct: last.LapDistPct + 0.01,
+          FuelLevel: last.FuelLevel - 0.05,
+          ...worn,
+        },
+      ],
+      { playerCarIdx: PLAYER },
+    );
+    expect(tracked.state.stint).toBe(2);
+    expect(stintFuelPerLap(tracked.state)).toBeNull();
+  });
+
+  const flagged = (
+    timeS: number,
+    dist: number,
+    extra: Partial<TrackerFrame> = {},
+  ): TrackerFrame => ({
+    SessionTime: timeS,
+    Lap: 9,
+    LapDistPct: dist,
+    FuelLevel: 3.5,
+    SessionNum: 2,
+    SessionState: 4,
+    SessionFlags: GREEN_FLAGS,
+    SessionLapsRemainEx: 1,
+    OnPitRoad: false,
+    CarIdxPosition: [2, 1],
+    ...extra,
+  });
+  const checkered = { SessionFlags: GREEN_FLAGS | CHECKERED_FLAG };
+
+  it("finished becomes true on reconnect after the player crossed under the flag", () => {
+    const frames = [
+      flagged(0, 0.9),
+      flagged(0.5, 0.92, { ...checkered, SessionLapsRemainEx: 0 }),
+      flagged(30, 0.02, {
+        ...checkered,
+        SessionLapsRemainEx: 0,
+        Lap: 10,
+      }),
+    ];
+    const { state } = trackLaps(frames, { playerCarIdx: PLAYER });
+    const last = frames[frames.length - 1] as TrackerFrame;
+    expect(state.checkered).toEqual({ finished: true, leaderTaken: true });
+    expect(lapsLeft(state, last)).toMatchObject({
+      kind: "checkered",
+      lapsRemaining: 0,
+      finished: true,
+    });
+  });
+
+  it("finished stays false when the reconnect frame is still short of the line", () => {
+    const frames = [
+      flagged(0, 0.9),
+      flagged(0.5, 0.92, { ...checkered, SessionLapsRemainEx: 0 }),
+      flagged(30, 0.95, { ...checkered, SessionLapsRemainEx: 0 }),
+    ];
+    const { state } = trackLaps(frames, { playerCarIdx: PLAYER });
+    expect(state.checkered).toEqual({ finished: false, leaderTaken: true });
+  });
+
+  it("a same-Lap jump across the line under the flag does not finish the player", () => {
+    const frames = [
+      flagged(0, 0.9),
+      flagged(0.5, 0.92, { ...checkered, SessionLapsRemainEx: 0 }),
+      flagged(30, 0.25, { ...checkered, SessionLapsRemainEx: 0 }),
+    ];
+    const { state } = trackLaps(frames, { playerCarIdx: PLAYER });
+    expect(state.checkered).toEqual({ finished: false, leaderTaken: true });
+  });
+
+  it("a tow to the pits during the gap does not finish the player", () => {
+    const frames = [
+      flagged(0, 0.8),
+      flagged(0.5, 0.82, { ...checkered, SessionLapsRemainEx: 0 }),
+      flagged(30, 0.05, {
+        ...checkered,
+        SessionLapsRemainEx: 0,
+        OnPitRoad: true,
+        PlayerCarInPitStall: true,
+        PlayerCarTowTime: 20,
+      }),
+    ];
+    const { state } = trackLaps(frames, { playerCarIdx: PLAYER });
+    expect(state.checkered).toEqual({ finished: false, leaderTaken: true });
+    expect(
+      lapsLeft(state, frames[frames.length - 1] as TrackerFrame),
+    ).toMatchObject({
+      kind: "checkered",
+      lapsRemaining: 1,
+      finished: false,
+    });
+  });
+
+  it("a backwards clock across the line does not finish the player", () => {
+    const frames = [
+      flagged(10, 0.8),
+      flagged(10.5, 0.82, { ...checkered, SessionLapsRemainEx: 0 }),
+      flagged(9, 0.1, {
+        ...checkered,
+        SessionLapsRemainEx: 0,
+        Lap: 10,
+      }),
+    ];
+    const { state } = trackLaps(frames, { playerCarIdx: PLAYER });
+    expect(state.checkered).toEqual({ finished: false, leaderTaken: true });
+  });
+
+  it("a session change on a frame with no pit status clears the last known status", () => {
+    const tracked = trackLaps([
+      {
+        SessionTime: 0,
+        Lap: 3,
+        LapDistPct: 0.9,
+        FuelLevel: 30,
+        SessionNum: 1,
+        OnPitRoad: true,
+      },
+      {
+        SessionTime: 0.5,
+        Lap: 3,
+        LapDistPct: 0.92,
+        FuelLevel: 30,
+        SessionNum: 2,
+      },
+    ]);
+    expect(tracked.state.onPitRoad).toBeNull();
+    expect(tracked.state.lap.reasons).toContain("session_change");
+    expect(tracked.state.lap.reasons).toContain("pit_unknown");
+  });
+
+  it("noteDriverChange starts a new stint and clears the median", () => {
+    const drive = new Drive({ lap: 1, dist: 0.5, fuel: 60 });
+    drive.lap_(90, 2.4).lap_(90, 2.4).drive(0.5, 90, 2.4);
+    const before = trackLaps(drive.frames).state;
+    expect(stintFuelPerLap(before)?.liters).toBeCloseTo(2.4, 9);
+    const after = noteDriverChange(before);
+    expect(after.state.stint).toBe(2);
+    expect(stintFuelPerLap(after.state)).toBeNull();
+    expect(after.events.map((event) => event.type)).toEqual([
+      "stint_ended",
+      "stint_started",
+    ]);
+    expect(noteDriverChange(initialTrackerState()).state).toEqual(
+      initialTrackerState(),
+    );
+  });
+
+  it("noteDriverChange keeps the old driver's partial lap out of the new median", () => {
+    const drive = new Drive({ lap: 1, dist: 0.5, fuel: 60 });
+    drive.lap_(90, 2.4).lap_(90, 2.4).drive(0.5, 90, 2.4);
+    const mid = trackLaps(drive.frames);
+    expect(mid.state.lap.startFuel).not.toBeNull();
+    const swapped = noteDriverChange(mid.state);
+    expect(swapped.state.lap.startTimeS).toBeNull();
+    expect(swapped.state.lap.startFuel).toBeNull();
+    expect(swapped.state.lap.reasons).toContain("driver_change");
+    const last = drive.frames[drive.frames.length - 1] as TrackerFrame;
+    let state = swapped.state;
+    const events: TrackerEvent[] = [];
+    // Finish the lap in progress, then one more green lap at 2.4 L.
+    const rest = new Drive({
+      lap: last.Lap,
+      dist: last.LapDistPct,
+      fuel: last.FuelLevel,
+    });
+    rest.drive(1, 90, 2.4).lap_(90, 2.4).drive(0.1, 90, 2.4);
+    for (const frame of rest.frames.slice(1)) {
+      const step = stepTracker(state, {
+        ...frame,
+        SessionTime: last.SessionTime + frame.SessionTime,
+      });
+      state = step.state;
+      events.push(...step.events);
+    }
+    const completed = laps(events);
+    expect(completed[0]?.reasons).toContain("driver_change");
+    expect(completed[0]?.classification).toBe("excluded");
+    expect(stintFuelPerLap(state)?.laps).toBe(1);
+  });
+
+  it("a driver swap then a wear change on the next gap starts only one new stint", () => {
+    const drive = new Drive({ lap: 1, dist: 0.5, fuel: 60 });
+    drive.lap_(90, 2.4).lap_(90, 2.4).drive(0.5, 90, 2.4);
+    const before = withWear(drive.frames, newSet);
+    const tracked = trackLaps(before, { playerCarIdx: PLAYER });
+    const swapped = noteDriverChange(tracked.state);
+    expect(swapped.state.stint).toBe(2);
+    const last = before[before.length - 1] as TrackerFrame;
+    const after = stepTracker(swapped.state, {
+      ...last,
+      SessionTime: last.SessionTime + 30,
+      LapDistPct: last.LapDistPct + 0.01,
+      FuelLevel: last.FuelLevel - 0.05,
+      ...worn,
+    });
+    expect(after.state.stint).toBe(2);
+    expect(ofType(after.events, "stint_started")).toEqual([]);
   });
 });
