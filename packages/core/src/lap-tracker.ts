@@ -17,8 +17,10 @@
  * fuel jump off pit road (a reset), and when a time gap hid a stop that
  * stall wear shows (a missed stop). Wear is a pit-stall reading and stays
  * frozen on track, so any change in matching channels across a gap is a
- * stop. A new set that reads identically to the old one cannot be seen
- * here; that live-vs-stall check is for EVA-63. The median keeps the last
+ * stop. A change of 0.02 or less, or a new set that reads identically to
+ * the old one, cannot be seen here; that live-vs-stall check is for EVA-63.
+ * If wear moves while the car stays on track, later gap changes are treated
+ * as live wear, not a missed stop. The median keeps the last
  * stint's laps while the car is in the pits, so a fill can still be planned
  * there, and starts empty when the next stint starts. It needs no fuel
  * density.
@@ -96,8 +98,9 @@ export interface TrackerFrame {
    * Tread remaining, 0 to 1, 1 is new. Optional: a time gap with no wear
    * cannot show a tyre-only stop. Wear is measured in the pit stall and
    * held on track (`nextTireMeasurement`). Any change in matching channels
-   * across a gap is a stop. A new set that reads the same as the old one
-   * is undetectable (EVA-63).
+   * across a gap is a stop, unless wear already moved on track. A change
+   * of 0.02 or less, or a new set that reads the same as the old one, is
+   * undetectable (EVA-63).
    */
   LFwearL?: number;
   LFwearM?: number;
@@ -202,9 +205,10 @@ export const DEFAULT_REFUEL_THRESHOLD_LITERS = 0.5;
 
 /**
  * Change in a matching tyre-wear channel that counts as a stall visit after
- * a time gap. Wear is frozen on track, so a drop or a rise this large is a
- * stop the tracker did not see. A new set that reads identically is not
- * detected (EVA-63).
+ * a time gap. Wear is frozen on track, so a drop or a rise larger than this
+ * is a stop the tracker did not see. A change of 0.02 or less is ignored,
+ * including float noise around that threshold. A new set that reads
+ * identically is not detected (EVA-63).
  */
 export const TIRE_CHANGE_WEAR_JUMP = 0.02;
 
@@ -438,10 +442,20 @@ export interface LapTrackerState {
    */
   readonly tireWear: TireWearSample | null;
   /**
-   * True after `noteDriverChange` until the next frame. A wear change on
-   * that frame is the same stop, not a second stint.
+   * True after `noteDriverChange` until the next frame. A wear change or a
+   * fuel jump on that frame is the same stop, not a second stint.
    */
   readonly driverSwapPending: boolean;
+  /**
+   * Wear at the first on-track sample of this run. Frozen stall wear stays
+   * here; live wear drifts away from it.
+   */
+  readonly tireWearOnTrack: TireWearSample | null;
+  /**
+   * True once on-track wear has moved by more than `TIRE_CHANGE_WEAR_JUMP`.
+   * A later gap wear change is then live wear, not a missed stop.
+   */
+  readonly wearLiveOnTrack: boolean;
 }
 
 /** Valid wear channels from one frame. Missing keys were not sent. */
@@ -519,6 +533,8 @@ export function initialTrackerState(
     checkered: null,
     tireWear: null,
     driverSwapPending: false,
+    tireWearOnTrack: null,
+    wearLiveOnTrack: false,
   };
 }
 
@@ -642,7 +658,7 @@ function tireWearChanged(
     if (!validWear(before) || !validWear(after)) {
       continue;
     }
-    if (Math.abs(after - before) > TIRE_CHANGE_WEAR_JUMP) {
+    if (Math.abs(after - before) > TIRE_CHANGE_WEAR_JUMP + EPSILON) {
       return true;
     }
   }
@@ -815,7 +831,7 @@ function nextCheckered(
   options: ResolvedOptions,
   cars: readonly (CarClock | null)[],
   crossed: boolean,
-  pitGapReconnect: boolean,
+  gapReconnect: boolean,
 ): CheckeredState | null {
   if (!checkeredShows(frame)) {
     return null;
@@ -848,17 +864,19 @@ function nextCheckered(
   const lateLeaderFinish =
     previous?.leaderTaken !== true && (playerPastLine || firstSightPastLine);
   const playerCrossed = crossed && playerDistOk;
-  // A stall, pit-road, or unknown-pit reconnect after a gap is not a
-  // finish, even for P1: lateLeaderFinish and playerCrossedRecently still
-  // see the clock from before the gap. Skipping the leader branch can
-  // only add a lap. Unknown pit status is included so a tow is not
-  // treated as a crossing before a real capture (EVA-63).
+  // After a gap the car clocks are still the ones from before the gap, so
+  // lateLeaderFinish and playerCrossedRecently cannot prove a finish. A
+  // credited gap crossing (`playerCrossed`) still can. Skipping the late
+  // paths can only add a lap, including a P1 tow that reconnects on track
+  // under halfway. A non-leader whose flag is first seen after the gap
+  // stays unfinished until the next crossing: order during the gap is
+  // unknown, and one more lap is the safe plan.
   const finished =
     previous?.finished === true ||
-    (!pitGapReconnect &&
-      leads &&
+    (leads &&
       leaderTaken &&
-      (playerCrossed || playerCrossedRecently || lateLeaderFinish)) ||
+      (playerCrossed ||
+        (!gapReconnect && (playerCrossedRecently || lateLeaderFinish)))) ||
     (previous?.leaderTaken === true && playerCrossed);
   return { finished, leaderTaken };
 }
@@ -1014,6 +1032,8 @@ export function stepTracker(
   let checkered = state.checkered;
   let tireWear = state.tireWear;
   let driverSwapPending = state.driverSwapPending;
+  let tireWearOnTrack = state.tireWearOnTrack;
+  let wearLiveOnTrack = state.wearLiveOnTrack;
   let crossed = false;
   const wear = readTireWear(frame);
 
@@ -1082,12 +1102,15 @@ export function stepTracker(
       checkered = null;
       tireWear = null;
       driverSwapPending = false;
+      tireWearOnTrack = null;
+      wearLiveOnTrack = false;
     } else if (
       breakReason === "time_gap" &&
       last !== null &&
       time > last.timeS &&
       frame.Lap > last.lap &&
-      pitStatus(frame, options) === false
+      pitStatus(frame, options) === false &&
+      !(frame.PlayerCarTowTime !== undefined && frame.PlayerCarTowTime > 0)
     ) {
       // A wrap in lap distance across a gap is not enough: a tow, a
       // teleport, or a clock that stepped back can look the same. Count
@@ -1100,6 +1123,7 @@ export function stepTracker(
       // Unknown pit status is not proof of a crossing either. A tow that
       // advances Lap with onPit missing stays unfinished, which can only
       // add a lap. Whether a real tow bumps Lap is still for EVA-63.
+      // A positive tow time is the same: do not credit the wrap.
       crossed = true;
     }
   } else {
@@ -1221,7 +1245,7 @@ export function stepTracker(
         onPitRoad: onPit === true,
       };
       lap = withReason(lap, "refuel");
-      if (onPit !== true && stint !== null) {
+      if (onPit !== true && stint !== null && !driverSwapPending) {
         endStint("refuel", frame.Lap);
         startStint("refuel");
       }
@@ -1246,20 +1270,36 @@ export function stepTracker(
   // unchanged. Wear is a stall reading, frozen on track, so any change in
   // matching channels is a visit to the stall. A fuel jump or a driver
   // swap already started a new stint; do not start a second. A new set
-  // that reads identically is undetectable (EVA-63).
+  // that reads identically, or a change of 0.02 or less, is undetectable
+  // (EVA-63). Live wear that already moved on track is not a stop.
   if (
     breakReason === "time_gap" &&
     stint !== null &&
     onPit !== true &&
     stintCount === stintCountBeforePits &&
     !driverSwapPending &&
+    !wearLiveOnTrack &&
     tireWearChanged(tireWear, wear)
   ) {
     endStint("missed_stop", frame.Lap);
     startStint("missed_stop");
+    tireWearOnTrack = null;
+    wearLiveOnTrack = false;
   }
   tireWear = mergeTireWear(tireWear, wear);
   driverSwapPending = false;
+  if (onPit === true) {
+    tireWearOnTrack = null;
+    wearLiveOnTrack = false;
+  } else if (breakReason !== "time_gap") {
+    if (tireWearOnTrack === null) {
+      tireWearOnTrack = tireWear;
+    } else if (tireWearChanged(tireWearOnTrack, tireWear)) {
+      wearLiveOnTrack = true;
+    }
+  } else if (tireWearOnTrack === null) {
+    tireWearOnTrack = tireWear;
+  }
 
   // 5. Checkered flag.
   checkered = nextCheckered(
@@ -1268,10 +1308,11 @@ export function stepTracker(
     options,
     cars,
     crossed,
-    // Pit road, the stall, or unknown pit status: do not finish from the
-    // clock before the gap. Unknown is treated like pit road so a tow
-    // cannot under-fuel; EVA-63 can confirm the real capture later.
-    breakReason === "time_gap" && onPit !== false,
+    // Any gap reconnect: do not finish from the clock before the gap.
+    // Pit road, the stall, unknown pit status, and a tow are already
+    // barred from crediting `crossed`. Skipping the late P1 paths can
+    // only add a lap.
+    breakReason === "time_gap",
   );
 
   return {
@@ -1297,6 +1338,8 @@ export function stepTracker(
       checkered,
       tireWear,
       driverSwapPending,
+      tireWearOnTrack,
+      wearLiveOnTrack,
     },
     events,
   };
@@ -1333,6 +1376,8 @@ export function stintFuelPerLap(
  * and clears the fuel median. The lap in progress is marked ineligible so
  * the old driver's partial lap cannot feed the new median. No-op before
  * the first frame, and in the pits: pit exit already starts the next stint.
+ * Callers detect the swap; session info currently carries only the racer's
+ * display name, and member ids are not on the wire.
  */
 export function noteDriverChange(state: LapTrackerState): TrackerStep {
   if (!state.started || state.stint === null) {
