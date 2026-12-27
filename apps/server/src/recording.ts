@@ -164,6 +164,11 @@ const LAP_INDEX_MAX_LENGTH = 200;
  * no lap frames. One list of the recording's prefix returns the whole index,
  * with no extra reads. Old code lists only `chunks/`, so it never sees these.
  * Null when the counts are too long for a key; that chunk is then always read.
+ *
+ * It doubles the PUTs per chunk and the keys a list pages through. At 20 Hz
+ * that is about one cent per recorded hour on R2 past its free tier, and it
+ * saves reading every earlier chunk on a lap read (EVA-76, see the README's
+ * "Recording storage").
  */
 export function chunkLapIndexKey(
   prefix: string,
