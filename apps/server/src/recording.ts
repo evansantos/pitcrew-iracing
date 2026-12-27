@@ -164,6 +164,11 @@ const LAP_INDEX_MAX_LENGTH = 200;
  * no lap frames. One list of the recording's prefix returns the whole index,
  * with no extra reads. Old code lists only `chunks/`, so it never sees these.
  * Null when the counts are too long for a key; that chunk is then always read.
+ *
+ * It doubles the PUTs per chunk and the keys a list pages through. At 20 Hz
+ * that is about one cent per recorded hour on R2 past its free tier, and it
+ * saves reading every earlier chunk on a lap read (EVA-76, see the README's
+ * "Recording storage").
  */
 export function chunkLapIndexKey(
   prefix: string,
@@ -232,30 +237,45 @@ function parseLapCounts(encoded: string): Map<number, number> | null {
 /**
  * The laps a recording's chunks hold frames of, read from the chunk lap index,
  * so a reopened buffer knows which completed laps it can write a row for
- * (EVA-64). `unknown` is true when a chunk has no index: that chunk may hold
- * any lap, so the buffer falls back to the old rule for laps it has not seen.
+ * (EVA-64).
+ *
+ * A chunk with no index (written before EVA-74, or its index upload failed)
+ * may hold laps the index does not show. `unindexedUpTo` bounds them (EVA-77):
+ * `Lap` never goes down inside one iRacing session, apart from a frame or two
+ * stamped late at the line, so a chunk holds no lap above the highest lap of
+ * any chunk after it. The bound is the highest indexed lap after the last
+ * chunk without an index. It is Infinity when nothing after that chunk shows
+ * a lap, and null when every chunk has an index.
  */
 function recordedLaps(
   prefix: string,
   keys: readonly string[],
-): { laps: Set<number>; unknown: boolean } {
+): { laps: Set<number>; unindexedUpTo: number | null } {
   const index = readChunkLapIndex(prefix, keys);
   const laps = new Set<number>();
-  let unknown = false;
-  for (const key of keys) {
-    if (!key.startsWith(`${prefix}chunks/`)) {
-      continue;
-    }
+  let unindexed = false;
+  // The highest indexed lap since the last chunk without an index.
+  let highestAfter: number | null = null;
+  for (const key of sortChunkKeys(
+    keys.filter((key) => key.startsWith(`${prefix}chunks/`)),
+  )) {
     const counts = index.get(chunkName(key));
     if (counts === undefined) {
-      unknown = true;
+      unindexed = true;
+      highestAfter = null;
       continue;
     }
     for (const lap of counts.keys()) {
       laps.add(lap);
+      highestAfter = Math.max(highestAfter ?? lap, lap);
     }
   }
-  return { laps, unknown };
+  return {
+    laps,
+    unindexedUpTo: unindexed
+      ? (highestAfter ?? Number.POSITIVE_INFINITY)
+      : null,
+  };
 }
 
 /** What a recording knows when it decides whether a frame completes a lap. */
@@ -267,10 +287,12 @@ export interface LapRowState {
   /** Every `Lap` the recording holds frames of. */
   recordedLaps: ReadonlySet<number>;
   /**
-   * A chunk has no lap index, so it may hold frames of any lap. A lap the
-   * recording has not seen then counts as recorded, which is the old rule.
+   * Null when every chunk has a lap index. Otherwise a chunk without one may
+   * hold frames of any lap up to this one (Infinity when nothing bounds it),
+   * and such a lap counts as recorded, which is the rule from before EVA-64.
+   * A lap above it counts only when the recording has seen its frames.
    */
-  lapsUnknown: boolean;
+  unindexedLapsUpTo: number | null;
 }
 
 export function emptyLapRowState(): LapRowState {
@@ -278,7 +300,7 @@ export function emptyLapRowState(): LapRowState {
     highestLap: null,
     lastRowLap: null,
     recordedLaps: new Set(),
-    lapsUnknown: false,
+    unindexedLapsUpTo: null,
   };
 }
 
@@ -294,7 +316,8 @@ export function emptyLapRowState(): LapRowState {
  * - N is past the last row written, so a reopen never writes a row twice;
  * - the recording holds frames of lap N-1. A recording that starts
  *   mid-session, or comes back after missing a whole lap, writes no row for
- *   a lap it has no frames of.
+ *   a lap it has no frames of. A lap a chunk without an index may hold
+ *   (at or below `unindexedLapsUpTo`) counts as recorded.
  */
 export function nextLapRow(
   state: LapRowState,
@@ -322,7 +345,10 @@ export function nextLapRow(
     lapTime === undefined ||
     lapTime <= 0 ||
     (state.lastRowLap !== null && lap <= state.lastRowLap) ||
-    !(state.lapsUnknown || state.recordedLaps.has(lap - 1))
+    !(
+      state.recordedLaps.has(lap - 1) ||
+      (state.unindexedLapsUpTo !== null && lap - 1 <= state.unindexedLapsUpTo)
+    )
   ) {
     return { state: next, row: null };
   }
@@ -339,6 +365,12 @@ export function redactForViewer(message: unknown): unknown {
 export class SessionRecorder {
   private readonly tail = new Map<string, Promise<void>>();
   private readonly buffers = new Map<string, ChunkBuffer>();
+  /**
+   * Buffers being opened, by recording. Two relay sessions can map to one
+   * recording and append to it from their own queues, so they share one open
+   * instead of each listing the store and taking the same chunk index.
+   */
+  private readonly opening = new Map<string, Promise<ChunkBuffer>>();
   private readonly socketRecording = new Map<string, string>();
 
   constructor(
@@ -425,7 +457,15 @@ export class SessionRecorder {
     const info = message.message.payload;
     const key = iracingSessionKey(info);
     const recordingId = await this.recordingSession(message, info, key);
+    const previous = this.socketRecording.get(socketKey(message));
     this.socketRecording.set(socketKey(message), recordingId);
+    if (previous !== undefined && previous !== recordingId) {
+      // This socket moved on. Its old recording's buffer goes with the last
+      // socket that used it.
+      await this.drop(message.ownerUserId, previous, () =>
+        this.hasSocket(previous),
+      );
+    }
     const pending = this.buffers.get(`pending:${socketKey(message)}`);
     if (pending !== undefined) {
       for (const line of pending.lines) {
@@ -550,11 +590,33 @@ export class SessionRecorder {
   ): Promise<void> {
     const buffer =
       this.buffers.get(sessionId) ??
-      (await this.openBuffer(ownerUserId, sessionId));
+      (await this.bufferFor(ownerUserId, sessionId));
     pushLine(buffer, line);
     if (buffer.bytes >= this.chunkBytes) {
       await this.writeChunk(ownerUserId, sessionId, buffer);
     }
+  }
+
+  /** The recording's buffer, opening it once however many callers wait. */
+  private bufferFor(
+    ownerUserId: string,
+    sessionId: string,
+  ): Promise<ChunkBuffer> {
+    const open = this.buffers.get(sessionId);
+    if (open !== undefined) {
+      return Promise.resolve(open);
+    }
+    const pending = this.opening.get(sessionId);
+    if (pending !== undefined) {
+      return pending;
+    }
+    const opened = this.openBuffer(ownerUserId, sessionId).finally(() => {
+      if (this.opening.get(sessionId) === opened) {
+        this.opening.delete(sessionId);
+      }
+    });
+    this.opening.set(sessionId, opened);
+    return opened;
   }
 
   private async openBuffer(
@@ -576,14 +638,39 @@ export class SessionRecorder {
       highestLap,
       lastRowLap: await lastLapNumberForOwner(this.db, ownerUserId, sessionId),
       recordedLaps: recorded.laps,
-      lapsUnknown: recorded.unknown,
+      unindexedLapsUpTo: recorded.unindexedUpTo,
     };
     buffer.ownerUserId = ownerUserId;
     this.buffers.set(sessionId, buffer);
     return buffer;
   }
 
-  private async writeChunk(
+  /**
+   * Uploads the buffer's lines as one chunk, then its lap index.
+   *
+   * One write per buffer at a time (EVA-75). `closeOpen` and a second relay
+   * socket on the same recording reach a buffer outside its session's queue,
+   * so a flush can start while another upload is still in flight. It waits
+   * for that upload and then writes only the lines that came in after it.
+   */
+  private writeChunk(
+    ownerUserId: string,
+    sessionId: string,
+    buffer: ChunkBuffer,
+  ): Promise<void> {
+    const previous = buffer.writing ?? Promise.resolve();
+    const current = previous
+      .catch(() => undefined)
+      .then(() => this.writeChunkNow(ownerUserId, sessionId, buffer));
+    buffer.writing = current;
+    return current.finally(() => {
+      if (buffer.writing === current) {
+        buffer.writing = undefined;
+      }
+    });
+  }
+
+  private async writeChunkNow(
     ownerUserId: string,
     sessionId: string,
     buffer: ChunkBuffer,
@@ -591,9 +678,16 @@ export class SessionRecorder {
     if (buffer.lines.length === 0) {
       return;
     }
-    const body = gzipSync(Buffer.from(buffer.lines.join(""), "utf8"));
+    // Everything the chunk and its index describe is fixed before the first
+    // await, so lines that arrive during the upload are in neither.
+    const lines = buffer.lines.slice();
+    const bytes = buffer.bytes;
+    const counts = chunkLapCounts(lines);
+    const body = gzipSync(Buffer.from(lines.join(""), "utf8"));
     const prefix = recordingPrefix(ownerUserId, sessionId);
     const name = chunkFileName(buffer.index, this.boot);
+    const indexKey =
+      counts === null ? null : chunkLapIndexKey(prefix, name, counts);
     await this.store.put(
       `${prefix}chunks/${name}`,
       new Uint8Array(body),
@@ -601,9 +695,6 @@ export class SessionRecorder {
     );
     // Written after the chunk, so an index never points at a missing chunk.
     // A chunk without one is still read, just never skipped.
-    const counts = chunkLapCounts(buffer.lines);
-    const indexKey =
-      counts === null ? null : chunkLapIndexKey(prefix, name, counts);
     if (indexKey !== null) {
       try {
         await this.store.put(
@@ -616,8 +707,9 @@ export class SessionRecorder {
       }
     }
     buffer.index += 1;
-    buffer.lines = [];
-    buffer.bytes = 0;
+    // Lines only ever join at the end, so the uploaded ones are the first.
+    buffer.lines = buffer.lines.slice(lines.length);
+    buffer.bytes -= bytes;
   }
 
   async flush(ownerUserId: string, sessionId: string): Promise<void> {
@@ -655,7 +747,8 @@ export class SessionRecorder {
   /**
    * Drops in-memory state for a relay socket. Frames still waiting for
    * session.info are discarded. A recording that already has an identity
-   * flushes its open chunk first.
+   * flushes its open chunk first. Its buffer stays while another relay socket
+   * still maps to the recording, and goes with the last one.
    */
   release(ownerUserId: string, sessionId: string): void {
     const key = socketKeyOf(ownerUserId, sessionId);
@@ -667,8 +760,9 @@ export class SessionRecorder {
         this.socketRecording.delete(key);
         this.buffers.delete(`pending:${key}`);
         if (recordingId !== undefined) {
-          await this.flush(ownerUserId, recordingId);
-          this.buffers.delete(recordingId);
+          await this.drop(ownerUserId, recordingId, () =>
+            this.hasSocket(recordingId),
+          );
         }
       });
     this.tail.set(
@@ -685,12 +779,57 @@ export class SessionRecorder {
   }
 
   private async finish(ownerUserId: string, sessionId: string): Promise<void> {
+    // An append waiting on an open goes first, so its line is in the flush.
+    await this.opening.get(sessionId)?.catch(() => undefined);
     await this.flush(ownerUserId, sessionId);
     await endOwnedSession(this.db, ownerUserId, sessionId, this.now());
-    this.buffers.delete(sessionId);
+    // The recording's sockets are unmapped here, so their later frames wait
+    // for session.info as before. Lines they added during the flush and the
+    // end are still written before the buffer goes.
     for (const [key, recordingId] of this.socketRecording) {
       if (recordingId === sessionId) {
         this.socketRecording.delete(key);
+      }
+    }
+    await this.drop(ownerUserId, sessionId, () => false);
+  }
+
+  private hasSocket(recordingId: string): boolean {
+    for (const mapped of this.socketRecording.values()) {
+      if (mapped === recordingId) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Writes the buffer until it is empty and idle, then frees it, unless
+   * `keep` says a relay socket still uses it. It is freed only with nothing
+   * left to write and no upload in flight, so a later open lists every chunk
+   * and never takes an index that is still being written.
+   */
+  private async drop(
+    ownerUserId: string,
+    sessionId: string,
+    keep: () => boolean,
+  ): Promise<void> {
+    const buffer = this.buffers.get(sessionId);
+    if (buffer === undefined) {
+      return;
+    }
+    for (;;) {
+      if (buffer.lines.length > 0) {
+        await this.writeChunk(ownerUserId, sessionId, buffer);
+      } else if (buffer.writing !== undefined) {
+        await buffer.writing.catch(() => undefined);
+      }
+      if (keep() || this.buffers.get(sessionId) !== buffer) {
+        return;
+      }
+      if (buffer.lines.length === 0 && buffer.writing === undefined) {
+        this.buffers.delete(sessionId);
+        return;
       }
     }
   }
@@ -791,8 +930,18 @@ export class InvalidFrameCursorError extends Error {
  * Opaque to clients: base64url of `{chunk file name}:{line}`, with
  * `:{nextLapSeen}` added only when a page ends after some next-lap frames.
  * Those pages are rare, so nearly every cursor stays in the format older
- * servers read. An older server answers the longer form with an empty last
- * page, which ends that lap's read early during a rollback.
+ * servers read.
+ *
+ * Rollback (EVA-77): a server from before EVA-74 cannot read the longer form
+ * and answers it with an empty last page (no frames, no cursor), not an error.
+ * The replay then stops that lap's read early. Only the rest of the next lap's
+ * neighbour frames, and any frame of the lap stamped late among them, are
+ * missed; the lap's own frames came on earlier pages. The longer form needs a
+ * page to fill inside the 40 next-lap frames, so at the replay's 5000-frame
+ * pages it only happens on laps longer than one page (over about four minutes
+ * at 20 Hz). A fresh read of the lap on the older server gets it whole, since
+ * that server's own cursors never carry the count. Nothing is stored in this
+ * form, so a rollback leaves no data to repair.
  */
 function encodeFrameCursor(cursor: FrameCursor): string {
   const seen = cursor.nextLapSeen > 0 ? `:${cursor.nextLapSeen}` : "";
@@ -1116,6 +1265,8 @@ interface ChunkBuffer {
   laps: LapRowState;
   ownerUserId?: string;
   capped?: boolean;
+  /** The upload in flight, so writes to one buffer never overlap (EVA-75). */
+  writing?: Promise<void>;
 }
 
 function emptyBuffer(): ChunkBuffer {

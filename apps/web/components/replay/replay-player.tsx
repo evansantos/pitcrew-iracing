@@ -16,6 +16,7 @@ import {
   type LapTrace,
   type LoadedLap,
   lapTrace,
+  nextDefaultLap,
   PLAYBACK_RATES,
   type PlaybackRate,
   type ReplayLap,
@@ -54,8 +55,23 @@ export function ReplayPlayer({ laps, units, loadLap }: ReplayPlayerProps) {
     laps[0]?.lap ?? null,
   );
   const [compareLap, setCompareLap] = useState<number | null>(null);
+  const [lapPicked, setLapPicked] = useState(false);
   const primary = useLapFrames(selectedLap, loadLap);
   const compare = useLapFrames(compareLap, loadLap);
+  const emptyDefault =
+    !lapPicked && primary.status === "ready" && primary.frames.length === 0;
+
+  // Older recordings may list a first lap with no frames (EVA-77). Until the
+  // user picks a lap, open the next one instead.
+  useEffect(() => {
+    if (emptyDefault && selectedLap !== null) {
+      const next = nextDefaultLap(laps, selectedLap);
+      if (next !== null) {
+        setSelectedLap(next);
+        setCompareLap((current) => (current === next ? null : current));
+      }
+    }
+  }, [emptyDefault, laps, selectedLap]);
 
   if (laps.length === 0 || selectedLap === null) {
     return <p>{t("noLaps")}</p>;
@@ -77,6 +93,7 @@ export function ReplayPlayer({ laps, units, loadLap }: ReplayPlayerProps) {
             value={selectedLap}
             onChange={(event) => {
               const lap = Number(event.target.value);
+              setLapPicked(true);
               setSelectedLap(lap);
               if (compareLap === lap) {
                 setCompareLap(null);

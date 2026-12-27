@@ -18,7 +18,7 @@ import {
 } from "./db/records.js";
 import { startTestDatabase, type TestDatabase } from "./db/test-database.js";
 import type { IngestedMessage, RelayMessage } from "./ingest.js";
-import { MemoryObjectStore } from "./object-store.js";
+import { MemoryObjectStore, type ObjectStore } from "./object-store.js";
 import {
   applyRetention,
   BOOT_TIME_WIDTH,
@@ -816,7 +816,7 @@ describe("lap rows", () => {
       highestLap: 6,
       lastRowLap: null,
       recordedLaps: new Set([5, 6]),
-      lapsUnknown: false,
+      unindexedLapsUpTo: null,
     };
     expect(
       lapRowsFor(
@@ -838,7 +838,7 @@ describe("lap rows", () => {
       highestLap: 6,
       lastRowLap: 6,
       recordedLaps: new Set([5, 6]),
-      lapsUnknown: false,
+      unindexedLapsUpTo: null,
     };
     expect(
       lapRowsFor(
@@ -856,7 +856,7 @@ describe("lap rows", () => {
       highestLap: null,
       lastRowLap: 5,
       recordedLaps: new Set(),
-      lapsUnknown: true,
+      unindexedLapsUpTo: Number.POSITIVE_INFINITY,
     };
     expect(
       lapRowsFor(
@@ -866,6 +866,37 @@ describe("lap rows", () => {
         ],
         reopened,
       ).rows,
+    ).toEqual([[6, 88.2]]);
+  });
+
+  it("writes no row for a missed lap above what chunks without an index may hold", () => {
+    // Old chunks have no index, and indexed chunks after them reach lap 7.
+    // The old chunks hold no lap above 7, so lap 8 has no frames.
+    const reopened: LapRowState = {
+      highestLap: 7,
+      lastRowLap: 7,
+      recordedLaps: new Set([6, 7]),
+      unindexedLapsUpTo: 7,
+    };
+    expect(
+      lapRowsFor(
+        [
+          [9, 86.4],
+          [9, 86.4],
+          [10, 85.1],
+        ],
+        reopened,
+      ).rows,
+    ).toEqual([[10, 85.1]]);
+    // A lap at or below the bound may sit in an old chunk: the old rule.
+    expect(
+      lapRowsFor([[6, 88.2]], {
+        ...reopened,
+        highestLap: null,
+        lastRowLap: 4,
+        recordedLaps: new Set(),
+        unindexedLapsUpTo: 7,
+      }).rows,
     ).toEqual([[6, 88.2]]);
   });
 
@@ -1694,6 +1725,431 @@ describe("session recordings", () => {
       [7, 87.5],
     ]);
     expect(errors).toEqual([]);
+  });
+
+  it("writes no row for a missed lap after chunks without a lap index", async () => {
+    const { owner, device, session } = await recordingFor("clerk_old_chunks");
+    const store = new MemoryObjectStore();
+    let seq = await connectAndDrive(store, owner.id, device.id, session.id, 0, [
+      [5, 90.1],
+      [6, 88.2],
+    ]);
+    // These chunks were written before the lap index existed.
+    const prefix = recordingPrefix(owner.id, session.id);
+    for (const key of await store.list(`${prefix}chunk-laps/`)) {
+      await store.delete(key);
+    }
+    seq = await connectAndDrive(store, owner.id, device.id, session.id, seq, [
+      [6, 88.2],
+      [7, 87.5],
+    ]);
+    // Lap 8 goes by with no relay. Lap 9's first frame carries lap 8's time.
+    seq = await connectAndDrive(store, owner.id, device.id, session.id, seq, [
+      [9, 86.4],
+      [9, 86.4],
+      [10, 85.1],
+    ]);
+    expect(await lapRowsOf(owner.id, session.id)).toEqual([
+      [6, 88.2],
+      [7, 87.5],
+      [10, 85.1],
+    ]);
+  });
+
+  it("indexes a chunk from the lines it uploaded when closeOpen runs during the upload", async () => {
+    const { owner, device, session } = await recordingFor("clerk_index_race");
+    const memory = new MemoryObjectStore();
+    const prefix = recordingPrefix(owner.id, session.id);
+    let chunkPuts = 0;
+    let entered: () => void = () => {};
+    const uploadStarted = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    // The second chunk upload (the lap 3 frame) hangs until released. The
+    // first is session.info alone, written as soon as it lands.
+    const store: ObjectStore = {
+      get: (key) => memory.get(key),
+      delete: (key) => memory.delete(key),
+      list: (keyPrefix) => memory.list(keyPrefix),
+      async put(key, body, contentType) {
+        if (key.startsWith(`${prefix}chunks/`)) {
+          chunkPuts += 1;
+          if (chunkPuts === 2) {
+            entered();
+            await gate;
+          }
+        }
+        await memory.put(key, body, contentType);
+      },
+    };
+    const recorder = new SessionRecorder(database.db, store, silentLog, 32);
+    recorder.accept(
+      ingested(owner.id, device.id, infoMessage(session.id, 0, 4)),
+    );
+    recorder.accept(
+      ingested(owner.id, device.id, rawFrame(session.id, 1, 3, 90.1)),
+    );
+    await uploadStarted;
+    // closeOpen runs outside the per-session queue, so it flushes the same
+    // buffer while the queue's upload is still in flight.
+    const closing = recorder.closeOpen(owner.id, session.id);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    release();
+    await closing;
+    await recorder.settled();
+
+    const chunks = sortChunkKeys(await memory.list(`${prefix}chunks/`));
+    expect(chunks).toHaveLength(2);
+    const second = chunks[1]?.slice(chunks[1].lastIndexOf("/") + 1);
+    expect(
+      (await memory.list(`${prefix}chunk-laps/`)).filter((key) =>
+        key.includes(`/${second}/`),
+      ),
+    ).toEqual([`${prefix}chunk-laps/${second}/3x1`]);
+    const page = await pageFrames(memory, prefix, {
+      fromLap: 3,
+      toLap: 3,
+      every: 1,
+      limit: 100,
+      cursor: null,
+    });
+    expect(page.frames).toHaveLength(1);
+  });
+
+  it("keeps frames a second relay socket adds while a chunk uploads", async () => {
+    const { owner, device, session } = await recordingFor("clerk_two_sockets");
+    // A second relay session joins the same iRacing session, so its frames
+    // go into the first recording's buffer from another queue.
+    const other = await createSession(database.db, {
+      ownerUserId: owner.id,
+      relayDeviceId: device.id,
+      trackName: "Spa",
+      carName: "GT3",
+      sessionType: "race",
+      startedAt: new Date("2026-06-01T12:00:00.000Z"),
+      recordingObjectKey: null,
+    });
+    const memory = new MemoryObjectStore();
+    const prefix = recordingPrefix(owner.id, session.id);
+    let chunkPuts = 0;
+    let entered: () => void = () => {};
+    const uploadStarted = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const store: ObjectStore = {
+      get: (key) => memory.get(key),
+      delete: (key) => memory.delete(key),
+      list: (keyPrefix) => memory.list(keyPrefix),
+      async put(key, body, contentType) {
+        if (key.startsWith(`${prefix}chunks/`)) {
+          chunkPuts += 1;
+          if (chunkPuts === 1) {
+            entered();
+            await gate;
+          }
+        }
+        await memory.put(key, body, contentType);
+      },
+    };
+    // Two session.info lines and one frame fill a chunk.
+    const recorder = new SessionRecorder(database.db, store, silentLog, 3000);
+    recorder.accept(
+      ingested(owner.id, device.id, infoMessage(session.id, 0, 4)),
+    );
+    await recorder.settled();
+    recorder.accept(ingested(owner.id, device.id, infoMessage(other.id, 0, 4)));
+    await recorder.settled();
+    recorder.accept(
+      ingested(owner.id, device.id, rawFrame(session.id, 1, 3, 90.1)),
+    );
+    await uploadStarted;
+    recorder.accept(
+      ingested(owner.id, device.id, rawFrame(other.id, 1, 3, 90.1)),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    release();
+    await recorder.settled();
+    await recorder.flush(owner.id, session.id);
+
+    const lines = (await readRecordingLines(memory, prefix)).map(
+      (line) => JSON.parse(line) as { type: string; sessionId: string },
+    );
+    expect(
+      lines
+        .filter((line) => line.type === "relay.raw_frame")
+        .map((line) => line.sessionId)
+        .sort(),
+    ).toEqual([session.id, other.id].sort());
+    expect(lines).toHaveLength(4);
+  });
+
+  /**
+   * A recording that a second relay session also maps to. The first relay
+   * session's row already carries the iRacing key, so the second one's
+   * session.info finds it and joins it from its own queue.
+   */
+  async function sharedRecording(name: string) {
+    const owner = await createUser(database.db, name);
+    const device = await createRelayDevice(database.db, owner.id, "rig");
+    const base = {
+      ownerUserId: owner.id,
+      relayDeviceId: device.id,
+      trackName: "Spa",
+      carName: "GT3",
+      sessionType: "race",
+      startedAt: new Date("2026-06-01T12:00:00.000Z"),
+      recordingObjectKey: null,
+    };
+    const session = await createSession(database.db, {
+      ...base,
+      iracingSessionKey: iracingSessionKey(
+        sessionPayload(infoMessage("any", 0, 4)),
+      ),
+    });
+    const other = await createSession(database.db, base);
+    return { owner, device, session, other };
+  }
+
+  /** A promise to wait on and the function that settles it. */
+  function latch(): { wait: Promise<void>; open: () => void } {
+    let open: () => void = () => {};
+    const wait = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    return { wait, open };
+  }
+
+  async function linesOf(
+    store: ObjectStore,
+    prefix: string,
+  ): Promise<Array<{ type: string; sessionId: string; seq: number }>> {
+    return (await readRecordingLines(store, prefix)).map(
+      (line) =>
+        JSON.parse(line) as { type: string; sessionId: string; seq: number },
+    );
+  }
+
+  it("opens one buffer when two relay sessions reach the same recording together", async () => {
+    const { owner, device, session, other } =
+      await sharedRecording("clerk_open_race");
+    const memory = new MemoryObjectStore();
+    const prefix = recordingPrefix(owner.id, session.id);
+    let opens = 0;
+    const started = latch();
+    const gate = latch();
+    // Listing the recording (what opening its buffer does) waits until
+    // released, so both relay sessions can be opening it at once.
+    const store: ObjectStore = {
+      get: (key) => memory.get(key),
+      delete: (key) => memory.delete(key),
+      async list(keyPrefix) {
+        if (keyPrefix === prefix) {
+          opens += 1;
+          started.open();
+          await gate.wait;
+        }
+        return memory.list(keyPrefix);
+      },
+      put: (key, body, contentType) => memory.put(key, body, contentType),
+    };
+    // One session.info line fills a chunk.
+    const recorder = new SessionRecorder(database.db, store, silentLog, 32);
+    recorder.accept(
+      ingested(owner.id, device.id, infoMessage(session.id, 0, 4)),
+    );
+    recorder.accept(ingested(owner.id, device.id, infoMessage(other.id, 0, 4)));
+    await started.wait;
+    for (let waited = 0; opens < 2 && waited < 500; waited += 10) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    gate.open();
+    await recorder.settled();
+
+    // Before, each open took the same chunk index under the same boot, and
+    // the second upload overwrote the first.
+    expect(
+      (await linesOf(memory, prefix))
+        .filter((line) => line.type === "session.info")
+        .map((line) => line.sessionId)
+        .sort(),
+    ).toEqual([session.id, other.id].sort());
+    expect(opens).toBe(1);
+    expect(recorder.bufferCount()).toBe(1);
+  });
+
+  it("keeps the shared buffer when one relay socket releases during an upload", async () => {
+    const { owner, device, session, other } =
+      await sharedRecording("clerk_release_race");
+    const memory = new MemoryObjectStore();
+    const prefix = recordingPrefix(owner.id, session.id);
+    let chunkPuts = 0;
+    const started = latch();
+    const gate = latch();
+    const store: ObjectStore = {
+      get: (key) => memory.get(key),
+      delete: (key) => memory.delete(key),
+      list: (keyPrefix) => memory.list(keyPrefix),
+      async put(key, body, contentType) {
+        if (key.startsWith(`${prefix}chunks/`)) {
+          chunkPuts += 1;
+          if (chunkPuts === 1) {
+            started.open();
+            await gate.wait;
+          }
+        }
+        await memory.put(key, body, contentType);
+      },
+    };
+    const recorder = new SessionRecorder(
+      database.db,
+      store,
+      silentLog,
+      1024 * 1024,
+    );
+    recorder.accept(
+      ingested(owner.id, device.id, infoMessage(session.id, 0, 4)),
+    );
+    await recorder.settled();
+    recorder.accept(ingested(owner.id, device.id, infoMessage(other.id, 0, 4)));
+    await recorder.settled();
+    expect(recorder.socketCount()).toBe(2);
+
+    // The first socket leaves. Its flush uploads the open chunk while the
+    // second socket keeps sending into the same buffer.
+    recorder.release(owner.id, session.id);
+    await started.wait;
+    recorder.accept(
+      ingested(owner.id, device.id, rawFrame(other.id, 1, 3, 90.1)),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    gate.open();
+    await recorder.settled();
+    const socketsLeft = recorder.socketCount();
+    const buffersLeft = recorder.bufferCount();
+
+    recorder.accept(
+      ingested(owner.id, device.id, rawFrame(other.id, 2, 3, 90.2)),
+    );
+    await recorder.settled();
+    recorder.release(owner.id, other.id);
+    await recorder.settled();
+
+    const lines = await linesOf(memory, prefix);
+    expect(
+      lines
+        .filter((line) => line.type === "relay.raw_frame")
+        .map((line) => line.seq),
+    ).toEqual([1, 2]);
+    expect(lines).toHaveLength(4);
+    // The second socket kept the buffer, and the last one out freed it.
+    expect([socketsLeft, buffersLeft]).toEqual([1, 1]);
+    expect(recorder.socketCount()).toBe(0);
+    expect(recorder.bufferCount()).toBe(0);
+  });
+
+  it("keeps a line another socket adds while closeOpen flushes", async () => {
+    const { owner, device, session, other } =
+      await sharedRecording("clerk_finish_race");
+    const memory = new MemoryObjectStore();
+    const prefix = recordingPrefix(owner.id, session.id);
+    let chunkPuts = 0;
+    const started = latch();
+    const gate = latch();
+    const store: ObjectStore = {
+      get: (key) => memory.get(key),
+      delete: (key) => memory.delete(key),
+      list: (keyPrefix) => memory.list(keyPrefix),
+      async put(key, body, contentType) {
+        if (key.startsWith(`${prefix}chunks/`)) {
+          chunkPuts += 1;
+          if (chunkPuts === 1) {
+            started.open();
+            await gate.wait;
+          }
+        }
+        await memory.put(key, body, contentType);
+      },
+    };
+    const recorder = new SessionRecorder(
+      database.db,
+      store,
+      silentLog,
+      1024 * 1024,
+    );
+    recorder.accept(
+      ingested(owner.id, device.id, infoMessage(session.id, 0, 4)),
+    );
+    await recorder.settled();
+    recorder.accept(ingested(owner.id, device.id, infoMessage(other.id, 0, 4)));
+    await recorder.settled();
+
+    const closing = recorder.closeOpen(owner.id, session.id);
+    await started.wait;
+    recorder.accept(
+      ingested(owner.id, device.id, rawFrame(other.id, 1, 3, 90.1)),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    gate.open();
+    await closing;
+    await recorder.settled();
+
+    const lines = await linesOf(memory, prefix);
+    expect(
+      lines
+        .filter((line) => line.type === "relay.raw_frame")
+        .map((line) => line.sessionId),
+    ).toEqual([other.id]);
+    expect(lines).toHaveLength(3);
+    expect(recorder.socketCount()).toBe(0);
+    expect(recorder.bufferCount()).toBe(0);
+  });
+
+  it("frees a shared buffer when its last socket moves to another session", async () => {
+    const { owner, device, session, other } =
+      await sharedRecording("clerk_move_on");
+    const memory = new MemoryObjectStore();
+    const prefix = recordingPrefix(owner.id, session.id);
+    const recorder = new SessionRecorder(
+      database.db,
+      memory,
+      silentLog,
+      1024 * 1024,
+    );
+    recorder.accept(
+      ingested(owner.id, device.id, infoMessage(session.id, 0, 4)),
+    );
+    await recorder.settled();
+    recorder.accept(ingested(owner.id, device.id, infoMessage(other.id, 0, 4)));
+    await recorder.settled();
+    recorder.release(owner.id, session.id);
+    await recorder.settled();
+    expect(recorder.bufferCount()).toBe(1);
+
+    // The second socket's iRacing session changes, so it records elsewhere.
+    recorder.accept(
+      ingested(owner.id, device.id, rawFrame(other.id, 1, 3, 90.1)),
+    );
+    recorder.accept(ingested(owner.id, device.id, infoMessage(other.id, 2, 1)));
+    await recorder.settled();
+    expect(recorder.bufferCount()).toBe(1);
+    expect(
+      (await linesOf(memory, prefix))
+        .filter((line) => line.type === "relay.raw_frame")
+        .map((line) => line.seq),
+    ).toEqual([1]);
+
+    recorder.release(owner.id, other.id);
+    await recorder.settled();
+    expect(recorder.bufferCount()).toBe(0);
+    expect(recorder.socketCount()).toBe(0);
   });
 
   it("pages and downsamples without reading every later chunk", async () => {

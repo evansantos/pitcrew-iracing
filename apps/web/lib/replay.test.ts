@@ -14,6 +14,7 @@ import {
   loadLapFrames,
   MAX_FRAME_PAGES,
   NEIGHBOUR_FRAMES,
+  nextDefaultLap,
   replayLaps,
   speedChartData,
   stepPlayback,
@@ -54,6 +55,25 @@ describe("replayLaps", () => {
         (lap) => lap.lap,
       ),
     ).toEqual([1]);
+  });
+});
+
+describe("nextDefaultLap", () => {
+  const laps = [4, 5, 6, 7].map((lap) => ({
+    lap,
+    lapTimeSeconds: 90,
+    isValid: true,
+  }));
+
+  it("opens the next lap when an early default lap has no frames", () => {
+    expect(nextDefaultLap(laps, 4)).toBe(5);
+    expect(nextDefaultLap(laps, 5)).toBe(6);
+  });
+
+  it("stops after the first few laps, at the last lap, and on an unknown lap", () => {
+    expect(nextDefaultLap(laps, 6)).toBeNull();
+    expect(nextDefaultLap(laps.slice(0, 2), 5)).toBeNull();
+    expect(nextDefaultLap(laps, 9)).toBeNull();
   });
 });
 

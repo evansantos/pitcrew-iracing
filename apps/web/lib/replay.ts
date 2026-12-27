@@ -40,8 +40,8 @@ export interface ReplayLap {
  * Since EVA-64 a row is written only once `Lap` turns inside the recording,
  * so the first lap here, which the player opens by default, has frames even
  * when the recording started mid-session. Recordings made before that may
- * list a first lap with no frames; the player says so and another lap can
- * be picked.
+ * list a first lap with no frames; the player then opens the next lap
+ * (`nextDefaultLap`). A lap picked by hand that has no frames says so.
  */
 export function replayLaps(laps: readonly ApiLap[]): ReplayLap[] {
   const byLap = new Map<number, ReplayLap>();
@@ -57,6 +57,30 @@ export function replayLaps(laps: readonly ApiLap[]): ReplayLap[] {
     });
   }
   return [...byLap.values()].sort((a, b) => a.lap - b.lap);
+}
+
+/**
+ * Laps the player tries on its own when the lap it opened has no frames.
+ * Recordings from before EVA-64 have at most one such lap at the start;
+ * a few more covers a relay that missed laps there, without reading a
+ * long recording lap by lap.
+ */
+export const DEFAULT_LAP_ATTEMPTS = 3;
+
+/**
+ * The lap to open after the default lap came back with no frames, or null
+ * to stay and say the lap is empty. Only the first `DEFAULT_LAP_ATTEMPTS`
+ * laps are tried.
+ */
+export function nextDefaultLap(
+  laps: readonly ReplayLap[],
+  emptyLap: number,
+): number | null {
+  const position = laps.findIndex((lap) => lap.lap === emptyLap);
+  if (position === -1 || position + 1 >= DEFAULT_LAP_ATTEMPTS) {
+    return null;
+  }
+  return laps[position + 1]?.lap ?? null;
 }
 
 /**
