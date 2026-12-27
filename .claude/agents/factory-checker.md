@@ -1,5 +1,4 @@
 ---
-
 name: factory-checker
 description: Checks one pull request it did not build, by running it and trying to break it. Changes nothing. Use after a factory builder reports.
 isolation: worktree

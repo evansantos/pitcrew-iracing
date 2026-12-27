@@ -1,5 +1,4 @@
 ---
-
 name: factory-builder
 description: Builds one ticket on its own branch and opens a draft pull request with proof. Use for each brief the factory lead writes.
 isolation: worktree

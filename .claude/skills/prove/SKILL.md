@@ -1,5 +1,4 @@
 ---
-
 name: prove
 description: Show that a change works in the real app, with screenshots, using this repo's feature map. Use before opening or updating a pull request that a user could notice, and when asked whether something really works.
 ---

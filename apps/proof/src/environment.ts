@@ -1,13 +1,23 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { createWriteStream, existsSync, mkdirSync, rmSync } from "node:fs";
-import { createConnection } from "node:net";
+import { createConnection, createServer, type Server } from "node:net";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { startTestDatabase } from "../../server/src/db/test-database.js";
-import { API_PORT, API_URL, WEB_PORT, WEB_URL } from "./addresses.js";
+import {
+  startTestDatabase,
+  type TestDatabase,
+} from "../../server/src/db/test-database.js";
+import {
+  API_PORT,
+  API_URL,
+  TURN_PORT,
+  WEB_PORT,
+  WEB_URL,
+} from "./addresses.js";
 import { EVIDENCE_DIR, REPO_ROOT } from "./paths.js";
 
 const READY_TIMEOUT_MS = 60_000;
+const TURN_TIMEOUT_MS = 5 * 60_000;
 
 /**
  * Starts a throwaway database, the built server and the built web app, and
@@ -25,22 +35,25 @@ export default async function startEnvironment(): Promise<() => Promise<void>> {
       throw new Error(`${file} is missing. Run \`pnpm proof\` from the root.`);
     }
   }
-  for (const port of [WEB_PORT, API_PORT]) {
-    if (await isListening(port)) {
-      throw new Error(
-        `Port ${port} is taken, so this run would test someone else's app.`,
-      );
-    }
-  }
 
+  const turn = await takeTurn();
   const children: ChildProcess[] = [];
-  const database = await startTestDatabase();
+  let database: TestDatabase | undefined;
   const stop = async () => {
     await Promise.all(children.map(stopChild));
-    await database.close();
+    await database?.close();
+    await new Promise((resolve) => turn.close(resolve));
   };
 
   try {
+    for (const port of [WEB_PORT, API_PORT]) {
+      if (await isListening(port)) {
+        throw new Error(
+          `Port ${port} is taken by something that isn't a proof run. Nothing was tested. Stop it and run again.`,
+        );
+      }
+    }
+    database = await startTestDatabase();
     children.push(
       run("server", [serverEntry], join(REPO_ROOT, "apps/server"), {
         // Development mode: production needs Clerk and object storage keys.
@@ -69,6 +82,36 @@ export default async function startEnvironment(): Promise<() => Promise<void>> {
   // Tests seed their own users through this. It names a throwaway database.
   process.env.PROOF_DATABASE_URL = database.databaseUrl;
   return stop;
+}
+
+/**
+ * One proof run at a time per machine, because the ports are fixed. Agents in
+ * separate worktrees queue here instead of failing on each other's app. The
+ * turn is a listening port, so it ends with the process even after a crash.
+ */
+async function takeTurn(): Promise<Server> {
+  const deadline = Date.now() + TURN_TIMEOUT_MS;
+  let announced = false;
+  while (Date.now() < deadline) {
+    const server = createServer((socket) => socket.destroy());
+    const taken = await new Promise<boolean>((resolve, reject) => {
+      server.once("error", (error: NodeJS.ErrnoException) =>
+        error.code === "EADDRINUSE" ? resolve(false) : reject(error),
+      );
+      server.listen(TURN_PORT, "127.0.0.1", () => resolve(true));
+    });
+    if (taken) {
+      return server;
+    }
+    if (!announced) {
+      announced = true;
+      console.log("Waiting for another proof run on this machine to finish.");
+    }
+    await sleep(1000);
+  }
+  throw new Error(
+    "Another proof run on this machine didn't finish in 5 minutes. Nothing was tested.",
+  );
 }
 
 /** Runs a Node program with only the environment it is given. */

@@ -7,7 +7,8 @@ Start the lead with `claude --agent factory-lead "EVA-12, EVA-15"`.
 ## Work
 
 - **Tickets:** Linear, project "PitCrew v2", team EVA. Read one with the Linear connector.
-- **Ready means:** in Backlog or Todo, nobody assigned, and no open pull request or branch names it. Parker builds from the same board, so check right before you start.
+- **Ready means:** in Backlog or Todo, nobody assigned, everything that blocks it is Done, and no branch or open pull request names it.
+- **Claim it first:** Parker builds from the same board under the same Linear account, so an assignee alone doesn't say who has a ticket. Move it to In Progress, comment `Factory: building this on <branch>`, then read the ticket again. If someone else claimed it before you, leave it to them and take your comment back.
 - **Base branch:** `v2`. Never `main`, which holds the frozen legacy app and is the default branch, so new worktrees start there.
 - **Branch names:** `factory/eva-<number>-<few-words>`
 - **At once:** 2 builders. Never two on `packages/core/src/lap-tracker.ts`.
