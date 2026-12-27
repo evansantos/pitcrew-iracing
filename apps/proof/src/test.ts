@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { test as base } from "@playwright/test";
+import { test as base, expect } from "@playwright/test";
 import { type AppDatabase, openDatabase } from "../../server/src/db/client.js";
 import {
   createPairingCode,
@@ -10,7 +10,7 @@ import {
 } from "../../server/src/db/records.js";
 import { EVIDENCE_DIR } from "./paths.js";
 
-export { expect } from "@playwright/test";
+export { expect };
 
 /**
  * What a signed-in owner would have done in the web app. Sign-in needs Clerk
@@ -24,7 +24,11 @@ export interface Owner {
 
 interface Fixtures {
   owner: Owner;
-  /** Saves a full-page screenshot as evidence for this test's feature. */
+  /**
+   * Saves the page as evidence for this test's feature: a full-page screenshot
+   * and, beside it, what a screen reader would find. Fails when the page is
+   * wider than the screen, which no check on its words would notice.
+   */
   capture: (name: string) => Promise<void>;
 }
 
@@ -68,6 +72,14 @@ export const test = base.extend<Fixtures, { database: AppDatabase }>({
       mkdirSync(directory, { recursive: true });
       const path = join(directory, `${count}-${name}.png`);
       await page.screenshot({ path, fullPage: true });
+      writeFileSync(
+        join(directory, `${count}-${name}.txt`),
+        `${await page.locator("body").ariaSnapshot()}\n`,
+      );
+      const overflow = await page.evaluate(
+        "document.documentElement.scrollWidth - window.innerWidth",
+      );
+      expect(overflow, "page is wider than the screen").toBeLessThanOrEqual(0);
       await testInfo.attach(name, { path, contentType: "image/png" });
     });
   },

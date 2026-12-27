@@ -20,7 +20,7 @@ const GAP = "Not proven: ";
 export function readFeatureMap(directory = FEATURE_MAP_DIR): Feature[] {
   const features: Feature[] = [];
   for (const file of readdirSync(directory).sort()) {
-    if (!file.endsWith(".md") || file === "README.md") {
+    if (!file.endsWith(".md") || /^(README|_)/.test(file)) {
       continue;
     }
     for (const line of readFileSync(join(directory, file), "utf8").split(

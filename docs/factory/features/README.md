@@ -12,7 +12,7 @@ pnpm --filter @pitcrew/proof proof --grep @watch-fuel-plan      # one feature, a
 
 It needs Docker for a throwaway Postgres, or `PITCREW_TEST_DATABASE_URL`, the same as the server's tests. It builds the server and the web app, starts both on ports 43100 and 43101, and stops only what it started. `next build` output in `apps/web/.next` ends up pointing at port 43101, so build again before you use `pnpm --filter @pitcrew/web start` yourself.
 
-The evidence is in `apps/proof/evidence/`: `summary.md`, one folder of screenshots per feature, and both logs. In CI the **Proof** workflow puts the summary on the run's page and the folder in its `proof-evidence` artifact.
+The evidence is in `apps/proof/evidence/`: `summary.md`, one folder per feature with each screenshot and the page as text, and both logs. In CI the **Proof** workflow puts the summary on the run's page, the text in its log and everything in its `proof-evidence` artifact.
 
 ## What is real and what is not
 

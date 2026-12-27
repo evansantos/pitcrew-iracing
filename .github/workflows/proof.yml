@@ -50,6 +50,11 @@ jobs:
             cat apps/proof/evidence/summary.md >> "$GITHUB_STEP_SUMMARY"
           fi
 
+      # The log is the quickest place for an agent to read what the pages said.
+      - name: Print what each page showed
+        if: ${{ !cancelled() }}
+        run: find apps/proof/evidence -name '*.txt' | sort | xargs -r tail -v -n +1
+
       - name: Keep the evidence
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
