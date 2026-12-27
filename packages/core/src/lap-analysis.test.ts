@@ -327,6 +327,8 @@ describe("splitLaps, lap wrap", () => {
     expect(split.laps.map((lap) => lap.sampleCount)).toEqual([200, 200, 200]);
     expect(split.laps.map((lap) => lap.lap)).toEqual([2, 3, 4]);
     expect(split.laps.map((lap) => lap.backwardSamples)).toEqual([0, 0, 0]);
+    expect(split.laps.map((lap) => lap.bridged)).toEqual([false, false, false]);
+    expect(split.laps.map((lap) => lap.bridgedSamples)).toEqual([0, 0, 0]);
 
     expect(reasons(split.dropped)).toEqual([
       "no_start_crossing",
@@ -447,7 +449,9 @@ describe("splitLaps, breaks in the recording", () => {
   // EVA-81 changed the next two tests. A lone bad sample at 0.5 s leaves a
   // 1 s hole (149.5 to 150.5), which now bridges under the default 1 s
   // limit. A 0.75 s limit keeps the hole too long, so they still test the
-  // break with the same hand-worked numbers.
+  // break with the same hand-worked numbers. EVA-87: LapDistPct -1 is
+  // out of the world and never bridges, so the first test keeps -1 and
+  // the default limit; the second still uses SHORT_GAP for other bad fields.
   const SHORT_GAP = { maxSampleGapS: 0.75 };
 
   it("one sample out of range drops only the lap it falls in", () => {
@@ -455,9 +459,9 @@ describe("splitLaps, breaks in the recording", () => {
     // LapDistPct -1, so the lap 110.25..210.25 breaks there: 110.25..149.5
     // (79 samples, 110.5..149.5) and 150.5..210.25 (120 samples,
     // 150.5..210.0), both invalid_sample. The bad sample counts in neither.
-    const split = ok(
-      splitLaps(withBadSample(150, { LapDistPct: -1 }), SHORT_GAP),
-    );
+    // Out-of-world readings are not bridged (EVA-87), so the default 1 s
+    // limit still breaks.
+    const split = ok(splitLaps(withBadSample(150, { LapDistPct: -1 })));
     expectAllClose(
       split.laps.map((lap) => lap.startSessionTimeS),
       [10.25, 210.25],
@@ -500,6 +504,12 @@ describe("splitLaps, breaks in the recording", () => {
       const bridged = ok(splitLaps(withBadSample(150, change)));
       expect(bridged.laps).toHaveLength(3);
       expect(reasons(bridged.dropped)).not.toContain("invalid_sample");
+      expect(bridged.laps.map((lap) => lap.bridged)).toEqual([
+        false,
+        true,
+        false,
+      ]);
+      expect(bridged.laps[1]?.bridgedSamples).toBe(1);
     }
   });
 
@@ -699,6 +709,9 @@ describe("splitLaps, a short hole of bad samples (EVA-81)", () => {
     expect(split.laps.map((lap) => lap.sampleCount)).toEqual([
       1999, 2000, 2000,
     ]);
+    // The hole sits on the line, so both laps around it are bridged.
+    expect(split.laps.map((lap) => lap.bridged)).toEqual([true, true, false]);
+    expect(split.laps.map((lap) => lap.bridgedSamples)).toEqual([1, 1, 0]);
   });
 
   it("a bad sample just after the line keeps both laps", () => {
@@ -708,6 +721,8 @@ describe("splitLaps, a short hole of bad samples (EVA-81)", () => {
     expect(split.laps.map((lap) => lap.sampleCount)).toEqual([
       2000, 1999, 2000,
     ]);
+    expect(split.laps.map((lap) => lap.bridged)).toEqual([true, true, false]);
+    expect(split.laps.map((lap) => lap.bridgedSamples)).toEqual([1, 1, 0]);
   });
 
   it("a few bad samples straddling the line keep both laps", () => {
@@ -719,6 +734,8 @@ describe("splitLaps, a short hole of bad samples (EVA-81)", () => {
     expect(split.laps.map((lap) => lap.sampleCount)).toEqual([
       1997, 1997, 2000,
     ]);
+    expect(split.laps.map((lap) => lap.bridged)).toEqual([true, true, false]);
+    expect(split.laps.map((lap) => lap.bridgedSamples)).toEqual([6, 6, 0]);
     // The second lap starts on the interpolated crossing and its first real
     // point is 110.40, 0.175 s later.
     const second = lapAt(split, 1);
@@ -735,6 +752,8 @@ describe("splitLaps, a short hole of bad samples (EVA-81)", () => {
     expect(split.laps.map((lap) => lap.sampleCount)).toEqual([
       2000, 1999, 2000,
     ]);
+    expect(split.laps.map((lap) => lap.bridged)).toEqual([false, true, false]);
+    expect(split.laps[1]?.bridgedSamples).toBe(1);
     // Time along the lap is unchanged: constant speed, so 100 x seconds.
     const trace = lapTrace(lapAt(split, 1), 5);
     expectAllClose(trace.timeS, [0, 25, 50, 75, 100]);
@@ -784,6 +803,151 @@ describe("splitLaps, a short hole of bad samples (EVA-81)", () => {
     const split = ok(splitLaps(withBad([2204]), { maxSampleGapS: 0.08 }));
     expect(reasons(split.dropped)).toContain("invalid_sample");
     expect(split.laps).toHaveLength(1);
+  });
+});
+
+describe("splitLaps, bridged holes and the gap limit (EVA-87)", () => {
+  it("good neighbours exactly 1.0 s apart bridge", () => {
+    // dt = 0.5 s, so one bad sample at t = 150 leaves 149.5 and 150.5, a
+    // gap of exactly 1.0 s. The default limit is inclusive: dt > 1 breaks.
+    const samples = constantSamples({ endS: 330 }).map((sample) =>
+      sample.SessionTime === 150
+        ? { ...sample, LapDistPct: Number.NaN }
+        : sample,
+    );
+    const split = ok(splitLaps(samples));
+    expect(split.laps).toHaveLength(3);
+    expect(reasons(split.dropped)).not.toContain("invalid_sample");
+    expect(split.laps.map((lap) => lap.bridged)).toEqual([false, true, false]);
+    expect(split.laps[1]?.bridgedSamples).toBe(1);
+    expect(split.laps[1]?.lapTimeS).toBeCloseTo(100, 9);
+  });
+
+  it("good neighbours just over 1.0 s apart still break", () => {
+    // Two bad samples at 0.5 s: 149.5 to 151.0 is 1.5 s. Also pin a 1.05 s
+    // hole at 20 Hz (20 bad samples: 0.05 * 21 = 1.05).
+    const halfSecond = constantSamples({ endS: 330 }).map((sample) =>
+      sample.SessionTime === 150 || sample.SessionTime === 150.5
+        ? { ...sample, LapDistPct: Number.NaN }
+        : sample,
+    );
+    const splitHalf = ok(splitLaps(halfSecond));
+    expect(splitHalf.laps).toHaveLength(2);
+    expect(reasons(splitHalf.dropped)).toContain("invalid_sample");
+
+    const dt = 0.05;
+    const twentyHz = constantSamples({
+      dt,
+      startProgress: 0.89775,
+      endS: 330,
+    });
+    const justOver = twentyHz.map((sample, i) =>
+      i >= 3000 && i <= 3019 ? { ...sample, LapDistPct: Number.NaN } : sample,
+    );
+    const splitOver = ok(splitLaps(justOver));
+    expect(reasons(splitOver.dropped)).toContain("invalid_sample");
+    expect(splitOver.laps.map((lap) => lap.bridged)).not.toContain(true);
+  });
+
+  it("good neighbours 1.0 s apart at 20 Hz bridge", () => {
+    // 19 bad samples at 20 Hz: last good at 149.95, first good at 150.95,
+    // 1.0 s apart. Sample i is at t = i * 0.05, so 150.00 is index 3000.
+    const samples = constantSamples({
+      dt: 0.05,
+      startProgress: 0.89775,
+      endS: 330,
+    }).map((sample, i) =>
+      i >= 3000 && i <= 3018 ? { ...sample, LapDistPct: Number.NaN } : sample,
+    );
+    const split = ok(splitLaps(samples));
+    expect(split.laps).toHaveLength(3);
+    expect(reasons(split.dropped)).not.toContain("invalid_sample");
+    expect(split.laps[1]?.bridged).toBe(true);
+    expect(split.laps[1]?.bridgedSamples).toBe(19);
+  });
+
+  it("a sub-second LapDistPct -1 blip is not bridged", () => {
+    // iRacing writes -1 when the car is out of the world. A tow or reset
+    // can put the car back within 5% of a lap in under a second, so the
+    // hole must break rather than invent a driven path. One -1 at 20 Hz
+    // leaves good neighbours 0.1 s apart, which would otherwise bridge.
+    const samples = constantSamples({
+      dt: 0.05,
+      startProgress: 0.89775,
+      endS: 330,
+    }).map((sample, i) =>
+      i === 3000 ? { ...sample, LapDistPct: -1 } : sample,
+    );
+    const split = ok(splitLaps(samples));
+    expect(split.laps).toHaveLength(2);
+    expect(reasons(split.dropped)).toEqual([
+      "no_start_crossing",
+      "invalid_sample",
+      "invalid_sample",
+      "no_end_crossing",
+    ]);
+    expect(split.laps.every((lap) => !lap.bridged)).toBe(true);
+  });
+
+  it("a faster bridged lap is listed but is not the best lap", () => {
+    // threeLapSamples: A 90, B 89.5, C 90.25. Punch one NaN into B so B is
+    // bridged. B stays in the list; A is the best unbridged lap.
+    const samples = threeLapSamples().map((sample) =>
+      sample.SessionTime === 120 ? { ...sample, Speed: Number.NaN } : sample,
+    );
+    const split = ok(splitLaps(samples));
+    expect(split.laps).toHaveLength(3);
+    expect(split.laps[1]?.bridged).toBe(true);
+    expect(split.laps[1]?.lapTimeS).toBeCloseTo(89.5, 9);
+    expect(bestLapIndex(split.laps)).toBe(0);
+
+    const sectors = analyzeSectors(split.laps);
+    if (sectors.status !== "ok") {
+      throw new Error("expected sectors");
+    }
+    // Sector 2 of B is still 29.5 s, but B is bridged, so A and C's 30 s
+    // wins that sector (earliest, A).
+    expect(sectors.best.map((best) => best.lapIndex)).toEqual([2, 0, 0]);
+
+    const analysis = analyzeLaps(samples, { gridPoints: 7 });
+    if (analysis.status !== "ok") {
+      throw new Error("expected analysis");
+    }
+    expect(analysis.laps).toHaveLength(3);
+    expect(analysis.bestLapIndex).toBe(0);
+    expect(analysis.deltas[0]?.referenceLap).toBe(analysis.laps[0]?.lap);
+  });
+
+  it("when every lap is bridged, the fastest bridged lap is the reference", () => {
+    // Same three laps, one NaN in each: A 90, B 89.5, C 90.25. No clean lap
+    // remains, so B is the best again.
+    const samples = threeLapSamples().map((sample) =>
+      sample.SessionTime === 50 ||
+      sample.SessionTime === 120 ||
+      sample.SessionTime === 220
+        ? { ...sample, Speed: Number.NaN }
+        : sample,
+    );
+    const split = ok(splitLaps(samples));
+    expect(split.laps).toHaveLength(3);
+    expect(split.laps.every((lap) => lap.bridged)).toBe(true);
+    expect(bestLapIndex(split.laps)).toBe(1);
+    const analysis = analyzeLaps(samples, { gridPoints: 7 });
+    if (analysis.status !== "ok") {
+      throw new Error("expected analysis");
+    }
+    expect(analysis.bestLapIndex).toBe(1);
+  });
+
+  it("missing frames are interpolated without marking the lap bridged", () => {
+    // bridged counts skipped invalid samples, not ordinary missing frames.
+    const samples = constantSamples({ endS: 330 }).filter(
+      (sample) => sample.SessionTime !== 150,
+    );
+    const split = ok(splitLaps(samples));
+    expect(split.laps).toHaveLength(3);
+    expect(split.laps.every((lap) => !lap.bridged)).toBe(true);
+    expect(split.laps.every((lap) => lap.bridgedSamples === 0)).toBe(true);
   });
 });
 
