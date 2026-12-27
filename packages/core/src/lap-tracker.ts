@@ -91,7 +91,7 @@ export interface TrackerFrame {
   CarIdxPosition?: readonly number[];
   /**
    * Seconds. Used for the leader's lap time until one is measured here.
-   * Ignored while that last lap is a pace lap or an out lap.
+   * Ignored while that last lap is a pace lap, an out lap, or a caution lap.
    */
   CarIdxLastLapTime?: readonly number[];
   /**
@@ -366,6 +366,10 @@ interface CarClock {
   startedOnPit: boolean;
   /** True when the last completed lap included pit road. */
   lastLapOnPit: boolean;
+  /** True when the lap in progress has been under a caution flag. */
+  startedOnCaution: boolean;
+  /** True when the last completed lap was under a caution flag. */
+  lastLapOnCaution: boolean;
 }
 
 interface RefuelEpisode {
@@ -428,9 +432,9 @@ export interface LapTrackerState {
   readonly refuel: RefuelEpisode | null;
   readonly cars: readonly (CarClock | null)[];
   /**
-   * True once this session has shown `SessionState` below racing. Until the
-   * leader has a measured racing lap, `CarIdxLastLapTime` may still be the
-   * pace lap.
+   * True once this session has shown `SessionState` below racing, including
+   * on an invalid player frame. Until the leader has a measured racing lap,
+   * `CarIdxLastLapTime` may still be the pace lap.
    */
   readonly sawNonRacing: boolean;
   /** Null while no checkered flag shows. */
@@ -695,6 +699,13 @@ function pitStatus(
   return null;
 }
 
+function cautionShows(frame: TrackerFrame): boolean {
+  return (
+    frame.SessionFlags !== undefined &&
+    (frame.SessionFlags & CAUTION_MASK) !== 0
+  );
+}
+
 function checkeredShows(frame: TrackerFrame): boolean {
   return (
     (frame.SessionFlags !== undefined &&
@@ -936,6 +947,7 @@ function updateCars(
     const previous = cars[carIdx] ?? null;
     const lapTimes = previous?.lapTimes ?? [];
     const onPit = carOnPitRoad(frame, options, carIdx);
+    const onCaution = cautionShows(frame);
     if (!validLapDist(dist)) {
       // Ignore the sample. Clearing the clock would lose a finish the flag
       // has not caught up with yet.
@@ -948,6 +960,8 @@ function updateCars(
       lapTimes,
       startedOnPit: onPit,
       lastLapOnPit: previous?.lastLapOnPit ?? false,
+      startedOnCaution: onCaution,
+      lastLapOnCaution: previous?.lastLapOnCaution ?? false,
     };
     // Below racing, do not carry a lap start. Green can arrive before the
     // line, and the next crossing would otherwise record the whole pace lap.
@@ -962,7 +976,15 @@ function updateCars(
     }
     const wrap = acceptedWrap(previous, dist, time, options);
     if (wrap === null) {
-      return fresh;
+      // A gap or jump drops the lap start, but the out lap or caution lap
+      // still in progress must stay marked. Otherwise the next crossing
+      // treats a 120 s out lap or a slow caution lap as a racing lap, and
+      // LastLapTime from that lap is used.
+      return {
+        ...fresh,
+        startedOnPit: previous.startedOnPit || onPit,
+        startedOnCaution: previous.startedOnCaution || onCaution,
+      };
     }
     if (wrap === 0) {
       return {
@@ -970,6 +992,7 @@ function updateCars(
         lastDist: dist,
         lastTimeS: time,
         startedOnPit: previous.startedOnPit || onPit,
+        startedOnCaution: previous.startedOnCaution || onCaution,
       };
     }
     const crossS = lerp(
@@ -978,12 +1001,13 @@ function updateCars(
       (1 - previous.lastDist) / (dist + 1 - previous.lastDist),
     );
     const outLap = previous.startedOnPit || onPit;
+    const cautionLap = previous.startedOnCaution || onCaution;
     return {
       lastDist: dist,
       lastTimeS: time,
       lastCrossS: crossS,
       lapTimes:
-        previous.lastCrossS === null || outLap
+        previous.lastCrossS === null || outLap || cautionLap
           ? lapTimes
           : pushWindow(
               lapTimes,
@@ -992,6 +1016,8 @@ function updateCars(
             ),
       startedOnPit: onPit,
       lastLapOnPit: outLap,
+      startedOnCaution: onCaution,
+      lastLapOnCaution: cautionLap,
     };
   });
 }
@@ -1016,10 +1042,18 @@ export function stepTracker(
     // Keep `last` so a gap that starts or ends on a bad frame is still a
     // time gap on the next valid one: the tyre check and a finish under
     // the flag both need that.
+    // SessionState below racing still counts: if every formation frame is
+    // invalid (LapDistPct -1), sawNonRacing would otherwise stay false and
+    // the pace-lap LastLapTime would be used after green.
+    const sawNonRacing =
+      state.sawNonRacing ||
+      (frame.SessionState !== undefined &&
+        frame.SessionState < SESSION_STATE.RACING);
     return {
       state: {
         ...state,
         best: null,
+        sawNonRacing,
         lap: {
           ...withReason(state.lap, "invalid_frame"),
           startTimeS: null,
@@ -1230,10 +1264,7 @@ export function stepTracker(
   }
 
   // 3. Flags, surface and tow.
-  if (
-    frame.SessionFlags !== undefined &&
-    (frame.SessionFlags & CAUTION_MASK) !== 0
-  ) {
+  if (cautionShows(frame)) {
     lap = withReason(lap, "caution");
   }
   if (
@@ -1597,7 +1628,7 @@ export type LapsLeft =
       leaderLapTimeS: number;
       /**
        * Measured here from line crossings, or the SDK's last lap until then.
-       * A pace-lap or out-lap `CarIdxLastLapTime` is not used.
+       * A pace-lap, out-lap or caution-lap `CarIdxLastLapTime` is not used.
        */
       leaderLapTimeSource: "measured" | "sdk_last_lap";
       leaderLapFraction: number;
@@ -1714,11 +1745,13 @@ export function lapsLeft(
   const measured = median(leaderClock?.lapTimes ?? []);
   const sdkLast = frame.CarIdxLastLapTime?.[leaderCarIdx];
   // Before a measured racing lap, LastLapTime can still be the pace lap
-  // (SessionState was below racing) or an out lap (that lap included pit
-  // road). Using either one stretches the laps-remaining estimate.
+  // (SessionState was below racing), an out lap (that lap included pit
+  // road), or a caution lap. Using any of those stretches the estimate.
   const sdkLastIsPaceOrOut =
     measured === null &&
-    (state.sawNonRacing || leaderClock?.lastLapOnPit === true);
+    (state.sawNonRacing ||
+      leaderClock?.lastLapOnPit === true ||
+      leaderClock?.lastLapOnCaution === true);
   let leaderLapTimeS: number | null = null;
   let leaderLapTimeSource: "measured" | "sdk_last_lap" = "measured";
   if (measured !== null && measured > 0) {
