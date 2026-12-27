@@ -36,6 +36,7 @@ const DT = 0.1;
 function sessionInfo(
   carIdx: number,
   fuelKgPerLiter?: number,
+  displayName?: string,
 ): SessionInfoMessage {
   const base = canonical.sessionInfo;
   return {
@@ -47,6 +48,7 @@ function sessionInfo(
         ...base.payload.player,
         carIdx,
         ...(fuelKgPerLiter === undefined ? {} : { fuelKgPerLiter }),
+        ...(displayName === undefined ? {} : { displayName }),
       },
     },
   };
@@ -666,5 +668,47 @@ describe("StrategyEngine: reconnect grace (EVA-72)", () => {
     engine.releaseLater(SESSION);
     await new Promise((resolve) => setTimeout(resolve, 30));
     expect(engine.size).toBe(0);
+  });
+
+  it("starts a new stint when tyre wear jumps across a reconnect gap (EVA-82)", () => {
+    const { engine } = setup();
+    expect(engine.trackerFor(SESSION)?.stint).toBe(2);
+    engine.releaseLater(SESSION);
+    // Wear is frozen on track at the fixture's stall reading (~0.96). After
+    // a stop hidden in the gap the stall reads 0.80.
+    const next = engine.accept(
+      frame({
+        i: 500,
+        progress: END + STEP,
+        fuel: 29.8,
+        onPit: false,
+        extra: {
+          LFwearL: 0.8,
+          LFwearM: 0.8,
+          LFwearR: 0.8,
+          RFwearL: 0.8,
+          RFwearM: 0.8,
+          RFwearR: 0.8,
+          LRwearL: 0.8,
+          LRwearM: 0.8,
+          LRwearR: 0.8,
+          RRwearL: 0.8,
+          RRwearM: 0.8,
+          RRwearR: 0.8,
+        },
+      }),
+    );
+    expect(engine.trackerFor(SESSION)?.stint).toBe(3);
+    expect(engine.trackerFor(SESSION)?.stintLaps).toEqual([]);
+    expect(next?.payload.fuel.status).toBe("insufficient_data");
+  });
+
+  it("starts a new stint when session info names another driver (EVA-82)", () => {
+    const { engine } = setup();
+    expect(engine.trackerFor(SESSION)?.stintLaps.length).toBeGreaterThan(0);
+    engine.accept(sessionInfo(1, undefined, "Relief Driver"));
+    expect(engine.trackerFor(SESSION)?.stint).toBe(3);
+    expect(engine.trackerFor(SESSION)?.stintLaps).toEqual([]);
+    expect(engine.trackerFor(SESSION)?.options.playerCarIdx).toBe(1);
   });
 });

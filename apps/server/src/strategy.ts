@@ -5,6 +5,7 @@ import {
   initialTrackerState,
   type LapTrackerState,
   lapsLeft,
+  noteDriverChange,
   planFuel,
   playerLapTimeS,
   stepTracker,
@@ -66,6 +67,11 @@ export interface StrategyEngineOptions {
 interface SessionStrategy {
   /** `player.carIdx` from session info. Null until session info arrives. */
   playerCarIdx: number | null;
+  /**
+   * `player.displayName` from session info. A change on the same car is a
+   * driver swap: the next stint starts even if the pit edges were missed.
+   */
+  playerDisplayName: string | null;
   /** `player.fuelKgPerLiter` from session info. Null when not sent. */
   fuelKgPerLiter: number | null;
   tracker: LapTrackerState;
@@ -125,12 +131,18 @@ export class StrategyEngine {
     // A message means the session is live again: keep its tracker.
     this.cancelRelease(state);
     if (message.type === "session.info") {
-      const { carIdx, fuelKgPerLiter } = message.payload.player;
+      const { carIdx, fuelKgPerLiter, displayName } = message.payload.player;
       if (carIdx !== state.playerCarIdx) {
         state.playerCarIdx = carIdx;
         state.tracker = initialTrackerState({ playerCarIdx: carIdx });
         state.tankLiters = null;
+      } else if (
+        state.playerDisplayName !== null &&
+        displayName !== state.playerDisplayName
+      ) {
+        state.tracker = noteDriverChange(state.tracker).state;
       }
+      state.playerDisplayName = displayName;
       state.fuelKgPerLiter = fuelKgPerLiter ?? null;
       return null;
     }
@@ -192,6 +204,7 @@ export class StrategyEngine {
     if (state === undefined) {
       state = {
         playerCarIdx: null,
+        playerDisplayName: null,
         fuelKgPerLiter: null,
         tracker: initialTrackerState(),
         tankLiters: null,
