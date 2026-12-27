@@ -69,6 +69,24 @@ export const rawSdkSchema = z
     PlayerCarInPitStall: z
       .boolean()
       .describe("True when the car is in its pit box."),
+    PlayerTrackSurface: z
+      .number()
+      .int()
+      .optional()
+      .describe(
+        "irsdk_TrkLoc: -1 not in world, 0 off track, 1 in pit stall, 2 approaching pits, 3 on track. Optional until the relay sends it.",
+      ),
+    OnPitRoad: z
+      .boolean()
+      .optional()
+      .describe("Player car on pit road. Optional until the relay sends it."),
+    FuelUsePerHour: z
+      .number()
+      .nonnegative()
+      .optional()
+      .describe(
+        "Kilograms per hour, not liters. Optional until the relay sends it.",
+      ),
     PlayerCarTowTime: z
       .number()
       .nonnegative()
