@@ -70,6 +70,8 @@ interface SessionStrategy {
   /**
    * `player.displayName` from session info. A change on the same car is a
    * driver swap: the next stint starts even if the pit edges were missed.
+   * Session info has no user id (member ids are dropped on the wire), so
+   * a swap that keeps the same display name is not seen here.
    */
   playerDisplayName: string | null;
   /** `player.fuelKgPerLiter` from session info. Null when not sent. */
