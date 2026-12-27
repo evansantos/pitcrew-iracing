@@ -5,12 +5,16 @@ import { NextIntlClientProvider } from "next-intl";
 import { Profiler } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LiveStoreProvider } from "@/lib/live/provider";
-import { createLiveStore, type LiveStore } from "@/lib/live/store";
+import {
+  createLiveStore,
+  type LiveAction,
+  type LiveStore,
+} from "@/lib/live/store";
 import { live, SESSION, snapshotWith } from "@/lib/live/test-fixtures";
 import en from "@/messages/en.json";
 import { DamageIndicator } from "./damage-indicator";
 import { LapTimes } from "./lap-times";
-import { LiveDashboard } from "./live-dashboard";
+import { LiveDashboard, LiveStatusBanner } from "./live-dashboard";
 import { LiveGauges } from "./live-gauges";
 
 beforeEach(() => {
@@ -129,6 +133,70 @@ describe("LiveDashboard", () => {
     connect(store);
     feed(store, { type: "ended", reason: "share_revoked" });
     expect(screen.getByRole("alert").textContent).toContain(
+      "The owner stopped sharing this session.",
+    );
+  });
+});
+
+describe("LiveStatusBanner", () => {
+  const plan = live("strategy.recommendation", 1);
+  const notEnoughLaps: typeof plan = {
+    ...plan,
+    payload: {
+      ...plan.payload,
+      fuel: {
+        status: "insufficient_data",
+        litersRemaining: 39.5,
+        litersPerLap: null,
+      },
+    },
+  };
+
+  /** A connected relay that has sent session info and nothing about the car. */
+  function relayConnected() {
+    const { store } = setup(<LiveStatusBanner />);
+    feed(
+      store,
+      { type: "connecting", reconnect: false },
+      { type: "opened" },
+      { type: "message", message: live("session.info", 0) },
+    );
+    return store;
+  }
+
+  it("still waits when only session info has arrived", () => {
+    relayConnected();
+    expect(screen.getByRole("status").textContent).toBe(
+      "Connected. Waiting for data from the relay…",
+    );
+  });
+
+  it.each([
+    ["a fuel plan", plan],
+    ["a fuel plan without enough data yet", notEnoughLaps],
+    ["a snapshot", live("domain.snapshot", 1)],
+  ])("goes quiet once %s arrives", (_, message) => {
+    const store = relayConnected();
+    feed(store, { type: "message", message });
+    expect(screen.getByRole("status").textContent).toBe("");
+  });
+
+  it("still says when a view with only a fuel plan drops or ends", () => {
+    const store = relayConnected();
+    const steps: [LiveAction, string][] = [
+      [{ type: "message", message: plan }, ""],
+      [
+        { type: "connecting", reconnect: true },
+        "Connection lost. Reconnecting…",
+      ],
+      [{ type: "opened" }, ""],
+    ];
+    for (const [action, text] of steps) {
+      feed(store, action);
+      expect(screen.getByRole("status").textContent).toBe(text);
+    }
+    feed(store, { type: "ended", reason: "share_revoked" });
+    expect(screen.getByRole("alert").textContent).toBe(
       "The owner stopped sharing this session.",
     );
   });

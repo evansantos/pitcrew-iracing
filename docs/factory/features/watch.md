@@ -5,6 +5,7 @@ A friend opens `/<locale>/view#CODE` on a phone and follows a driver's fuel with
 | ID                     | What a user can do                                                             | Proof                                                                            |
 | ---------------------- | ------------------------------------------------------------------------------ | -------------------------------------------------------------------------------- |
 | `watch-open`           | Open a share link and see the driver, track and car                            | Proven                                                                           |
+| `watch-status-line`    | See that the page waits for the car, but only until its first data arrives     | Proven                                                                           |
 | `watch-fuel-plan`      | See fuel on board, use per lap, fuel to add and whether the car can finish     | Proven                                                                           |
 | `watch-relay-drop`     | Keep the plan while the driver's relay drops out, and carry on when it returns | Proven                                                                           |
 | `watch-pit-stop`       | See the plan clear after a pit stop and come back after two clean laps         | Proven                                                                           |
@@ -14,7 +15,6 @@ A friend opens `/<locale>/view#CODE` on a phone and follows a driver's fuel with
 
 ## Gotchas
 
-- The status line says "Waiting for data from the relay…" the whole time, even while the fuel card updates. `selectHasData` only looks at snapshots, which don't exist yet (EVA-16). The first proof run found this.
 - The plan needs two clean laps, and the lap a stream starts or a stop ends on doesn't count.
 - The relay may send 40 messages a second. Faster ones are dropped without an error to the relay.
 - Joining is limited to 10 codes a minute per address, and one proof run shares one address.
