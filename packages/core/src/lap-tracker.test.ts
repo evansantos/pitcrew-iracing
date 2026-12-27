@@ -20,7 +20,6 @@ import {
   type TrackerEvent,
   type TrackerFrame,
   trackLaps,
-  UNLIMITED_TIME_CUTOFF_S,
   UNLIMITED_TIME_S,
 } from "./lap-tracker.js";
 
@@ -1021,10 +1020,6 @@ describe("checkered flag (EVA-67)", () => {
   it("exports the SDK values it assumes", () => {
     expect(CHECKERED_FLAG).toBe(SDK_CHECKERED);
     expect(SESSION_STATE).toEqual({
-      INVALID: 0,
-      GET_IN_CAR: 1,
-      WARMUP: 2,
-      PARADE_LAPS: SDK_STATE_PARADE_LAPS,
       RACING: SDK_STATE_RACING,
       CHECKERED: 5,
       COOL_DOWN: SDK_STATE_COOL_DOWN,
@@ -1126,7 +1121,7 @@ describe("checkered flag (EVA-67)", () => {
       ],
       { playerCarIdx: PLAYER },
     );
-    expect(state.checkered).toEqual({ finished: true });
+    expect(state.checkered).toEqual({ finished: true, leaderTaken: true });
   });
 
   it("SessionState checkered counts as the flag, and cool-down means done", () => {
@@ -1134,7 +1129,10 @@ describe("checkered flag (EVA-67)", () => {
       [flagged(0, 0.9), flagged(0.5, 0.92, { SessionState: 5 })],
       { playerCarIdx: PLAYER },
     );
-    expect(byState.state.checkered).toEqual({ finished: false });
+    expect(byState.state.checkered).toEqual({
+      finished: false,
+      leaderTaken: true,
+    });
     const coolDown = trackLaps(
       [
         flagged(0, 0.9),
@@ -1142,7 +1140,10 @@ describe("checkered flag (EVA-67)", () => {
       ],
       { playerCarIdx: PLAYER },
     );
-    expect(coolDown.state.checkered).toEqual({ finished: true });
+    expect(coolDown.state.checkered).toEqual({
+      finished: true,
+      leaderTaken: true,
+    });
     // No flag and racing: nothing set.
     expect(
       trackLaps([flagged(0, 0.9), flagged(0.5, 0.92)]).state.checkered,
@@ -1217,6 +1218,263 @@ describe("checkered flag (EVA-67)", () => {
     );
     expect(state.checkered).toBeNull();
   });
+
+  it("a flag before the leader crosses does not finish a car that crosses then", () => {
+    // Player is car 0, leader is car 1. The flag bit shows while the leader
+    // is still at 0.95. The player crosses in that window and still has the
+    // next lap to run once the leader actually takes the flag.
+    const at = (
+      timeS: number,
+      player: number,
+      leader: number,
+      extra: Partial<TrackerFrame> = {},
+    ): TrackerFrame => ({
+      SessionTime: timeS,
+      Lap: player < 0.5 && timeS > 1 ? 10 : 9,
+      LapDistPct: player,
+      FuelLevel: 20,
+      SessionNum: 2,
+      SessionState: SDK_STATE_RACING,
+      SessionFlags: GREEN_FLAGS,
+      SessionLapsRemainEx: 5,
+      OnPitRoad: false,
+      CarIdxLapDistPct: [player, leader],
+      CarIdxPosition: [2, 1],
+      ...extra,
+    });
+    const flag = { SessionFlags: GREEN_FLAGS | SDK_CHECKERED };
+    const early = trackLaps(
+      [at(0, 0.9, 0.9), at(0.5, 0.95, 0.95, flag), at(1, 0.02, 0.97, flag)],
+      { playerCarIdx: PLAYER },
+    );
+    expect(early.state.checkered).toEqual({
+      finished: false,
+      leaderTaken: false,
+    });
+    const earlyFrame = at(1, 0.02, 0.97, flag);
+    expect(lapsLeft(early.state, earlyFrame)).toMatchObject({
+      kind: "laps",
+      lapsRemaining: 5,
+    });
+
+    const taken = trackLaps(
+      [
+        at(0, 0.9, 0.9),
+        at(0.5, 0.95, 0.95, flag),
+        at(1, 0.02, 0.97, flag),
+        at(1.5, 0.1, 0.01, flag),
+      ],
+      { playerCarIdx: PLAYER },
+    );
+    expect(taken.state.checkered).toEqual({
+      finished: false,
+      leaderTaken: true,
+    });
+    expect(lapsLeft(taken.state, at(1.5, 0.1, 0.01, flag))).toMatchObject({
+      kind: "checkered",
+      lapsRemaining: 1,
+      finished: false,
+    });
+  });
+
+  it("an invalid or jumping leader sample is not a crossing", () => {
+    const at = (
+      timeS: number,
+      player: number,
+      leader: number,
+      extra: Partial<TrackerFrame> = {},
+    ): TrackerFrame => ({
+      SessionTime: timeS,
+      Lap: player < 0.5 && timeS > 1 ? 10 : 9,
+      LapDistPct: player,
+      FuelLevel: 20,
+      SessionNum: 2,
+      SessionState: SDK_STATE_RACING,
+      SessionFlags: GREEN_FLAGS | SDK_CHECKERED,
+      SessionLapsRemainEx: 5,
+      OnPitRoad: false,
+      CarIdxLapDistPct: [player, leader],
+      CarIdxPosition: [2, 1],
+      ...extra,
+    });
+    // 0.95 then -1 is not in the world. The clock rejects it, and so must
+    // the flag: the player's later crossing does not finish them.
+    const invalid = trackLaps(
+      [at(0, 0.9, 0.95), at(0.5, 0.95, -1), at(1, 0.02, 0.96)],
+      { playerCarIdx: PLAYER },
+    );
+    expect(invalid.state.checkered).toEqual({
+      finished: false,
+      leaderTaken: false,
+    });
+
+    // 0.95 to 0.40 looks like a wrap to wrapChange, but the step is too big.
+    const jumped = trackLaps(
+      [at(0, 0.9, 0.95), at(0.5, 0.95, 0.4), at(1, 0.02, 0.42)],
+      { playerCarIdx: PLAYER },
+    );
+    expect(jumped.state.checkered).toEqual({
+      finished: false,
+      leaderTaken: false,
+    });
+  });
+
+  it("a flag one sample or a few samples after the leader crosses still finishes the player", () => {
+    const at = (
+      timeS: number,
+      player: number,
+      leader: number,
+      flag: boolean,
+    ): TrackerFrame => ({
+      SessionTime: timeS,
+      Lap: player < 0.5 && timeS > 1.5 ? 10 : 9,
+      LapDistPct: player,
+      FuelLevel: 20,
+      SessionNum: 2,
+      SessionState: SDK_STATE_RACING,
+      SessionFlags: flag ? GREEN_FLAGS | SDK_CHECKERED : GREEN_FLAGS,
+      SessionLapsRemainEx: 5,
+      OnPitRoad: false,
+      CarIdxLapDistPct: [player, leader],
+      CarIdxPosition: [2, 1],
+    });
+    const finish = (flagAt: number) => {
+      const frames = [
+        at(0, 0.9, 0.96, false),
+        at(0.5, 0.94, 0.99, false),
+        at(1, 0.97, 0.02, false),
+      ];
+      for (let i = 1; i <= flagAt; i += 1) {
+        frames.push(at(1 + i * 0.5, 0.97, 0.02 + i * 0.01, i === flagAt));
+      }
+      const flagFrame = frames[frames.length - 1] as TrackerFrame;
+      const before = trackLaps(frames, { playerCarIdx: PLAYER });
+      expect(before.state.checkered?.leaderTaken).toBe(true);
+      expect(lapsLeft(before.state, flagFrame)).toMatchObject({
+        kind: "checkered",
+        lapsRemaining: 1,
+        finished: false,
+      });
+      const doneFrames = [
+        ...frames,
+        at(flagFrame.SessionTime + 0.5, 0.99, 0.08, true),
+        at(flagFrame.SessionTime + 1, 0.02, 0.1, true),
+      ];
+      const done = trackLaps(doneFrames, { playerCarIdx: PLAYER });
+      const last = doneFrames[doneFrames.length - 1] as TrackerFrame;
+      expect(done.state.checkered).toEqual({
+        finished: true,
+        leaderTaken: true,
+      });
+      expect(lapsLeft(done.state, last)).toMatchObject({
+        kind: "checkered",
+        lapsRemaining: 0,
+        finished: true,
+      });
+    };
+    finish(1);
+    finish(3);
+  });
+
+  it("a missing leader distance still treats the flag as the leader's finish", () => {
+    const frame = (
+      timeS: number,
+      dist: number,
+      extra: Partial<TrackerFrame> = {},
+    ): TrackerFrame => ({
+      SessionTime: timeS,
+      Lap: 9,
+      LapDistPct: dist,
+      FuelLevel: 20,
+      SessionState: SDK_STATE_RACING,
+      SessionFlags: GREEN_FLAGS,
+      SessionLapsRemainEx: 5,
+      OnPitRoad: false,
+      CarIdxPosition: [2, 1],
+      ...extra,
+    });
+    const { state } = trackLaps(
+      [
+        frame(0, 0.9),
+        frame(0.5, 0.92, { SessionFlags: GREEN_FLAGS | SDK_CHECKERED }),
+      ],
+      { playerCarIdx: PLAYER },
+    );
+    expect(state.checkered).toEqual({ finished: false, leaderTaken: true });
+  });
+});
+
+describe("pace lap", () => {
+  it("does not feed a formation lap to the green median", () => {
+    // Start on the grid behind the line, so the formation lap has a measured
+    // start. Without the SessionState gate that lap is green and the median
+    // of 1.2 L and 3 L is 2.1 L. Parade: 150 s, 1.2 L, no caution bits.
+    // Then one racing lap at 90 s and 3 L. Counting the formation lap would
+    // make the median (1.2 + 3) / 2 = 2.1 L.
+    const paceSamples = Math.round(0.02 * 150 * HZ) + 150 * HZ;
+    const drive = new Drive({ lap: 0, dist: 0.98, fuel: 40 }, (sample) => ({
+      SessionState: sample < paceSamples ? 3 : SDK_STATE_RACING,
+    }));
+    drive.drive(1, 150, 1.2).lap_(150, 1.2).lap_(90, 3).drive(0.1, 90, 3);
+    const { state, events } = trackLaps(drive.frames);
+    expect(laps(events).map(summary)).toEqual([
+      {
+        lap: 0,
+        classification: "excluded",
+        reasons: ["joined_mid_lap", "not_racing"],
+      },
+      { lap: 1, classification: "excluded", reasons: ["not_racing"] },
+      { lap: 2, classification: "green", reasons: [] },
+    ]);
+    expect(stintFuelPerLap(state)).toEqual({
+      liters: expect.closeTo(3, 9),
+      laps: 1,
+      lastSampleLap: 2,
+    });
+    expect(playerLapTimeS(state)).toBeCloseTo(90, 9);
+  });
+
+  it("does not record a pace lap when green comes before the line or on it", () => {
+    // Leader is car 1. 150 s pace, then two 90 s racing laps. Green either
+    // turns on at 0.95, before the line, or on the crossing frame itself.
+    // Either way the recorded leader laps must be 90, 90, not the pace lap.
+    const leaderTimes = (greenAt: "before" | "line"): number[] => {
+      const frames: TrackerFrame[] = [];
+      const push = (sample: number, leader: number, state: number) => {
+        frames.push({
+          SessionTime: sample / HZ,
+          Lap: 2,
+          LapDistPct: 0.2,
+          FuelLevel: 30,
+          SessionState: state,
+          SessionFlags: GREEN_FLAGS,
+          SessionLapsRemainEx: 32767,
+          SessionTimeRemain: 3600,
+          OnPitRoad: false,
+          CarIdxLapDistPct: [0.2, leader],
+          CarIdxPosition: [2, 1],
+          CarIdxLastLapTime: [-1, -1],
+        });
+      };
+      const paceSamples = 150 * HZ;
+      for (let sample = 0; sample < paceSamples; sample += 1) {
+        const leader = sample / paceSamples;
+        const greenEarly = greenAt === "before" && leader >= 0.95;
+        push(sample, leader, greenEarly ? SDK_STATE_RACING : 3);
+      }
+      // Crossing frame: green on the line, or already green.
+      push(paceSamples, 0, SDK_STATE_RACING);
+      const raceSamples = 90 * HZ;
+      for (let sample = 1; sample <= raceSamples * 2; sample += 1) {
+        const leader = (sample % raceSamples) / raceSamples;
+        push(paceSamples + sample, leader, SDK_STATE_RACING);
+      }
+      const { state } = trackLaps(frames, { playerCarIdx: PLAYER });
+      return [...(state.cars[1]?.lapTimes ?? [])];
+    };
+    expect(leaderTimes("before")).toEqual([90, 90]);
+    expect(leaderTimes("line")).toEqual([90, 90]);
+  });
 });
 
 describe("unlimited session time", () => {
@@ -1241,11 +1499,23 @@ describe("unlimited session time", () => {
     expect(
       lapsLeft(state, { ...frame, SessionLapsRemainEx: 12 }),
     ).toMatchObject({ kind: "laps", lapsRemaining: 12 });
-    // One second under the sentinel is still unlimited: the cutoff is 48 h
-    // (EVA-73), see the unlimited cutoff tests.
+    // The sentinel counts down. A minute into an unlimited session is still
+    // unlimited, not a 604700 s race.
+    expect(lapsLeft(state, { ...frame, SessionTimeRemain: 604700 })).toEqual({
+      status: "unknown",
+      reasons: ["unlimited_time"],
+    });
+    expect(lapsLeft(state, { ...frame, SessionTimeRemain: 172800 })).toEqual({
+      status: "unknown",
+      reasons: ["unlimited_time"],
+    });
+    // A 24-hour clock, and one second under the cutoff, are real times.
     expect(
-      lapsLeft(state, { ...frame, SessionTimeRemain: SDK_UNLIMITED_TIME - 1 }),
-    ).toEqual({ status: "unknown", reasons: ["unlimited_time"] });
+      lapsLeft(state, { ...frame, SessionTimeRemain: 86400 }),
+    ).toMatchObject({ status: "ok", kind: "timed" });
+    expect(
+      lapsLeft(state, { ...frame, SessionTimeRemain: 172799 }),
+    ).toMatchObject({ status: "ok", kind: "timed" });
   });
 });
 
@@ -1375,71 +1645,13 @@ describe("session changes (EVA-66)", () => {
   });
 });
 
-// irsdk_SessionState from the iRacing SDK header: 0 invalid, 1 get in car,
-// 2 warmup, 3 parade laps, 4 racing, 5 checkered, 6 cool-down.
-const SDK_STATE_PARADE_LAPS = 3;
-
 describe("pace laps and SessionState (EVA-73)", () => {
-  // Join on the grid at half distance of lap 0 under parade laps (state 3).
-  // Pace laps take 150 s and 1.0 L. The green shows at 0.95 of lap 1, so lap
-  // 1 is the pace lap. Race laps 2..4 take 90 s and 2.4 L. No flag bits, as
-  // in the reviewer's case: only SessionState says it is a pace lap.
-  // Samples: half lap 0 is 750, lap 1 is 1500, so 0.95 of lap 1 is sample
-  // 750 + 1425 = 2175.
-  const GREEN_SAMPLE = 2175;
-  const paced = (withState: boolean) => {
-    const drive = new Drive({ lap: 0, dist: 0.5, fuel: 60 }, (k) =>
-      withState
-        ? {
-            SessionState:
-              k < GREEN_SAMPLE ? SDK_STATE_PARADE_LAPS : SDK_STATE_RACING,
-          }
-        : {},
-    );
-    drive.lap_(150, 1);
-    drive.lap_(150, 1);
-    const afterRaceLap1 = drive.frames.length;
-    drive.lap_(90, 2.4);
-    drive.drive(0.5, 90, 2.4);
-    const midRaceLap2 = drive.frames.length;
-    drive.drive(1, 90, 2.4);
-    drive.lap_(90, 2.4);
-    drive.drive(0.5, 90, 2.4);
-    return { frames: drive.frames, afterRaceLap1, midRaceLap2 };
-  };
-
-  it("excludes the pace lap as not_racing, so it never feeds the median", () => {
-    const { frames, midRaceLap2 } = paced(true);
-    const { state, events } = trackLaps(frames);
-    expect(laps(events).map(summary)).toEqual([
-      {
-        lap: 0,
-        classification: "excluded",
-        reasons: ["joined_mid_lap", "not_racing"],
-      },
-      { lap: 1, classification: "excluded", reasons: ["not_racing"] },
-      { lap: 2, classification: "green", reasons: [] },
-      { lap: 3, classification: "green", reasons: [] },
-      { lap: 4, classification: "green", reasons: [] },
-    ]);
-    // Half way through race lap 2 only race lap 1 counts: 2.4 L over 1 lap.
-    // Counting the pace lap it was (1.0 + 2.4) / 2 = 1.7 L over 2 laps.
-    const mid = trackLaps(frames.slice(0, midRaceLap2)).state;
-    expect(stintFuelPerLap(mid)).toEqual({
-      liters: expect.closeTo(2.4, 9),
-      laps: 1,
-      lastSampleLap: 2,
-    });
-    expect(stintFuelPerLap(state)).toEqual({
-      liters: expect.closeTo(2.4, 9),
-      laps: 3,
-      lastSampleLap: 4,
-    });
-    expect(playerLapTimeS(state)).toBeCloseTo(90, 9);
-  });
-
   it("without SessionState the pace lap still counts, as before", () => {
-    const { frames } = paced(false);
+    // A 150 s, 1.0 L pace lap with no SessionState and no flag bits: nothing
+    // tells it apart, so it is green, as before EVA-73.
+    const drive = new Drive({ lap: 0, dist: 0.5, fuel: 60 });
+    drive.lap_(150, 1).lap_(150, 1).lap_(90, 2.4).drive(0.5, 90, 2.4);
+    const frames = drive.frames;
     const out = laps(trackLaps(frames).events);
     expect(out[1]).toMatchObject({ lap: 1, classification: "green" });
     expect(out[1]?.fuelUsedLiters).toBeCloseTo(1, 9);
@@ -1499,39 +1711,6 @@ describe("pace laps and SessionState (EVA-73)", () => {
       ["not_racing"],
     ]);
     expect(steps([4, 5])).toEqual([["joined_mid_lap"], []]);
-  });
-});
-
-describe("unlimited cutoff (EVA-73)", () => {
-  it("a clock counting down from IRSDK_UNLIMITED_TIME is still unlimited", () => {
-    const frame: TrackerFrame = {
-      SessionTime: 100,
-      Lap: 2,
-      LapDistPct: 0.5,
-      FuelLevel: 30,
-      SessionLapsRemainEx: 32767,
-      SessionTimeRemain: SDK_UNLIMITED_TIME - 100,
-      CarIdxLapDistPct: [0.5, 0.3],
-      CarIdxPosition: [2, 1],
-      CarIdxLastLapTime: [-1, 95],
-    };
-    const state = { ...initialTrackerState(), greenLapTimes: [100] };
-    // 604700 s used to plan a week-long race (about 20109 L to add).
-    expect(lapsLeft(state, frame)).toEqual({
-      status: "unknown",
-      reasons: ["unlimited_time"],
-    });
-    expect(UNLIMITED_TIME_CUTOFF_S).toBe(48 * 3600);
-    expect(lapsLeft(state, { ...frame, SessionTimeRemain: 48 * 3600 })).toEqual(
-      { status: "unknown", reasons: ["unlimited_time"] },
-    );
-    // A 24 hour race at the green, and 47 h 59 m 59 s, are real clocks.
-    expect(
-      lapsLeft(state, { ...frame, SessionTimeRemain: 24 * 3600 }),
-    ).toMatchObject({ status: "ok", kind: "timed" });
-    expect(
-      lapsLeft(state, { ...frame, SessionTimeRemain: 48 * 3600 - 1 }),
-    ).toMatchObject({ status: "ok", kind: "timed" });
   });
 });
 

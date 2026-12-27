@@ -425,7 +425,10 @@ describe("StrategyEngine: end of session and session changes", () => {
       litersToAdd: 0,
       canFinish: true,
     });
-    expect(engine.trackerFor(SESSION)?.checkered).toEqual({ finished: true });
+    expect(engine.trackerFor(SESSION)?.checkered).toEqual({
+      finished: true,
+      leaderTaken: true,
+    });
   });
 
   it("plans the race from race laps only after practice (EVA-66)", () => {

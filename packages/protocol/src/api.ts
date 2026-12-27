@@ -122,7 +122,8 @@ export const MAX_NEIGHBOUR_FRAMES = 200;
 
 /** Every error the API sends. `requestId` matches the `x-request-id` header. */
 export const apiErrorSchema = z.object({
-  error: z.enum(["request_error", "internal_error"]),
+  /** `invalid_cursor`: the frames cursor was not one this server issued. */
+  error: z.enum(["request_error", "internal_error", "invalid_cursor"]),
   requestId: z.string(),
 });
 export type ApiErrorBody = z.infer<typeof apiErrorSchema>;

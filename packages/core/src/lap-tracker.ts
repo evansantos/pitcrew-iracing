@@ -16,9 +16,7 @@
  * stint starts at the first frame off pit road, at every pit exit, and at a
  * fuel jump off pit road (a reset). The median keeps the last stint's laps
  * while the car is in the pits, so a fill can still be planned there, and
- * starts empty when the next stint starts. It needs no fuel density. A lap
- * with any sample under a `SessionState` below racing (the pace lap) is
- * never green, so it never feeds the median.
+ * starts empty when the next stint starts. It needs no fuel density.
  *
  * Written fresh. The legacy relay's `update_fuel_history` was read as
  * reference only; unlike it, a partial lap after pit exit never feeds the
@@ -53,19 +51,14 @@ export interface TrackerFrame {
    * per-session state (see `stepTracker`).
    */
   SessionNum?: number;
-  /**
-   * irsdk_SessionState. Missing means only `SessionFlags` can show the flag,
-   * and a pace lap can only be told apart by its flag bits (see
-   * `not_racing`).
-   */
+  /** irsdk_SessionState. Missing means only `SessionFlags` can show the flag. */
   SessionState?: number;
   /** irsdk_Flags bits. Missing means no caution or checkered check. */
   SessionFlags?: number;
   /**
    * Seconds left. Negative is read as the clock not started yet (-1 is
-   * assumed; open until a real capture, EVA-63). `UNLIMITED_TIME_S` for a
-   * session with no time limit; anything at or above
-   * `UNLIMITED_TIME_CUTOFF_S` is read that way.
+   * assumed; open until a real capture, EVA-63). At or above
+   * `UNLIMITED_TIME_CUTOFF_S` the session has no time limit.
    */
   SessionTimeRemain?: number;
   /** Laps left. 32767 means the session is not lap-limited. */
@@ -144,39 +137,38 @@ const CAUTION_MASK = Object.values(CAUTION_FLAGS).reduce((a, b) => a | b, 0);
 export const CHECKERED_FLAG = 0x0001;
 
 /**
- * irsdk_SessionState values, from the iRacing SDK header. Assumed; to
- * confirm against a real capture. A race goes GET_IN_CAR, WARMUP,
- * PARADE_LAPS (the pace lap), RACING, CHECKERED (the flag), then COOL_DOWN
- * once the session is over. Practice and qualifying are taken to show
- * RACING for the whole time they are under way, so their laps can be green;
- * that is the SDK's meaning of the value, still to confirm on a capture
- * (EVA-63). A lap with any sample below RACING is excluded as `not_racing`.
+ * irsdk_SessionState values read here, from the iRacing SDK header. Assumed;
+ * to confirm against a real capture. CHECKERED is the flag; COOL_DOWN comes
+ * after it, once the session is over.
  */
 export const SESSION_STATE = {
-  INVALID: 0,
-  GET_IN_CAR: 1,
-  WARMUP: 2,
-  PARADE_LAPS: 3,
   RACING: 4,
   CHECKERED: 5,
   COOL_DOWN: 6,
 } as const;
 
 /**
- * IRSDK_UNLIMITED_TIME, the `SessionTimeRemain` value for a session with no
- * time limit, from the iRacing SDK header (604800 s, one week). Assumed; to
- * confirm against a real capture. Not compared against directly: see
- * `UNLIMITED_TIME_CUTOFF_S`.
- */
-export const UNLIMITED_TIME_S = 604800;
-
-/**
- * `SessionTimeRemain` at or above this is read as no time limit: 172800 s,
- * 48 hours. It sits well under `UNLIMITED_TIME_S`, so a session that counts
- * down from one week (as iRacing may do; not confirmed on a capture) is still
- * caught for days, and well over the longest real race, 24 hours.
+ * `SessionTimeRemain` at or above this is not a real race clock. iRacing's
+ * unlimited sentinel is 604800 s and counts down from there, so a cutoff of
+ * one week lets the first minutes of an unlimited session look like a
+ * 604700 s race. 172800 s is 48 hours, above any 24-hour race.
  */
 export const UNLIMITED_TIME_CUTOFF_S = 172800;
+
+/**
+ * How long after the leader crosses the line a checkered flag still counts
+ * as that crossing. iRacing can set the bit a few samples after the wrap.
+ * Longer than this, and an early flag later in the lap is not that finish.
+ */
+export const LEADER_FLAG_GRACE_S = 5;
+
+/**
+ * IRSDK_UNLIMITED_TIME, the `SessionTimeRemain` value for a session with no
+ * time limit, from the iRacing SDK header (604800 s, one week). Assumed; to
+ * confirm against a real capture. The cutoff that actually decides is
+ * `UNLIMITED_TIME_CUTOFF_S`, because the sentinel counts down.
+ */
+export const UNLIMITED_TIME_S = 604800;
 
 export const DEFAULT_REFUEL_THRESHOLD_LITERS = 0.5;
 
@@ -199,11 +191,6 @@ export type LapExclusionReason =
   | "caution"
   /** `PlayerTrackSurface` was `OFF_TRACK` at some point. */
   | "off_track"
-  /**
-   * `SessionState` was below `RACING` at some point: a pace lap, warmup or
-   * get-in-car. Never set when `SessionState` is missing.
-   */
-  | "not_racing"
   /** Fuel level rose by more than the refuel threshold. */
   | "refuel"
   /** The fuel level did not go down over the lap. */
@@ -222,7 +209,12 @@ export type LapExclusionReason =
   /** A frame had a non-finite or out-of-range field. */
   | "invalid_frame"
   /** `SessionNum` changed. */
-  | "session_change";
+  | "session_change"
+  /**
+   * `SessionState` was below racing (4) at some point: warmup, parade or
+   * formation. Those laps do not feed the green-lap median.
+   */
+  | "not_racing";
 
 export type StintStartCause = "session_start" | "pit_exit" | "refuel";
 export type StintEndCause = "pit_entry" | "refuel" | "session_change";
@@ -337,6 +329,11 @@ interface StintLap {
 interface CheckeredState {
   /** True once the player has taken the flag: nothing left to drive. */
   finished: boolean;
+  /**
+   * True once the leader has crossed under the flag. A flag bit that shows
+   * before that crossing does not end anyone's race.
+   */
+  leaderTaken: boolean;
 }
 
 export interface LapTrackerState {
@@ -525,38 +522,139 @@ function checkeredShows(frame: TrackerFrame): boolean {
   );
 }
 
+function validLapDist(dist: number): boolean {
+  return Number.isFinite(dist) && dist >= 0 && dist <= 1;
+}
+
+/**
+ * Wrap the car clock accepts: 0 for forward progress on the same lap, 1 for
+ * a line crossing. Null when the sample is out of range, late, backward, or
+ * farther than `maxDistanceStep`.
+ */
+function acceptedWrap(
+  previous: CarClock,
+  dist: number,
+  timeS: number,
+  options: ResolvedOptions,
+): 0 | 1 | null {
+  if (previous.lastDist === null || !validLapDist(dist)) {
+    return null;
+  }
+  const dt = timeS - previous.lastTimeS;
+  if (dt <= 0 || dt > options.maxSampleGapS) {
+    return null;
+  }
+  const wrap = wrapChange(previous.lastDist, dist);
+  const step = dist + wrap - previous.lastDist;
+  if (wrap === -1 || Math.abs(step) > options.maxDistanceStep) {
+    return null;
+  }
+  return wrap === 1 ? 1 : 0;
+}
+
+/** True when this car's lap distance wrapped forward since the last frame. */
+function carCrossed(
+  cars: readonly (CarClock | null)[],
+  frame: TrackerFrame,
+  options: ResolvedOptions,
+  carIdx: number,
+): boolean {
+  const previous = cars[carIdx];
+  const dist = frame.CarIdxLapDistPct?.[carIdx];
+  if (previous === null || previous === undefined || dist === undefined) {
+    return false;
+  }
+  return acceptedWrap(previous, dist, frame.SessionTime, options) === 1;
+}
+
+function playerLeads(frame: TrackerFrame, options: ResolvedOptions): boolean {
+  return (
+    options.playerCarIdx !== null &&
+    frame.CarIdxPosition?.[options.playerCarIdx] === 1
+  );
+}
+
+function leaderCrossedRecently(
+  cars: readonly (CarClock | null)[],
+  frame: TrackerFrame,
+  leader: number,
+): boolean {
+  const crossedAt = cars[leader]?.lastCrossS;
+  if (crossedAt === null || crossedAt === undefined) {
+    return false;
+  }
+  const age = frame.SessionTime - crossedAt;
+  return age >= 0 && age <= LEADER_FLAG_GRACE_S;
+}
+
+/**
+ * The leader has taken the flag when they cross the line, including a
+ * crossing a few seconds before the flag bit shows. The player's own
+ * crossing counts when they lead, even if `CarIdxLapDistPct` is missing.
+ * A flag bit while the leader is still short of the line does not count.
+ * With no prior sample, a leader already past the line has taken it.
+ */
+function leaderTookFlag(
+  cars: readonly (CarClock | null)[],
+  frame: TrackerFrame,
+  options: ResolvedOptions,
+  crossed: boolean,
+): boolean {
+  if (playerLeads(frame, options) && crossed) {
+    return true;
+  }
+  const leader = frame.CarIdxPosition?.indexOf(1) ?? -1;
+  // No leader distance to watch: the flag itself is the leader's finish,
+  // which is the reading used before this check.
+  if (leader < 0 || frame.CarIdxLapDistPct?.[leader] === undefined) {
+    return true;
+  }
+  if (carCrossed(cars, frame, options, leader)) {
+    return true;
+  }
+  if (leaderCrossedRecently(cars, frame, leader)) {
+    return true;
+  }
+  const seen = cars[leader]?.lastDist;
+  const dist = frame.CarIdxLapDistPct[leader];
+  return (
+    (seen === null || seen === undefined) &&
+    dist !== undefined &&
+    validLapDist(dist) &&
+    dist < 0.5
+  );
+}
+
 /**
  * The flag starts at the leader's finish. The player has taken it once they
- * cross the line with it showing. The flag's first frame is a special case:
- * if the player leads then, their own crossing raised it. A crossing in that
- * same first frame by a car that does not lead is not counted, so one more
- * lap is planned than may be needed, never one less. Cool-down means the
- * session is over.
- *
- * Open (EVA-73, EVA-63): this takes the flag bit to appear at the leader's
- * crossing. If it appears earlier, a car that crosses between the bit and
- * the leader's crossing is taken as finished with a lap still to run. Only a
- * real capture can say when the bit appears.
+ * cross the line after the leader has taken it. A crossing in the same frame
+ * the leader takes it, by a car that does not lead, is not counted, so one
+ * more lap is planned than may be needed, never one less. A flag bit that
+ * shows before the leader crosses does not finish a car that crosses in
+ * that window. Cool-down means the session is over.
  */
 function nextCheckered(
   previous: CheckeredState | null,
   frame: TrackerFrame,
   options: ResolvedOptions,
+  cars: readonly (CarClock | null)[],
   crossed: boolean,
 ): CheckeredState | null {
   if (!checkeredShows(frame)) {
     return null;
   }
   if (frame.SessionState === SESSION_STATE.COOL_DOWN) {
-    return { finished: true };
+    return { finished: true, leaderTaken: true };
   }
-  if (previous === null) {
-    const leads =
-      options.playerCarIdx !== null &&
-      frame.CarIdxPosition?.[options.playerCarIdx] === 1;
-    return { finished: leads };
-  }
-  return previous.finished || crossed ? { finished: true } : previous;
+  const leaderTaken =
+    previous?.leaderTaken === true ||
+    leaderTookFlag(cars, frame, options, crossed);
+  const leads = playerLeads(frame, options);
+  const finished =
+    previous?.finished === true ||
+    (leads && leaderTaken) ||
+    (previous?.leaderTaken === true && crossed);
+  return { finished, leaderTaken };
 }
 
 function stintSample(laps: readonly StintLap[]): FuelPerLapSample | null {
@@ -581,7 +679,7 @@ function updateCars(
   return dists.map((dist, carIdx): CarClock | null => {
     const previous = cars[carIdx] ?? null;
     const lapTimes = previous?.lapTimes ?? [];
-    if (!(Number.isFinite(dist) && dist >= 0 && dist <= 1)) {
+    if (!validLapDist(dist)) {
       return previous === null
         ? null
         : { ...previous, lastDist: null, lastCrossS: null };
@@ -592,16 +690,19 @@ function updateCars(
       lastCrossS: null,
       lapTimes,
     };
+    // Below racing, do not carry a lap start. Green can arrive before the
+    // line, and the next crossing would otherwise record the whole pace lap.
+    if (
+      frame.SessionState !== undefined &&
+      frame.SessionState < SESSION_STATE.RACING
+    ) {
+      return fresh;
+    }
     if (previous === null || previous.lastDist === null) {
       return fresh;
     }
-    const dt = time - previous.lastTimeS;
-    if (dt <= 0 || dt > options.maxSampleGapS) {
-      return fresh;
-    }
-    const wrap = wrapChange(previous.lastDist, dist);
-    const step = dist + wrap - previous.lastDist;
-    if (Math.abs(step) > options.maxDistanceStep || wrap === -1) {
+    const wrap = acceptedWrap(previous, dist, time, options);
+    if (wrap === null) {
       return fresh;
     }
     if (wrap === 0) {
@@ -823,18 +924,18 @@ export function stepTracker(
     lap = withReason(lap, "pit_unknown");
   }
 
-  // 3. Flags, session state, surface and tow.
-  if (
-    frame.SessionState !== undefined &&
-    frame.SessionState < SESSION_STATE.RACING
-  ) {
-    lap = withReason(lap, "not_racing");
-  }
+  // 3. Flags, surface and tow.
   if (
     frame.SessionFlags !== undefined &&
     (frame.SessionFlags & CAUTION_MASK) !== 0
   ) {
     lap = withReason(lap, "caution");
+  }
+  if (
+    frame.SessionState !== undefined &&
+    frame.SessionState < SESSION_STATE.RACING
+  ) {
+    lap = withReason(lap, "not_racing");
   }
   if (frame.PlayerTrackSurface === TRACK_SURFACE.OFF_TRACK) {
     lap = withReason(lap, "off_track");
@@ -880,7 +981,7 @@ export function stepTracker(
   }
 
   // 5. Checkered flag.
-  checkered = nextCheckered(checkered, frame, options, crossed);
+  checkered = nextCheckered(checkered, frame, options, cars, crossed);
 
   return {
     state: {
@@ -1005,7 +1106,7 @@ export type LapsLeftUnknownReason =
    * it could also show after zero. Open until a real capture (EVA-63).
    */
   | "clock_not_started"
-  /** `SessionTimeRemain` at or above `UNLIMITED_TIME_CUTOFF_S` in a session with no lap limit. */
+  /** `SessionTimeRemain` at or above `UNLIMITED_TIME_CUTOFF_S` with no lap limit. */
   | "unlimited_time"
   | "no_positions"
   | "leader_unknown"
@@ -1016,8 +1117,9 @@ export type LapsLeftUnknownReason =
 /**
  * What `lapsRemaining` counts differs by kind, because the sources differ:
  *
- * - `checkered`: laps the player still has to start, counting the one in
- *   progress: 1, or 0 once they crossed under the flag.
+ * - `checkered`: once the leader has taken the flag, laps the player still
+ *   has to start, counting the one in progress: 1, or 0 once they crossed
+ *   under the flag.
  * - `timed`: the same, worked out here from the leader's clock and the
  *   player's lap time.
  * - `laps`: `SessionLapsRemainEx` passed through unchanged. It is iRacing's
@@ -1080,16 +1182,18 @@ export type LapsLeft =
   | { status: "unknown"; reasons: LapsLeftUnknownReason[] };
 
 /**
- * Laps the player still has to start. Once the checkered flag shows, that is
- * the lap in progress, or none once the player has crossed under it.
+ * Laps the player still has to start. Once the leader has taken the
+ * checkered flag, that is the lap in progress, or none once the player has
+ * crossed under it. A flag bit before the leader crosses does not change
+ * the count.
  * Otherwise lap-limited sessions use `SessionLapsRemainEx`. Timed sessions
  * (32767) follow the overall leader's clock: the race ends at the leader's
  * first crossing at or after zero. The leader is the car with
  * `CarIdxPosition` 1; when its data is not in the frame the result is
  * unknown, never the player as a stand-in. A session with neither a lap nor
- * a time limit (`SessionTimeRemain` at or above `UNLIMITED_TIME_CUTOFF_S`) is
- * unknown. A negative `SessionTimeRemain` is read as the clock not started
- * yet (`clock_not_started`); what iRacing really sends before the start and
+ * a time limit (`UNLIMITED_TIME_CUTOFF_S`) is unknown. A negative
+ * `SessionTimeRemain` is read as the clock not started yet
+ * (`clock_not_started`); what iRacing really sends before the start and
  * after zero is open until a real capture (EVA-63). Call with the same frame
  * just passed to `stepTracker`.
  */
@@ -1097,7 +1201,7 @@ export function lapsLeft(
   state: LapTrackerState,
   frame: TrackerFrame,
 ): LapsLeft {
-  if (state.checkered !== null) {
+  if (state.checkered?.leaderTaken === true) {
     const lapsRemaining = state.checkered.finished ? 0 : 1;
     return {
       status: "ok",
