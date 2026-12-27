@@ -24,6 +24,45 @@ import type { RelayMessage } from "./ingest.js";
  */
 export const MIN_TANK_READ_PCT = 0.05;
 
+/**
+ * How long a session's tracker is kept after its last relay connection
+ * closes, so a relay reconnect keeps the fuel median and the plan.
+ */
+export const RELEASE_GRACE_MS = 60_000;
+
+/** Timer functions, injectable so tests decide when a grace ends. */
+export interface StrategyTimers {
+  set(callback: () => void, ms: number): unknown;
+  clear(handle: unknown): void;
+}
+
+/** Real timers. Unref'd, so a pending grace never keeps the process alive. */
+const nodeTimers: StrategyTimers = {
+  set(callback, ms) {
+    const timer = setTimeout(callback, ms);
+    timer.unref();
+    return timer;
+  },
+  clear(handle) {
+    clearTimeout(handle as ReturnType<typeof setTimeout>);
+  },
+};
+
+export interface StrategyEngineOptions {
+  /** Clock for `sentAt` and `generatedAt`. */
+  now?: () => Date;
+  /** Defaults to `RELEASE_GRACE_MS`. */
+  releaseGraceMs?: number;
+  /** Defaults to Node's timers, unref'd. */
+  timers?: StrategyTimers;
+  /**
+   * Whether a relay connection for the session is open now. A session that
+   * still has one is never released at the end of a grace. Defaults to
+   * never connected.
+   */
+  isConnected?: (sessionId: string) => boolean;
+}
+
 interface SessionStrategy {
   /** `player.carIdx` from session info. Null until session info arrives. */
   playerCarIdx: number | null;
@@ -38,6 +77,8 @@ interface SessionStrategy {
    */
   streamId: string;
   seq: number;
+  /** Pending `releaseLater` timer. Null when none is pending. */
+  releaseTimer: unknown;
 }
 
 /**
@@ -48,7 +89,9 @@ interface SessionStrategy {
  * session info and is what lets the tracker read `CarIdxOnPitRoad`. A new car
  * index starts a new tracker and forgets the tank size. A `SessionNum` change
  * is handled by the tracker itself, which clears everything measured in the
- * old session. `release` frees a session once its relay is gone.
+ * old session. `releaseLater` frees a session once its relay has been gone
+ * for a grace period, so a reconnect keeps the plan; `release` frees it at
+ * once, as when the session is deleted.
  *
  * Every frame costs one `stepTracker` and one `planFuel`; nothing is
  * recomputed over history. LiveHub throttles what reaches viewers.
@@ -56,9 +99,16 @@ interface SessionStrategy {
 export class StrategyEngine {
   private readonly sessions = new Map<string, SessionStrategy>();
   private readonly now: () => Date;
+  private readonly releaseGraceMs: number;
+  private readonly timers: StrategyTimers;
+  private readonly isConnected: (sessionId: string) => boolean;
+  private closed = false;
 
-  constructor(now: () => Date = () => new Date()) {
-    this.now = now;
+  constructor(options: StrategyEngineOptions = {}) {
+    this.now = options.now ?? (() => new Date());
+    this.releaseGraceMs = options.releaseGraceMs ?? RELEASE_GRACE_MS;
+    this.timers = options.timers ?? nodeTimers;
+    this.isConnected = options.isConnected ?? (() => false);
   }
 
   /** Sessions with a tracker in memory. */
@@ -72,6 +122,8 @@ export class StrategyEngine {
    */
   accept(message: RelayMessage): StrategyMessage | null {
     const state = this.stateFor(message.sessionId);
+    // A message means the session is live again: keep its tracker.
+    this.cancelRelease(state);
     if (message.type === "session.info") {
       const { carIdx, fuelKgPerLiter } = message.payload.player;
       if (carIdx !== state.playerCarIdx) {
@@ -85,9 +137,49 @@ export class StrategyEngine {
     return this.onFrame(message.sessionId, state, message.payload);
   }
 
-  /** Forgets a session's tracker. */
+  /** Forgets a session's tracker now, and any pending `releaseLater`. */
   release(sessionId: string): void {
-    this.sessions.delete(sessionId);
+    const state = this.sessions.get(sessionId);
+    if (state !== undefined) {
+      this.cancelRelease(state);
+      this.sessions.delete(sessionId);
+    }
+  }
+
+  /**
+   * Forgets a session's tracker once the grace has passed, unless a message
+   * for it arrives first or a relay connection for it is open by then. Call
+   * when a relay connection for the session closes. Starts the grace over
+   * if one is already pending.
+   */
+  releaseLater(sessionId: string): void {
+    const state = this.sessions.get(sessionId);
+    if (this.closed || state === undefined || this.isConnected(sessionId)) {
+      return;
+    }
+    this.cancelRelease(state);
+    state.releaseTimer = this.timers.set(() => {
+      state.releaseTimer = null;
+      // A newer state for the id means this one was already released.
+      if (
+        this.sessions.get(sessionId) === state &&
+        !this.isConnected(sessionId)
+      ) {
+        this.sessions.delete(sessionId);
+      }
+    }, this.releaseGraceMs);
+  }
+
+  /**
+   * Cancels every pending grace and starts no new one, for shutdown. Relay
+   * sockets that finish closing after this leave their trackers in memory,
+   * which goes with the process.
+   */
+  close(): void {
+    this.closed = true;
+    for (const state of this.sessions.values()) {
+      this.cancelRelease(state);
+    }
   }
 
   /** The session's tracker state, for tests and diagnostics. */
@@ -105,10 +197,18 @@ export class StrategyEngine {
         tankLiters: null,
         streamId: `strategy-${randomUUID()}`,
         seq: 0,
+        releaseTimer: null,
       };
       this.sessions.set(sessionId, state);
     }
     return state;
+  }
+
+  private cancelRelease(state: SessionStrategy): void {
+    if (state.releaseTimer !== null) {
+      this.timers.clear(state.releaseTimer);
+      state.releaseTimer = null;
+    }
   }
 
   private onFrame(

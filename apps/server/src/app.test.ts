@@ -506,4 +506,110 @@ describe("live strategy wiring", () => {
       pitWindow: null,
     });
   });
+
+  /** Timers that only fire when a test says so. */
+  class ManualTimers {
+    private next = 0;
+    readonly pending = new Map<number, () => void>();
+    set = (fn: () => void): number => {
+      this.next += 1;
+      this.pending.set(this.next, fn);
+      return this.next;
+    };
+    clear = (handle: unknown): void => {
+      this.pending.delete(handle as number);
+    };
+    runAll(): void {
+      const due = [...this.pending.values()];
+      this.pending.clear();
+      for (const fn of due) {
+        fn();
+      }
+    }
+  }
+
+  async function strategyServer() {
+    const gateway = new IngestGateway();
+    const hub = new LiveHub();
+    const timers = new ManualTimers();
+    const published: Array<{ streamId: string; seq: number }> = [];
+    const publish = hub.publish.bind(hub);
+    vi.spyOn(hub, "publish").mockImplementation((message) => {
+      if (message.type === "strategy.recommendation") {
+        published.push({ streamId: message.streamId, seq: message.seq });
+      }
+      return publish(message);
+    });
+    const app = await buildServer(loadConfig(env()), {
+      ingestGateway: gateway,
+      liveHub: hub,
+      strategy: { timers },
+    });
+    apps.push(app);
+    return { gateway, timers, published };
+  }
+
+  it("keeps the session's tracker through a relay reconnect within the grace (EVA-72)", async () => {
+    const { gateway, timers, published } = await strategyServer();
+    const sessionId = "session-reconnect";
+    const connection = {
+      ownerUserId: "user-1",
+      deviceId: "device-1",
+      sessionId,
+    };
+
+    const first = new FakeRelaySocket();
+    gateway.attach(first as unknown as WebSocket, connection, silentLog);
+    first.deliver(relayMessage("sessionInfo", sessionId, 0));
+    first.deliver(relayMessage("relayRawFrame", sessionId, 1));
+    first.close();
+    expect(timers.pending.size).toBe(1);
+
+    // The relay comes back before the grace ends: same stream, seq goes on.
+    const second = new FakeRelaySocket();
+    gateway.attach(second as unknown as WebSocket, connection, silentLog);
+    second.deliver(relayMessage("relayRawFrame", sessionId, 1));
+    timers.runAll();
+    second.deliver(relayMessage("relayRawFrame", sessionId, 2));
+    const stream = published[0]?.streamId;
+    expect(published).toEqual([
+      { streamId: stream, seq: 0 },
+      { streamId: stream, seq: 1 },
+      { streamId: stream, seq: 2 },
+    ]);
+
+    // Gone for the whole grace: the tracker is released, and a later relay
+    // starts a new stream.
+    second.close();
+    timers.runAll();
+    const third = new FakeRelaySocket();
+    gateway.attach(third as unknown as WebSocket, connection, silentLog);
+    third.deliver(relayMessage("relayRawFrame", sessionId, 1));
+    expect(published[3]?.seq).toBe(0);
+    expect(published[3]?.streamId).not.toBe(stream);
+  });
+
+  it("never releases a session another relay connection still streams (EVA-72)", async () => {
+    const { gateway, timers, published } = await strategyServer();
+    const sessionId = "session-two-relays";
+    const old = new FakeRelaySocket();
+    const fresh = new FakeRelaySocket();
+    gateway.attach(
+      old as unknown as WebSocket,
+      { ownerUserId: "user-1", deviceId: "device-1", sessionId },
+      silentLog,
+    );
+    old.deliver(relayMessage("relayRawFrame", sessionId, 1));
+    // A second device opens before the first one's close event.
+    gateway.attach(
+      fresh as unknown as WebSocket,
+      { ownerUserId: "user-1", deviceId: "device-2", sessionId },
+      silentLog,
+    );
+    old.close();
+    timers.runAll();
+    fresh.deliver(relayMessage("relayRawFrame", sessionId, 1));
+    expect(published.map((message) => message.seq)).toEqual([0, 1]);
+    expect(published[1]?.streamId).toBe(published[0]?.streamId);
+  });
 });

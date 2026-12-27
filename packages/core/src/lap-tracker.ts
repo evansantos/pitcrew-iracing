@@ -56,7 +56,8 @@ export interface TrackerFrame {
   /** irsdk_Flags bits. Missing means no caution or checkered check. */
   SessionFlags?: number;
   /**
-   * Seconds left. -1 before the clock starts. At or above
+   * Seconds left. Negative is read as the clock not started yet (-1 is
+   * assumed; open until a real capture, EVA-63). At or above
    * `UNLIMITED_TIME_CUTOFF_S` the session has no time limit.
    */
   SessionTimeRemain?: number;
@@ -353,6 +354,11 @@ export interface LapTrackerState {
   readonly base: number;
   readonly best: ProgressPoint | null;
   readonly lap: LapInProgress;
+  /**
+   * Last known pit road status. A frame with no pit status keeps it, so one
+   * unknown frame cannot hide a pit entry or exit. Null until one is known,
+   * and after a session change with no status.
+   */
   readonly onPitRoad: boolean | null;
   /** Current stint. Null while in the pits. */
   readonly stint: number | null;
@@ -896,7 +902,7 @@ export function stepTracker(
 
   // 2. Pit road and stints.
   const onPit = pitStatus(frame, options);
-  const wasOnPit = state.onPitRoad;
+  const wasOnPit = breakReason === "session_change" ? null : state.onPitRoad;
   if (!state.started || breakReason === "session_change") {
     if (onPit === true) {
       lap = withReason(lap, "out_lap");
@@ -987,7 +993,7 @@ export function stepTracker(
       base,
       best,
       lap,
-      onPitRoad: onPit,
+      onPitRoad: onPit ?? wasOnPit,
       stint,
       stintCount,
       stintLaps,
@@ -1095,6 +1101,10 @@ export type LapsLeftUnknownReason =
   | "no_session_laps"
   | "invalid_session_laps"
   | "no_time_remaining"
+  /**
+   * `SessionTimeRemain` below zero. Taken to mean the clock has not started;
+   * it could also show after zero. Open until a real capture (EVA-63).
+   */
   | "clock_not_started"
   /** `SessionTimeRemain` at or above `UNLIMITED_TIME_CUTOFF_S` with no lap limit. */
   | "unlimited_time"
@@ -1104,6 +1114,24 @@ export type LapsLeftUnknownReason =
   | "unknown_leader_lap_time"
   | "unknown_player_lap_time";
 
+/**
+ * What `lapsRemaining` counts differs by kind, because the sources differ:
+ *
+ * - `checkered`: once the leader has taken the flag, laps the player still
+ *   has to start, counting the one in progress: 1, or 0 once they crossed
+ *   under the flag.
+ * - `timed`: the same, worked out here from the leader's clock and the
+ *   player's lap time.
+ * - `laps`: `SessionLapsRemainEx` passed through unchanged. It is iRacing's
+ *   count for the session, which follows the leader, not the player, and it
+ *   is not confirmed on a capture whether it counts the lap in progress
+ *   (EVA-63). `planFuel` reads it as counting the lap in progress (lap 10 of
+ *   40 is 31). If it does not, the plan is short by one lap; a lapped player
+ *   gets a plan one lap long per lap down. Not changed here: either guess
+ *   is a guess until the capture settles it.
+ *
+ * All three feed `distance` the same way, so `planFuel` sees one meaning.
+ */
 export type LapsLeft =
   | {
       status: "ok";
@@ -1113,7 +1141,7 @@ export type LapsLeft =
        * and timed sessions alike.
        */
       kind: "checkered";
-      /** 1, or 0 once finished. */
+      /** 1 (the lap in progress), or 0 once finished. */
       lapsRemaining: number;
       finished: boolean;
       distance: RaceDistance;
@@ -1121,14 +1149,21 @@ export type LapsLeft =
   | {
       status: "ok";
       kind: "laps";
-      /** `SessionLapsRemainEx` as iRacing sends it. */
+      /**
+       * `SessionLapsRemainEx` as iRacing sends it: the session's laps left,
+       * which follow the leader. Whether it counts the lap in progress is
+       * open (EVA-63); see `LapsLeft`.
+       */
       lapsRemaining: number;
       distance: RaceDistance;
     }
   | {
       status: "ok";
       kind: "timed";
-      /** Player line crossings until the flag, counting the current lap. */
+      /**
+       * Player line crossings until the flag, counting the current lap: the
+       * laps the player still has to start.
+       */
       lapsRemaining: number;
       secondsRemaining: number;
       /** Seconds until the leader takes the flag. */
@@ -1156,7 +1191,10 @@ export type LapsLeft =
  * first crossing at or after zero. The leader is the car with
  * `CarIdxPosition` 1; when its data is not in the frame the result is
  * unknown, never the player as a stand-in. A session with neither a lap nor
- * a time limit (`UNLIMITED_TIME_CUTOFF_S`) is unknown. Call with the same frame
+ * a time limit (`UNLIMITED_TIME_CUTOFF_S`) is unknown. A negative
+ * `SessionTimeRemain` is read as the clock not started yet
+ * (`clock_not_started`); what iRacing really sends before the start and
+ * after zero is open until a real capture (EVA-63). Call with the same frame
  * just passed to `stepTracker`.
  */
 export function lapsLeft(

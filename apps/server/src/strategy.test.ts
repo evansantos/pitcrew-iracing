@@ -8,7 +8,13 @@ import {
   strategyMessageSchema,
 } from "@pitcrew/protocol";
 import { describe, expect, it } from "vitest";
-import { MIN_TANK_READ_PCT, StrategyEngine, tankFrom } from "./strategy.js";
+import {
+  MIN_TANK_READ_PCT,
+  RELEASE_GRACE_MS,
+  StrategyEngine,
+  type StrategyTimers,
+  tankFrom,
+} from "./strategy.js";
 
 const canonical = JSON.parse(
   readFileSync(
@@ -292,9 +298,9 @@ describe("StrategyEngine", () => {
   });
 
   it("numbers messages per session and starts a new stream after release", () => {
-    const engine = new StrategyEngine(
-      () => new Date("2026-12-27T12:00:00.000Z"),
-    );
+    const engine = new StrategyEngine({
+      now: () => new Date("2026-12-27T12:00:00.000Z"),
+    });
     engine.accept(sessionInfo(1));
     const first = engine.accept(
       frame({ i: 0, progress: 0.1, fuel: 50, onPit: false }),
@@ -533,5 +539,132 @@ describe("tankFrom", () => {
       tankFrom({ ...base, FuelLevel: 1, FuelLevelPct: MIN_TANK_READ_PCT / 2 }),
     ).toBeNull();
     expect(tankFrom({ ...base, FuelLevel: 0, FuelLevelPct: 0 })).toBeNull();
+  });
+});
+
+/** Timers that only fire when a test says so. */
+class ManualTimers implements StrategyTimers {
+  private next = 0;
+  readonly pending = new Map<number, { callback: () => void; ms: number }>();
+  set(callback: () => void, ms: number): number {
+    this.next += 1;
+    this.pending.set(this.next, { callback, ms });
+    return this.next;
+  }
+  clear(handle: unknown): void {
+    this.pending.delete(handle as number);
+  }
+  runAll(): void {
+    const due = [...this.pending.values()];
+    this.pending.clear();
+    for (const { callback } of due) {
+      callback();
+    }
+  }
+}
+
+describe("StrategyEngine: reconnect grace (EVA-72)", () => {
+  function setup(connected: () => boolean = () => false) {
+    const timers = new ManualTimers();
+    const engine = new StrategyEngine({
+      timers,
+      isConnected: connected,
+    });
+    engine.accept(sessionInfo(1));
+    const recommendations = record(engine);
+    const before = at(recommendations, END);
+    return { timers, engine, before };
+  }
+
+  it("keeps the tracker and its plan when the relay comes back within the grace", () => {
+    const { timers, engine, before } = setup();
+    expect(before.payload.fuel.status).toBe("estimated");
+    const tracker = engine.trackerFor(SESSION);
+    engine.releaseLater(SESSION);
+    expect([...timers.pending.values()].map((t) => t.ms)).toEqual([
+      RELEASE_GRACE_MS,
+    ]);
+    expect(RELEASE_GRACE_MS).toBe(60_000);
+    // The reconnected relay's next frame cancels the release.
+    const next = engine.accept(
+      frame({ i: 500, progress: END + STEP, fuel: 30, onPit: false }),
+    );
+    expect(timers.pending.size).toBe(0);
+    timers.runAll();
+    expect(engine.size).toBe(1);
+    expect(engine.trackerFor(SESSION)?.stintCount).toBe(tracker?.stintCount);
+    expect(next?.streamId).toBe(before.streamId);
+    expect(next?.seq).toBe(before.seq + 1);
+    // The fuel median survived, so the plan is still there.
+    expect(next?.payload.fuel.status).toBe("estimated");
+    expect(next?.payload.fuel.litersPerLap).toBeCloseTo(2.5, 6);
+  });
+
+  it("releases the tracker once the grace passes with no relay", () => {
+    const { timers, engine } = setup();
+    engine.releaseLater(SESSION);
+    expect(engine.size).toBe(1);
+    timers.runAll();
+    expect(engine.size).toBe(0);
+    expect(engine.trackerFor(SESSION)).toBeNull();
+  });
+
+  it("does not release a session that still has a live connection", () => {
+    let connected = true;
+    const { timers, engine } = setup(() => connected);
+    // Another connection is open as this one closes: nothing is scheduled.
+    engine.releaseLater(SESSION);
+    expect(timers.pending.size).toBe(0);
+    // A connection opened during the grace keeps it at the end too.
+    connected = false;
+    engine.releaseLater(SESSION);
+    connected = true;
+    timers.runAll();
+    expect(engine.size).toBe(1);
+  });
+
+  it("starts the grace over on a second close, with one timer", () => {
+    const { timers, engine } = setup();
+    engine.releaseLater(SESSION);
+    engine.releaseLater(SESSION);
+    expect(timers.pending.size).toBe(1);
+  });
+
+  it("a deleted session is released at once and its grace cancelled", () => {
+    const { timers, engine } = setup();
+    engine.releaseLater(SESSION);
+    engine.release(SESSION);
+    expect(engine.size).toBe(0);
+    expect(timers.pending.size).toBe(0);
+  });
+
+  it("a stale timer never releases a newer tracker for the same id", () => {
+    const { timers, engine } = setup();
+    engine.releaseLater(SESSION);
+    const stale = [...timers.pending.values()][0];
+    engine.release(SESSION);
+    engine.accept(frame({ i: 0, progress: 0.1, fuel: 50, onPit: false }));
+    stale?.callback();
+    expect(engine.size).toBe(1);
+  });
+
+  it("does nothing for an unknown session, and nothing after close", () => {
+    const { timers, engine } = setup();
+    engine.releaseLater("other-session");
+    expect(timers.pending.size).toBe(0);
+    engine.releaseLater(SESSION);
+    engine.close();
+    expect(timers.pending.size).toBe(0);
+    engine.releaseLater(SESSION);
+    expect(timers.pending.size).toBe(0);
+    expect(engine.size).toBe(1);
+  });
+
+  it("uses real timers by default", async () => {
+    const engine = new StrategyEngine({ releaseGraceMs: 5 });
+    engine.accept(frame({ i: 0, progress: 0.1, fuel: 50, onPit: false }));
+    engine.releaseLater(SESSION);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(engine.size).toBe(0);
   });
 });
