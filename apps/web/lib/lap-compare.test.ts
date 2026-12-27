@@ -89,7 +89,7 @@ describe("analyzeLoadedLap", () => {
 describe("analyzeLoadedLap with a bad frame", () => {
   it("keeps the lap when the bad frame is past its finish line", () => {
     const after = LAP_3.after.map((frame, index) =>
-      index === 20 ? { ...frame, LapDistPct: -1 } : frame,
+      index === 20 ? { ...frame, Speed: Number.NaN } : frame,
     );
     const lap = okLap(analyzeLoadedLap({ ...LAP_3, after }, 3));
     expect(lap.lapTimeS).toBeCloseTo(90, 9);
@@ -97,12 +97,27 @@ describe("analyzeLoadedLap with a bad frame", () => {
 
   it("keeps the lap across one bad frame inside it (EVA-81)", () => {
     // Frames are 0.25 s apart, so one bad frame leaves a 0.5 s hole, inside
-    // core's 1 s limit. Core skips it and the lap time is unchanged.
+    // core's 1 s limit. Core skips it and the lap time is unchanged. The
+    // lap is marked bridged (EVA-87).
     const frames = LAP_3.frames.map((frame, index) =>
-      index === 100 ? { ...frame, LapDistPct: -1 } : frame,
+      index === 100 ? { ...frame, Speed: Number.NaN } : frame,
     );
     const lap = okLap(analyzeLoadedLap({ ...LAP_3, frames }, 3));
     expect(lap.lapTimeS).toBeCloseTo(90, 9);
+    expect(lap.bridged).toBe(true);
+    expect(lap.bridgedSamples).toBe(1);
+  });
+
+  it("does not bridge a LapDistPct -1 blip (EVA-87)", () => {
+    // -1 is iRacing's out-of-world reading. Even one frame is a break, so a
+    // nearby reset cannot be interpolated into a lap.
+    const frames = LAP_3.frames.map((frame, index) =>
+      index === 100 ? { ...frame, LapDistPct: -1 } : frame,
+    );
+    expect(analyzeLoadedLap({ ...LAP_3, frames }, 3)).toEqual({
+      status: "unavailable",
+      reason: "invalid_sample",
+    });
   });
 
   it("keeps the lap when the bad frame sits on its start line (EVA-81)", () => {
