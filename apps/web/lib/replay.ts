@@ -35,8 +35,13 @@ export interface ReplayLap {
  * Completed laps the replay offers, in lap order.
  *
  * The server writes lap row N when the frames' `Lap` turns N, with that
- * frame's `LapLastLapTime` (see `noteLap` in apps/server/src/recording.ts).
+ * frame's `LapLastLapTime` (see `nextLapRow` in apps/server/src/recording.ts).
  * That time belongs to the lap that just ended, whose frames carry `Lap` N-1.
+ * Since EVA-64 a row is written only once `Lap` turns inside the recording,
+ * so the first lap here, which the player opens by default, has frames even
+ * when the recording started mid-session. Recordings made before that may
+ * list a first lap with no frames; the player says so and another lap can
+ * be picked.
  */
 export function replayLaps(laps: readonly ApiLap[]): ReplayLap[] {
   const byLap = new Map<number, ReplayLap>();

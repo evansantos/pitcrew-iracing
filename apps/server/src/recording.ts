@@ -124,6 +124,167 @@ function chunkSortParts(key: string): {
   return { index: name, boot: "", id: "" };
 }
 
+/**
+ * How many frames of each `Lap` a chunk holds (EVA-74). Lines without a
+ * `Lap` are left out. Null when a line's `Lap` is not a whole number of zero
+ * or more, so that chunk gets no index and readers always read it.
+ *
+ * It reads `payload.Lap` the same way `pageFrames` does, so a chunk the index
+ * says holds no lap in a range has no line that range's reader would use.
+ */
+export function chunkLapCounts(
+  lines: readonly string[],
+): Map<number, number> | null {
+  const counts = new Map<number, number>();
+  for (const line of lines) {
+    let lap: unknown;
+    try {
+      lap = (JSON.parse(line) as { payload?: { Lap?: unknown } }).payload?.Lap;
+    } catch {
+      return null;
+    }
+    if (lap === undefined) {
+      continue;
+    }
+    if (typeof lap !== "number" || !Number.isSafeInteger(lap) || lap < 0) {
+      return null;
+    }
+    counts.set(lap, (counts.get(lap) ?? 0) + 1);
+  }
+  return counts;
+}
+
+/** Lap counts longer than this get no index. S3 allows 1024 bytes a key. */
+const LAP_INDEX_MAX_LENGTH = 200;
+
+/**
+ * The empty object that records a chunk's lap counts in its own key:
+ * `chunk-laps/{chunk file name}/3x120_4x80`, or `.../none` for a chunk with
+ * no lap frames. One list of the recording's prefix returns the whole index,
+ * with no extra reads. Old code lists only `chunks/`, so it never sees these.
+ * Null when the counts are too long for a key; that chunk is then always read.
+ */
+export function chunkLapIndexKey(
+  prefix: string,
+  chunk: string,
+  counts: ReadonlyMap<number, number>,
+): string | null {
+  const parts = [...counts.entries()]
+    .sort(([a], [b]) => a - b)
+    .map(([lap, count]) => `${lap}x${count}`);
+  const encoded = parts.length === 0 ? "none" : parts.join("_");
+  if (encoded.length > LAP_INDEX_MAX_LENGTH) {
+    return null;
+  }
+  return `${prefix}chunk-laps/${chunk}/${encoded}`;
+}
+
+/**
+ * Lap counts by chunk file name, read from a list of the recording's prefix.
+ * A chunk with no index object, or with two that disagree, is missing from
+ * the map, so readers fall back to reading it.
+ */
+function readChunkLapIndex(
+  prefix: string,
+  keys: readonly string[],
+): Map<string, ReadonlyMap<number, number>> {
+  const found = new Map<string, Map<number, number> | null>();
+  const base = `${prefix}chunk-laps/`;
+  for (const key of keys) {
+    if (!key.startsWith(base)) {
+      continue;
+    }
+    const rest = key.slice(base.length);
+    const slash = rest.lastIndexOf("/");
+    const chunk = rest.slice(0, slash);
+    const counts = parseLapCounts(rest.slice(slash + 1));
+    if (slash <= 0 || counts === null || found.has(chunk)) {
+      found.set(chunk, null);
+      continue;
+    }
+    found.set(chunk, counts);
+  }
+  const index = new Map<string, ReadonlyMap<number, number>>();
+  for (const [chunk, counts] of found) {
+    if (counts !== null) {
+      index.set(chunk, counts);
+    }
+  }
+  return index;
+}
+
+function parseLapCounts(encoded: string): Map<number, number> | null {
+  const counts = new Map<number, number>();
+  if (encoded === "none") {
+    return counts;
+  }
+  for (const part of encoded.split("_")) {
+    const match = /^(\d{1,9})x(\d{1,9})$/.exec(part);
+    if (match?.[1] === undefined || match[2] === undefined) {
+      return null;
+    }
+    counts.set(Number(match[1]), Number(match[2]));
+  }
+  return counts;
+}
+
+/**
+ * The highest lap already in a recording's chunks, so a reopened buffer only
+ * writes a lap row when `Lap` moves past it (EVA-64). Null for a recording
+ * with no lap frames yet. 0 when a chunk has no index, which keeps the old
+ * rule: the first lap frame with a lap time writes a row.
+ */
+function recordedLastLap(
+  prefix: string,
+  keys: readonly string[],
+): number | null {
+  const chunks = keys.filter((key) => key.startsWith(`${prefix}chunks/`));
+  const index = readChunkLapIndex(prefix, keys);
+  let last: number | null = null;
+  for (const key of chunks) {
+    const counts = index.get(chunkName(key));
+    if (counts === undefined) {
+      return 0;
+    }
+    for (const lap of counts.keys()) {
+      last = Math.max(last ?? lap, lap);
+    }
+  }
+  return last;
+}
+
+/**
+ * The lap row a frame completes, and the lap the recording is now on.
+ *
+ * Row N carries `LapLastLapTime` from the frame whose `Lap` turned N, so it
+ * belongs to the lap whose frames carry N-1. A row is written only when `Lap`
+ * moves past a lap this recording already holds frames of. A recording that
+ * starts mid-session takes its first `Lap` as the starting point and writes
+ * no row for the lap before it, which has no frames (EVA-64).
+ */
+export function nextLapRow(
+  lastLap: number | null,
+  payload: RawLap,
+): {
+  lastLap: number | null;
+  row: { lapNumber: number; lapTimeSeconds: number } | null;
+} {
+  const lap = payload.Lap;
+  if (typeof lap !== "number") {
+    return { lastLap, row: null };
+  }
+  if (lastLap === null) {
+    return { lastLap: lap, row: null };
+  }
+  const lapTime = payload.LapLastLapTime;
+  // A lap time of zero or less is not in yet, so a later frame of the same
+  // lap tries again.
+  if (lap <= lastLap || lap <= 0 || lapTime === undefined || lapTime <= 0) {
+    return { lastLap, row: null };
+  }
+  return { lastLap: lap, row: { lapNumber: lap, lapTimeSeconds: lapTime } };
+}
+
 export function redactForViewer(message: unknown): unknown {
   return redactValue(structuredClone(message));
 }
@@ -354,9 +515,12 @@ export class SessionRecorder {
     sessionId: string,
   ): Promise<ChunkBuffer> {
     const prefix = recordingPrefix(ownerUserId, sessionId);
-    const existing = await this.store.list(`${prefix}chunks/`);
+    const existing = await this.store.list(prefix);
     const buffer = emptyBuffer();
-    buffer.index = nextChunkIndex(existing);
+    buffer.index = nextChunkIndex(
+      existing.filter((key) => key.startsWith(`${prefix}chunks/`)),
+    );
+    buffer.lastLap = recordedLastLap(prefix, existing);
     buffer.ownerUserId = ownerUserId;
     this.buffers.set(sessionId, buffer);
     return buffer;
@@ -371,8 +535,29 @@ export class SessionRecorder {
       return;
     }
     const body = gzipSync(Buffer.from(buffer.lines.join(""), "utf8"));
-    const key = `${recordingPrefix(ownerUserId, sessionId)}chunks/${chunkFileName(buffer.index, this.boot)}`;
-    await this.store.put(key, new Uint8Array(body), "application/gzip");
+    const prefix = recordingPrefix(ownerUserId, sessionId);
+    const name = chunkFileName(buffer.index, this.boot);
+    await this.store.put(
+      `${prefix}chunks/${name}`,
+      new Uint8Array(body),
+      "application/gzip",
+    );
+    // Written after the chunk, so an index never points at a missing chunk.
+    // A chunk without one is still read, just never skipped.
+    const counts = chunkLapCounts(buffer.lines);
+    const indexKey =
+      counts === null ? null : chunkLapIndexKey(prefix, name, counts);
+    if (indexKey !== null) {
+      try {
+        await this.store.put(
+          indexKey,
+          new Uint8Array(),
+          "application/octet-stream",
+        );
+      } catch (error) {
+        this.log.warn({ err: error, sessionId }, "recording lap index failed");
+      }
+    }
     buffer.index += 1;
     buffer.lines = [];
     buffer.bytes = 0;
@@ -458,26 +643,20 @@ export class SessionRecorder {
     recordingId: string,
     payload: RawLap,
   ): Promise<void> {
-    const lap = payload.Lap;
-    const lapTime = payload.LapLastLapTime;
-    if (
-      lap === undefined ||
-      lapTime === undefined ||
-      lap <= 0 ||
-      lapTime <= 0
-    ) {
-      return;
-    }
     const buffer = this.buffers.get(recordingId);
-    if (buffer === undefined || lap <= buffer.lastLap) {
+    if (buffer === undefined) {
       return;
     }
-    buffer.lastLap = lap;
+    const next = nextLapRow(buffer.lastLap, payload);
+    buffer.lastLap = next.lastLap;
+    if (next.row === null) {
+      return;
+    }
     await createLap(this.db, {
       ownerUserId,
       sessionId: recordingId,
-      lapNumber: lap,
-      lapTimeSeconds: lapTime,
+      lapNumber: next.row.lapNumber,
+      lapTimeSeconds: next.row.lapTimeSeconds,
       fuelUsedLiters: null,
     });
   }
@@ -511,7 +690,15 @@ export interface FramePageQuery {
    * Also return the last N frames of lap `fromLap - 1` and the first N of lap
    * `toLap + 1`, and end the read after those N. Neighbour frames are not
    * downsampled by `every` and may take a page up to `limit + 2N` frames.
-   * Unset keeps the plain lap filter.
+   * With `every` above 1, a late previous-lap frame can also go past `limit`,
+   * so the next page keeps the sampling phase. Unset keeps the plain lap
+   * filter.
+   *
+   * The read ends at the Nth next-lap frame, counted across pages through
+   * the cursor. A requested-lap frame stamped late, after that point, is not
+   * returned. iRacing stamps late frames within a frame or two of the line,
+   * well inside N (40 at 20 Hz is two seconds), and reading on to find one
+   * would mean reading the rest of the recording.
    */
   neighbourFrames?: number;
   every: number;
@@ -527,11 +714,32 @@ export interface FramePageQuery {
 interface FrameCursor {
   chunk: string;
   line: number;
+  /** Next-lap neighbour frames already served on earlier pages (EVA-74). */
+  nextLapSeen: number;
 }
 
-/** Opaque to clients: base64url of `{chunk file name}:{line}`. */
+/**
+ * The client sent a cursor this server never issued, or one it can no longer
+ * place. The route answers 400 `invalid_cursor` (EVA-71).
+ */
+export class InvalidFrameCursorError extends Error {
+  override name = "InvalidFrameCursorError";
+
+  constructor() {
+    super("invalid frames cursor");
+  }
+}
+
+/**
+ * Opaque to clients: base64url of `{chunk file name}:{line}`, with
+ * `:{nextLapSeen}` added only when a page ends after some next-lap frames.
+ * Those pages are rare, so nearly every cursor stays in the format older
+ * servers read. An older server answers the longer form with an empty last
+ * page, which ends that lap's read early during a rollback.
+ */
 function encodeFrameCursor(cursor: FrameCursor): string {
-  return Buffer.from(`${cursor.chunk}:${cursor.line}`, "utf8").toString(
+  const seen = cursor.nextLapSeen > 0 ? `:${cursor.nextLapSeen}` : "";
+  return Buffer.from(`${cursor.chunk}:${cursor.line}${seen}`, "utf8").toString(
     "base64url",
   );
 }
@@ -551,18 +759,22 @@ function decodeFrameCursor(
     if (key === undefined) {
       return null;
     }
-    return { chunk: chunkName(key), line: Number(legacy[2]) };
+    return { chunk: chunkName(key), line: Number(legacy[2]), nextLapSeen: 0 };
   }
   if (!/^[A-Za-z0-9_-]+$/.test(cursor)) {
     return null;
   }
-  const decoded = /^([0-9a-z.-]+\.ndjson\.gz):(\d+)$/.exec(
+  const decoded = /^([0-9a-z.-]+\.ndjson\.gz):(\d{1,9})(?::(\d{1,9}))?$/.exec(
     Buffer.from(cursor, "base64url").toString("utf8"),
   );
   if (decoded?.[1] === undefined || decoded[2] === undefined) {
     return null;
   }
-  return { chunk: decoded[1], line: Number(decoded[2]) };
+  return {
+    chunk: decoded[1],
+    line: Number(decoded[2]),
+    nextLapSeen: Number(decoded[3] ?? 0),
+  };
 }
 
 function chunkName(key: string): string {
@@ -574,16 +786,27 @@ export async function pageFrames(
   prefix: string,
   query: FramePageQuery,
 ): Promise<{ frames: unknown[]; nextCursor: string | null }> {
-  const keys = sortChunkKeys(await store.list(`${prefix}chunks/`));
+  // One list returns the chunks and their lap index (EVA-74).
+  const listed = await store.list(prefix);
+  const keys = sortChunkKeys(
+    listed.filter((key) => key.startsWith(`${prefix}chunks/`)),
+  );
+  const lapIndex = readChunkLapIndex(prefix, listed);
   let startChunk = 0;
   let startLine = 0;
+  let nextLapSeen = 0;
   if (query.cursor !== null) {
     const cursor = decodeFrameCursor(query.cursor, keys);
     if (cursor === null) {
-      return { frames: [], nextCursor: null };
+      throw new InvalidFrameCursorError();
     }
     // A chunk that sorts before the cursor was read already, or landed
-    // behind the reader after it passed. Either way it is not served again.
+    // behind the reader after it passed (EVA-71). The second case happens
+    // only during a deploy: the old boot drains its open buffer into an index
+    // at or below the cursor's chunk, after the new boot already wrote past
+    // it. Those frames are not served on this paging pass. A fresh read of
+    // the lap returns them. Telling them apart from chunks already read would
+    // need the cursor to carry the set of chunks it has seen, so this stays.
     startChunk = keys.findIndex(
       (key) => compareChunkKeys(key, cursor.chunk) >= 0,
     );
@@ -594,6 +817,7 @@ export async function pageFrames(
     if (startKey !== undefined && chunkName(startKey) === cursor.chunk) {
       startLine = cursor.line;
     }
+    nextLapSeen = cursor.nextLapSeen;
   }
   const frames: unknown[] = [];
   let seen = 0;
@@ -613,7 +837,11 @@ export async function pageFrames(
   // Every cursor points at or after the first requested frame, so a resumed
   // page holds no tail: a previous-lap frame there is a late one, served as is.
   let reachedRange = query.cursor !== null;
-  let nextLapSeen = 0;
+  const wanted = chunksToRead(
+    keys.map((key) => lapIndex.get(chunkName(key))),
+    query,
+    reachedRange,
+  );
   const flushTail = () => {
     if (reachedRange) {
       return;
@@ -626,7 +854,7 @@ export async function pageFrames(
   };
   for (let index = startChunk; index < keys.length; index += 1) {
     const key = keys[index];
-    if (key === undefined) {
+    if (key === undefined || wanted[index] !== true) {
       continue;
     }
     const bytes = await store.get(key);
@@ -662,10 +890,17 @@ export async function pageFrames(
           }
           // A frame iRacing stamped with the previous lap after the requested
           // laps began. Rare, and kept so the caller sees every late frame.
-          if (frames.length >= query.limit) {
+          // The next page counts `seen` from 0, so a page only ends where
+          // that count is on the `every` phase. Otherwise the late frame goes
+          // past `limit`, like the neighbour frames do.
+          if (frames.length >= query.limit && seen % query.every === 0) {
             return {
               frames,
-              nextCursor: encodeFrameCursor({ chunk: chunkName(key), line }),
+              nextCursor: encodeFrameCursor({
+                chunk: chunkName(key),
+                line,
+                nextLapSeen,
+              }),
             };
           }
           frames.push(redactForViewer(message));
@@ -676,8 +911,9 @@ export async function pageFrames(
           if (nextLapSeen >= neighbours) {
             return { frames, nextCursor: null };
           }
-          // Past `limit` on purpose, like the held tail: the neighbour frames
-          // never split across pages, so each page's count stays exact.
+          // Past `limit` on purpose, like the held tail. A page can still end
+          // after some of them, on a late frame of the requested laps, so the
+          // count carries over in the cursor.
           frames.push(redactForViewer(message));
           nextLapSeen += 1;
           if (nextLapSeen >= neighbours) {
@@ -705,7 +941,11 @@ export async function pageFrames(
         if (frames.length >= query.limit) {
           return {
             frames,
-            nextCursor: encodeFrameCursor({ chunk: chunkName(key), line }),
+            nextCursor: encodeFrameCursor({
+              chunk: chunkName(key),
+              line,
+              nextLapSeen,
+            }),
           };
         }
         frames.push(redactForViewer(message));
@@ -714,6 +954,69 @@ export async function pageFrames(
     }
   }
   return { frames, nextCursor: null };
+}
+
+/**
+ * Which chunks `pageFrames` has to read, from each chunk's lap counts
+ * (undefined for a chunk with no index, which is always read). A chunk is
+ * skipped only when none of its lines would change the page:
+ *
+ * - With no lap filter, every line counts, so every chunk is read.
+ * - A line outside `low..high` (the requested laps, widened by one lap on
+ *   each side when neighbour frames are asked for) is passed over, and so is
+ *   a line with no `Lap`. A chunk with only such lines is skipped.
+ * - Before the first chunk that can hold a requested or next-lap frame, the
+ *   previous lap's frames only fill a tail of the last N. Walking back from
+ *   that chunk, only the chunks that hold those last N are kept. A chunk
+ *   after it that holds the previous lap is kept too: its frames are late
+ *   ones, served as they come.
+ */
+function chunksToRead(
+  laps: ReadonlyArray<ReadonlyMap<number, number> | undefined>,
+  query: FramePageQuery,
+  resumed: boolean,
+): boolean[] {
+  if (query.fromLap === undefined && query.toLap === undefined) {
+    return laps.map(() => true);
+  }
+  const neighbours = query.neighbourFrames;
+  const previousLap =
+    neighbours !== undefined && query.fromLap !== undefined && query.fromLap > 0
+      ? query.fromLap - 1
+      : undefined;
+  const low = previousLap ?? query.fromLap ?? Number.NEGATIVE_INFINITY;
+  const high =
+    query.toLap === undefined
+      ? Number.POSITIVE_INFINITY
+      : query.toLap + (neighbours === undefined ? 0 : 1);
+  const holds = (
+    counts: ReadonlyMap<number, number> | undefined,
+    from: number,
+    to: number,
+  ) =>
+    counts === undefined ||
+    [...counts.keys()].some((lap) => lap >= from && lap <= to);
+  const wanted = laps.map((counts) => holds(counts, low, high));
+  if (neighbours === undefined || previousLap === undefined || resumed) {
+    return wanted;
+  }
+  const first = laps.findIndex((counts) =>
+    holds(counts, previousLap + 1, high),
+  );
+  if (first === -1) {
+    // No requested or next-lap frame anywhere: the tail is never served.
+    return laps.map(() => false);
+  }
+  // Every chunk before `first` has an index, or it would be `first`.
+  let needed = neighbours;
+  for (let index = first - 1; index >= 0; index -= 1) {
+    const count = laps[index]?.get(previousLap) ?? 0;
+    wanted[index] = needed > 0 && count > 0;
+    if (wanted[index]) {
+      needed -= count;
+    }
+  }
+  return wanted;
 }
 
 export async function applyRetention(
@@ -743,7 +1046,7 @@ export async function applyRetention(
   return expired.length;
 }
 
-interface RawLap {
+export interface RawLap {
   Lap?: number;
   LapLastLapTime?: number;
 }
@@ -752,13 +1055,14 @@ interface ChunkBuffer {
   lines: string[];
   bytes: number;
   index: number;
-  lastLap: number;
+  /** The highest `Lap` this recording has frames of. Null before the first. */
+  lastLap: number | null;
   ownerUserId?: string;
   capped?: boolean;
 }
 
 function emptyBuffer(): ChunkBuffer {
-  return { lines: [], bytes: 0, index: 0, lastLap: 0 };
+  return { lines: [], bytes: 0, index: 0, lastLap: null };
 }
 
 function pushLine(buffer: ChunkBuffer, line: string): void {
