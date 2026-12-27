@@ -1074,12 +1074,22 @@ export function stepTracker(
       state.started &&
       frame.SessionNum !== undefined &&
       frame.SessionNum !== state.sessionNum;
-    // A new SessionNum on an invalid frame starts a fresh observation.
-    // Old-session formation must not carry into a racing join.
-    let sawNonRacing = newSession ? false : state.sawNonRacing;
-    let sawNonRacingSessionNum = newSession
-      ? null
-      : state.sawNonRacingSessionNum;
+    // Invalid frames do not move sessionNum, so every later invalid frame
+    // in the new session still looks new. Keep an observation already
+    // recorded for this frame's SessionNum. A racing join still drops an
+    // old-session observation.
+    const keepForThisSession =
+      state.sawNonRacing && state.sawNonRacingSessionNum === frameSession;
+    let sawNonRacing = keepForThisSession
+      ? true
+      : newSession
+        ? false
+        : state.sawNonRacing;
+    let sawNonRacingSessionNum = keepForThisSession
+      ? state.sawNonRacingSessionNum
+      : newSession
+        ? null
+        : state.sawNonRacingSessionNum;
     if (
       frame.SessionState !== undefined &&
       frame.SessionState < SESSION_STATE.RACING
@@ -1122,6 +1132,13 @@ export function stepTracker(
   let cars = state.cars;
   let sawNonRacing = state.sawNonRacing;
   let sawNonRacingSessionNum = state.sawNonRacingSessionNum;
+  // Invalid frames never set `started`, so the first valid frame is not a
+  // session_change even when SessionNum moved. Drop a formation observation
+  // that belongs to another session.
+  if (!state.started && sawNonRacing && sawNonRacingSessionNum !== sessionNum) {
+    sawNonRacing = false;
+    sawNonRacingSessionNum = null;
+  }
   let checkered = state.checkered;
   let lastCheckered = state.lastCheckered;
   let tireWear = state.tireWear;
