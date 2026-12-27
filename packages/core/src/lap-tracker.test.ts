@@ -4043,6 +4043,141 @@ describe("reconnect gaps (EVA-82)", () => {
     });
   });
 
+  it("a P1 car at 0.9 under the flag with RemainEx 0 still plans one more lap", () => {
+    // The RemainEx 0 clamp is wider than the stall reconnect. P1 has been
+    // seen, has not crossed, and is at 0.9 with the flag showing and
+    // RemainEx 0. Passing 0 through would drop the lap still to run.
+    const p1 = { CarIdxPosition: [1, 2] };
+    const frames = [
+      flagged(0, 0.86, { ...p1, CarIdxLapDistPct: [0.86, 0.4] }),
+      flagged(0.5, 0.9, {
+        ...p1,
+        ...checkered,
+        SessionLapsRemainEx: 0,
+        CarIdxLapDistPct: [0.9, 0.42],
+      }),
+    ];
+    const { state } = trackLaps(frames, { playerCarIdx: PLAYER });
+    const last = frames[frames.length - 1] as TrackerFrame;
+    expect(state.checkered).toEqual({ finished: false, leaderTaken: false });
+    expect(lapsLeft(state, last)).toEqual({
+      status: "ok",
+      kind: "checkered",
+      lapsRemaining: 1,
+      finished: false,
+      distance: { kind: "laps", lapsRemaining: 1 },
+    });
+  });
+
+  it("an early flag with RemainEx 0 while the leader is short of the line still plans one more lap", () => {
+    // Leader is car 1 at 0.95, still short of the line. RemainEx 0 with
+    // the flag showing is the same clamp: plan the lap in progress.
+    const frames = [
+      flagged(0, 0.86, { CarIdxLapDistPct: [0.86, 0.9] }),
+      flagged(0.5, 0.9, {
+        ...checkered,
+        SessionLapsRemainEx: 0,
+        CarIdxLapDistPct: [0.9, 0.95],
+      }),
+    ];
+    const { state } = trackLaps(frames, { playerCarIdx: PLAYER });
+    const last = frames[frames.length - 1] as TrackerFrame;
+    expect(state.checkered).toEqual({ finished: false, leaderTaken: false });
+    expect(lapsLeft(state, last)).toEqual({
+      status: "ok",
+      kind: "checkered",
+      lapsRemaining: 1,
+      finished: false,
+      distance: { kind: "laps", lapsRemaining: 1 },
+    });
+  });
+
+  it("a timed P1 stall reconnect with no lap-time samples stays unknown", () => {
+    // RemainEx 32767 is a timed session. The RemainEx 0 clamp does not
+    // apply, and with no measured lap and no SDK last lap the result
+    // stays unknown until a real capture (EVA-63). The planner then
+    // reports insufficient data rather than a guessed lap count.
+    const p1 = { CarIdxPosition: [1, 2] };
+    const frames = [
+      flagged(0, 0.68, {
+        ...p1,
+        Lap: 5,
+        SessionLapsRemainEx: 32767,
+        SessionTimeRemain: 120,
+        CarIdxLapDistPct: [0.68, 0.4],
+      }),
+      flagged(0.5, 0.7, {
+        ...p1,
+        Lap: 5,
+        SessionLapsRemainEx: 32767,
+        SessionTimeRemain: 119.5,
+        CarIdxLapDistPct: [0.7, 0.42],
+      }),
+      flagged(50.5, 0.05, {
+        ...p1,
+        ...checkered,
+        SessionLapsRemainEx: 32767,
+        SessionTimeRemain: 0,
+        Lap: 6,
+        OnPitRoad: true,
+        PlayerCarInPitStall: true,
+        CarIdxLapDistPct: [0.05, 0.1],
+      }),
+    ];
+    const { state } = trackLaps(frames, { playerCarIdx: PLAYER });
+    const last = frames[frames.length - 1] as TrackerFrame;
+    expect(state.checkered).toEqual({ finished: false, leaderTaken: false });
+    expect(lapsLeft(state, last)).toEqual({
+      status: "unknown",
+      reasons: ["unknown_leader_lap_time", "unknown_player_lap_time"],
+    });
+  });
+
+  it("a P1 stall reconnect with missing SessionLapsRemainEx stays unknown", () => {
+    // No RemainEx to lean on. Keep no_session_laps until a real capture
+    // (EVA-63) rather than inventing a lap count from the flag.
+    const p1 = { CarIdxPosition: [1, 2] };
+    const withoutRemain = (
+      timeS: number,
+      dist: number,
+      extra: Partial<TrackerFrame> = {},
+    ): TrackerFrame => {
+      const { SessionLapsRemainEx: _remain, ...rest } = flagged(
+        timeS,
+        dist,
+        extra,
+      );
+      return rest;
+    };
+    const frames = [
+      withoutRemain(0, 0.68, {
+        ...p1,
+        Lap: 5,
+        CarIdxLapDistPct: [0.68, 0.4],
+      }),
+      withoutRemain(0.5, 0.7, {
+        ...p1,
+        Lap: 5,
+        CarIdxLapDistPct: [0.7, 0.42],
+      }),
+      withoutRemain(50.5, 0.05, {
+        ...p1,
+        ...checkered,
+        Lap: 6,
+        OnPitRoad: true,
+        PlayerCarInPitStall: true,
+        CarIdxLapDistPct: [0.05, 0.1],
+      }),
+    ];
+    const { state } = trackLaps(frames, { playerCarIdx: PLAYER });
+    const last = frames[frames.length - 1] as TrackerFrame;
+    expect(state.checkered).toEqual({ finished: false, leaderTaken: false });
+    expect(lapsLeft(state, last)).toEqual({
+      status: "unknown",
+      reasons: ["no_session_laps"],
+    });
+  });
+
   it("a tow that advances Lap with unknown pit status does not finish", () => {
     // Pit status unknown is not proof of a line crossing. Crediting the
     // Lap advance would finish a car that may still have the lap to run.
