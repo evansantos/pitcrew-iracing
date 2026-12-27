@@ -2152,6 +2152,278 @@ describe("session recordings", () => {
     expect(recorder.socketCount()).toBe(0);
   });
 
+  it("keeps chunk sizes when two sockets share a recording during a slow upload", async () => {
+    const { owner, device, session, other } = await sharedRecording(
+      "clerk_shared_chunks",
+    );
+    const memory = new MemoryObjectStore();
+    const prefix = recordingPrefix(owner.id, session.id);
+    const chunkPuts: number[] = [];
+    let entered: () => void = () => {};
+    const uploadStarted = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const store: ObjectStore = {
+      get: (key) => memory.get(key),
+      delete: (key) => memory.delete(key),
+      list: (keyPrefix) => memory.list(keyPrefix),
+      async put(key, body, contentType) {
+        if (key.startsWith(`${prefix}chunks/`)) {
+          const text = gunzipSync(body).toString("utf8");
+          chunkPuts.push(
+            text.split("\n").filter((line) => line.length > 0).length,
+          );
+          if (chunkPuts.length === 1) {
+            entered();
+            await gate;
+          }
+        }
+        await memory.put(key, body, contentType);
+      },
+    };
+    const frameBytes = Buffer.byteLength(
+      `${JSON.stringify(rawFrame(session.id, 1, 3, 90.1))}\n`,
+    );
+    // About four frames fill a chunk, so a one-line leftover is easy to see.
+    const recorder = new SessionRecorder(
+      database.db,
+      store,
+      silentLog,
+      frameBytes * 4,
+    );
+    recorder.accept(
+      ingested(owner.id, device.id, infoMessage(session.id, 0, 4)),
+    );
+    await recorder.settled();
+    recorder.accept(ingested(owner.id, device.id, infoMessage(other.id, 0, 4)));
+    await recorder.settled();
+
+    let seq = 0;
+    for (; seq < 20 && chunkPuts.length === 0; seq += 1) {
+      recorder.accept(
+        ingested(owner.id, device.id, rawFrame(session.id, seq + 1, 3, 90.1)),
+      );
+      await Promise.race([
+        uploadStarted,
+        new Promise((resolve) => setTimeout(resolve, 20)),
+      ]);
+    }
+    await uploadStarted;
+    // The second socket adds one line while the first chunk is still uploading.
+    // bytes still counts the in-flight lines, so this used to queue a tiny write.
+    recorder.accept(
+      ingested(owner.id, device.id, rawFrame(other.id, 1, 3, 90.1)),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    release();
+    await recorder.settled();
+
+    let otherSeq = 1;
+    for (let extra = 0; extra < 8; extra += 1) {
+      seq += 1;
+      otherSeq += 1;
+      recorder.accept(
+        ingested(owner.id, device.id, rawFrame(session.id, seq, 3, 90.1)),
+      );
+      recorder.accept(
+        ingested(owner.id, device.id, rawFrame(other.id, otherSeq, 3, 90.1)),
+      );
+    }
+    await recorder.settled();
+    await recorder.flush(owner.id, session.id);
+
+    const lines = await linesOf(memory, prefix);
+    expect(
+      lines.filter((line) => line.type === "relay.raw_frame").length,
+    ).toBeGreaterThan(8);
+    // Full chunks stay near the limit. A leftover of one or two lines is only
+    // written by the final flush, not after every full chunk.
+    const full = chunkPuts.filter((count) => count >= 3);
+    const tiny = chunkPuts.filter((count) => count > 0 && count < 3);
+    expect(full.length).toBeGreaterThan(1);
+    expect(tiny.length).toBeLessThanOrEqual(1);
+  });
+
+  it("stores session.info when finishing the previous recording fails to drain", async () => {
+    const owner = await createUser(database.db, "clerk_drain_info");
+    const device = await createRelayDevice(database.db, owner.id, "rig");
+    const session = await createSession(database.db, {
+      ownerUserId: owner.id,
+      relayDeviceId: device.id,
+      trackName: "unknown",
+      carName: "unknown",
+      sessionType: "unknown",
+      startedAt: new Date("2026-06-01T12:00:00.000Z"),
+      recordingObjectKey: null,
+    });
+    const memory = new MemoryObjectStore();
+    let failPuts = false;
+    const errors: unknown[] = [];
+    const store: ObjectStore = {
+      get: (key) => memory.get(key),
+      delete: (key) => memory.delete(key),
+      list: (keyPrefix) => memory.list(keyPrefix),
+      async put(key, body, contentType) {
+        if (failPuts) {
+          throw new Error("disk full");
+        }
+        await memory.put(key, body, contentType);
+      },
+    };
+    const recorder = new SessionRecorder(
+      database.db,
+      store,
+      {
+        error(payload: unknown) {
+          errors.push(payload);
+        },
+        info() {},
+        warn() {},
+      } as unknown as FastifyBaseLogger,
+      1024 * 1024,
+    );
+    const spa = infoMessage(session.id, 0, 1);
+    recorder.accept(ingested(owner.id, device.id, spa));
+    recorder.accept(
+      ingested(owner.id, device.id, rawFrame(session.id, 1, 1, -1)),
+    );
+    await recorder.settled();
+
+    failPuts = true;
+    const monza = infoMessage(session.id, 2, 2);
+    recorder.accept(ingested(owner.id, device.id, monza));
+    await recorder.settled();
+    failPuts = false;
+
+    const rows = await listSessionsForOwner(database.db, owner.id);
+    const opened = rows.find(
+      (row) =>
+        row.iracingSessionKey === iracingSessionKey(sessionPayload(monza)),
+    );
+    expect(opened).toBeDefined();
+    await recorder.flush(owner.id, opened?.id ?? "");
+    const newLines = await readRecordingLines(
+      memory,
+      recordingPrefix(owner.id, opened?.id ?? ""),
+    );
+    expect(newLines.some((line) => line.includes(JSON.stringify(monza)))).toBe(
+      true,
+    );
+    expect(errors.length).toBeGreaterThan(0);
+
+    await recorder.flushAll();
+    const oldLines = await readRecordingLines(
+      memory,
+      recordingPrefix(owner.id, session.id),
+    );
+    expect(oldLines.some((line) => line.includes("session.info"))).toBe(true);
+    expect(oldLines.some((line) => line.includes("relay.raw_frame"))).toBe(
+      true,
+    );
+  });
+
+  it("retries a failed drain so the previous recording still keeps its lines", async () => {
+    const owner = await createUser(database.db, "clerk_drain_retry");
+    const device = await createRelayDevice(database.db, owner.id, "rig");
+    const session = await createSession(database.db, {
+      ownerUserId: owner.id,
+      relayDeviceId: device.id,
+      trackName: "unknown",
+      carName: "unknown",
+      sessionType: "unknown",
+      startedAt: new Date("2026-06-01T12:00:00.000Z"),
+      recordingObjectKey: null,
+    });
+    const memory = new MemoryObjectStore();
+    let puts = 0;
+    const store: ObjectStore = {
+      get: (key) => memory.get(key),
+      delete: (key) => memory.delete(key),
+      list: (keyPrefix) => memory.list(keyPrefix),
+      async put(key, body, contentType) {
+        puts += 1;
+        if (puts === 1) {
+          throw new Error("disk full");
+        }
+        await memory.put(key, body, contentType);
+      },
+    };
+    const recorder = new SessionRecorder(
+      database.db,
+      store,
+      silentLog,
+      1024 * 1024,
+    );
+    recorder.accept(
+      ingested(owner.id, device.id, infoMessage(session.id, 0, 1)),
+    );
+    recorder.accept(
+      ingested(owner.id, device.id, rawFrame(session.id, 1, 1, -1)),
+    );
+    await recorder.settled();
+    recorder.accept(
+      ingested(owner.id, device.id, infoMessage(session.id, 2, 2)),
+    );
+    await recorder.settled();
+
+    const oldLines = await readRecordingLines(
+      memory,
+      recordingPrefix(owner.id, session.id),
+    );
+    expect(oldLines.some((line) => line.includes("session.info"))).toBe(true);
+    expect(oldLines.some((line) => line.includes("relay.raw_frame"))).toBe(
+      true,
+    );
+  });
+
+  it("waits for a pending buffer open before finish writes the recording", async () => {
+    const { owner, device, session } = await recordingFor("clerk_finish_open");
+    const memory = new MemoryObjectStore();
+    const prefix = recordingPrefix(owner.id, session.id);
+    const started = latch();
+    const gate = latch();
+    const store: ObjectStore = {
+      get: (key) => memory.get(key),
+      delete: (key) => memory.delete(key),
+      async list(keyPrefix) {
+        if (keyPrefix === prefix) {
+          started.open();
+          await gate.wait;
+        }
+        return memory.list(keyPrefix);
+      },
+      put: (key, body, contentType) => memory.put(key, body, contentType),
+    };
+    const recorder = new SessionRecorder(
+      database.db,
+      store,
+      silentLog,
+      1024 * 1024,
+    );
+    const info = infoMessage(session.id, 0, 4);
+    recorder.accept(ingested(owner.id, device.id, info));
+    await started.wait;
+    let closed = false;
+    const closing = recorder.closeOpen(owner.id, session.id).then(() => {
+      closed = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    // finish() must stay in the wait while the buffer is still opening.
+    expect(closed).toBe(false);
+    gate.open();
+    await closing;
+    await recorder.settled();
+
+    const lines = await readRecordingLines(memory, prefix);
+    expect(lines).toEqual([JSON.stringify(info)]);
+    expect(recorder.bufferCount()).toBe(0);
+    expect(recorder.socketCount()).toBe(0);
+  });
+
   it("pages and downsamples without reading every later chunk", async () => {
     const store = new MemoryObjectStore();
     const prefix = "owner/sessions/paged/";
