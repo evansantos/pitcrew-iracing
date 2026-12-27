@@ -276,7 +276,7 @@ interface Run {
 }
 
 /** Wrap count change for a step in lap distance: +1 past the line, -1 back. */
-function wrapChange(previous: number, current: number): number {
+export function wrapChange(previous: number, current: number): number {
   const step = current - previous;
   if (step < -0.5) {
     return 1;

@@ -61,6 +61,39 @@ export {
   sectorSplits,
   splitLaps,
 } from "./lap-analysis.js";
+export type {
+  FuelUseRate,
+  FuelUseRateOmittedReason,
+  LapCompletedEvent,
+  LapExclusionReason,
+  LapsLeft,
+  LapsLeftUnknownReason,
+  LapTrackerOptions,
+  LapTrackerState,
+  PitEvent,
+  RefuelEvent,
+  StintEndCause,
+  StintEndedEvent,
+  StintStartCause,
+  StintStartedEvent,
+  TrackerEvent,
+  TrackerFrame,
+  TrackerStep,
+} from "./lap-tracker.js";
+export {
+  CAUTION_FLAGS,
+  DEFAULT_REFUEL_THRESHOLD_LITERS,
+  FUEL_DENSITY_RANGE,
+  fuelUseRate,
+  initialTrackerState,
+  lapsLeft,
+  median,
+  playerLapTimeS,
+  stepTracker,
+  stintFuelPerLap,
+  TRACK_SURFACE,
+  trackLaps,
+} from "./lap-tracker.js";
 export type { AppLocale, UnitSystem, UserPreferences } from "./preferences.js";
 export {
   APP_LOCALES,
