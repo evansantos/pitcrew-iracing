@@ -816,7 +816,7 @@ describe("lap rows", () => {
       highestLap: 6,
       lastRowLap: null,
       recordedLaps: new Set([5, 6]),
-      lapsUnknown: false,
+      unindexedLapsUpTo: null,
     };
     expect(
       lapRowsFor(
@@ -838,7 +838,7 @@ describe("lap rows", () => {
       highestLap: 6,
       lastRowLap: 6,
       recordedLaps: new Set([5, 6]),
-      lapsUnknown: false,
+      unindexedLapsUpTo: null,
     };
     expect(
       lapRowsFor(
@@ -856,7 +856,7 @@ describe("lap rows", () => {
       highestLap: null,
       lastRowLap: 5,
       recordedLaps: new Set(),
-      lapsUnknown: true,
+      unindexedLapsUpTo: Number.POSITIVE_INFINITY,
     };
     expect(
       lapRowsFor(
@@ -866,6 +866,37 @@ describe("lap rows", () => {
         ],
         reopened,
       ).rows,
+    ).toEqual([[6, 88.2]]);
+  });
+
+  it("writes no row for a missed lap above what chunks without an index may hold", () => {
+    // Old chunks have no index, and indexed chunks after them reach lap 7.
+    // The old chunks hold no lap above 7, so lap 8 has no frames.
+    const reopened: LapRowState = {
+      highestLap: 7,
+      lastRowLap: 7,
+      recordedLaps: new Set([6, 7]),
+      unindexedLapsUpTo: 7,
+    };
+    expect(
+      lapRowsFor(
+        [
+          [9, 86.4],
+          [9, 86.4],
+          [10, 85.1],
+        ],
+        reopened,
+      ).rows,
+    ).toEqual([[10, 85.1]]);
+    // A lap at or below the bound may sit in an old chunk: the old rule.
+    expect(
+      lapRowsFor([[6, 88.2]], {
+        ...reopened,
+        highestLap: null,
+        lastRowLap: 4,
+        recordedLaps: new Set(),
+        unindexedLapsUpTo: 7,
+      }).rows,
     ).toEqual([[6, 88.2]]);
   });
 
@@ -1694,6 +1725,35 @@ describe("session recordings", () => {
       [7, 87.5],
     ]);
     expect(errors).toEqual([]);
+  });
+
+  it("writes no row for a missed lap after chunks without a lap index", async () => {
+    const { owner, device, session } = await recordingFor("clerk_old_chunks");
+    const store = new MemoryObjectStore();
+    let seq = await connectAndDrive(store, owner.id, device.id, session.id, 0, [
+      [5, 90.1],
+      [6, 88.2],
+    ]);
+    // These chunks were written before the lap index existed.
+    const prefix = recordingPrefix(owner.id, session.id);
+    for (const key of await store.list(`${prefix}chunk-laps/`)) {
+      await store.delete(key);
+    }
+    seq = await connectAndDrive(store, owner.id, device.id, session.id, seq, [
+      [6, 88.2],
+      [7, 87.5],
+    ]);
+    // Lap 8 goes by with no relay. Lap 9's first frame carries lap 8's time.
+    seq = await connectAndDrive(store, owner.id, device.id, session.id, seq, [
+      [9, 86.4],
+      [9, 86.4],
+      [10, 85.1],
+    ]);
+    expect(await lapRowsOf(owner.id, session.id)).toEqual([
+      [6, 88.2],
+      [7, 87.5],
+      [10, 85.1],
+    ]);
   });
 
   it("indexes a chunk from the lines it uploaded when closeOpen runs during the upload", async () => {

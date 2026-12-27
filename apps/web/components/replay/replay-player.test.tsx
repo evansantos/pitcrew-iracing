@@ -351,6 +351,43 @@ describe("ReplayPlayer", () => {
     ).toBe(false);
   });
 
+  it("opens the next lap when the first lap has no frames", async () => {
+    // A recording from before EVA-64 lists the lap before its first frame.
+    const loadLap = vi.fn(async (lap: number) => ({
+      frames: lap === 3 ? [] : lapFrames(lap),
+      before: [],
+      after: [],
+      truncated: false,
+    }));
+    renderPlayer({ loadLap });
+    expect(await screen.findByRole("slider")).toBeTruthy();
+    expect(loadLap.mock.calls.map(([lap]) => lap)).toEqual([3, 4]);
+    expect(
+      (screen.getByRole("combobox", { name: "Lap" }) as HTMLSelectElement)
+        .value,
+    ).toBe("4");
+    expect(screen.queryByText(en.replay.lapEmpty)).toBeNull();
+  });
+
+  it("stays on an empty lap the user picked and says it has no frames", async () => {
+    const loadLap = vi.fn(async (lap: number) => ({
+      frames: lap === 3 ? [] : lapFrames(lap),
+      before: [],
+      after: [],
+      truncated: false,
+    }));
+    renderPlayer({ loadLap });
+    await screen.findByRole("slider");
+    fireEvent.change(screen.getByRole("combobox", { name: "Lap" }), {
+      target: { value: "3" },
+    });
+    expect(await screen.findByText(en.replay.lapEmpty)).toBeTruthy();
+    expect(
+      (screen.getByRole("combobox", { name: "Lap" }) as HTMLSelectElement)
+        .value,
+    ).toBe("3");
+  });
+
   it("shows an error when a lap can't be loaded", async () => {
     renderPlayer({
       loadLap: async () => {

@@ -232,30 +232,45 @@ function parseLapCounts(encoded: string): Map<number, number> | null {
 /**
  * The laps a recording's chunks hold frames of, read from the chunk lap index,
  * so a reopened buffer knows which completed laps it can write a row for
- * (EVA-64). `unknown` is true when a chunk has no index: that chunk may hold
- * any lap, so the buffer falls back to the old rule for laps it has not seen.
+ * (EVA-64).
+ *
+ * A chunk with no index (written before EVA-74, or its index upload failed)
+ * may hold laps the index does not show. `unindexedUpTo` bounds them (EVA-77):
+ * `Lap` never goes down inside one iRacing session, apart from a frame or two
+ * stamped late at the line, so a chunk holds no lap above the highest lap of
+ * any chunk after it. The bound is the highest indexed lap after the last
+ * chunk without an index. It is Infinity when nothing after that chunk shows
+ * a lap, and null when every chunk has an index.
  */
 function recordedLaps(
   prefix: string,
   keys: readonly string[],
-): { laps: Set<number>; unknown: boolean } {
+): { laps: Set<number>; unindexedUpTo: number | null } {
   const index = readChunkLapIndex(prefix, keys);
   const laps = new Set<number>();
-  let unknown = false;
-  for (const key of keys) {
-    if (!key.startsWith(`${prefix}chunks/`)) {
-      continue;
-    }
+  let unindexed = false;
+  // The highest indexed lap since the last chunk without an index.
+  let highestAfter: number | null = null;
+  for (const key of sortChunkKeys(
+    keys.filter((key) => key.startsWith(`${prefix}chunks/`)),
+  )) {
     const counts = index.get(chunkName(key));
     if (counts === undefined) {
-      unknown = true;
+      unindexed = true;
+      highestAfter = null;
       continue;
     }
     for (const lap of counts.keys()) {
       laps.add(lap);
+      highestAfter = Math.max(highestAfter ?? lap, lap);
     }
   }
-  return { laps, unknown };
+  return {
+    laps,
+    unindexedUpTo: unindexed
+      ? (highestAfter ?? Number.POSITIVE_INFINITY)
+      : null,
+  };
 }
 
 /** What a recording knows when it decides whether a frame completes a lap. */
@@ -267,10 +282,12 @@ export interface LapRowState {
   /** Every `Lap` the recording holds frames of. */
   recordedLaps: ReadonlySet<number>;
   /**
-   * A chunk has no lap index, so it may hold frames of any lap. A lap the
-   * recording has not seen then counts as recorded, which is the old rule.
+   * Null when every chunk has a lap index. Otherwise a chunk without one may
+   * hold frames of any lap up to this one (Infinity when nothing bounds it),
+   * and such a lap counts as recorded, which is the rule from before EVA-64.
+   * A lap above it counts only when the recording has seen its frames.
    */
-  lapsUnknown: boolean;
+  unindexedLapsUpTo: number | null;
 }
 
 export function emptyLapRowState(): LapRowState {
@@ -278,7 +295,7 @@ export function emptyLapRowState(): LapRowState {
     highestLap: null,
     lastRowLap: null,
     recordedLaps: new Set(),
-    lapsUnknown: false,
+    unindexedLapsUpTo: null,
   };
 }
 
@@ -294,7 +311,8 @@ export function emptyLapRowState(): LapRowState {
  * - N is past the last row written, so a reopen never writes a row twice;
  * - the recording holds frames of lap N-1. A recording that starts
  *   mid-session, or comes back after missing a whole lap, writes no row for
- *   a lap it has no frames of.
+ *   a lap it has no frames of. A lap a chunk without an index may hold
+ *   (at or below `unindexedLapsUpTo`) counts as recorded.
  */
 export function nextLapRow(
   state: LapRowState,
@@ -322,7 +340,10 @@ export function nextLapRow(
     lapTime === undefined ||
     lapTime <= 0 ||
     (state.lastRowLap !== null && lap <= state.lastRowLap) ||
-    !(state.lapsUnknown || state.recordedLaps.has(lap - 1))
+    !(
+      state.recordedLaps.has(lap - 1) ||
+      (state.unindexedLapsUpTo !== null && lap - 1 <= state.unindexedLapsUpTo)
+    )
   ) {
     return { state: next, row: null };
   }
@@ -576,7 +597,7 @@ export class SessionRecorder {
       highestLap,
       lastRowLap: await lastLapNumberForOwner(this.db, ownerUserId, sessionId),
       recordedLaps: recorded.laps,
-      lapsUnknown: recorded.unknown,
+      unindexedLapsUpTo: recorded.unindexedUpTo,
     };
     buffer.ownerUserId = ownerUserId;
     this.buffers.set(sessionId, buffer);
@@ -821,8 +842,18 @@ export class InvalidFrameCursorError extends Error {
  * Opaque to clients: base64url of `{chunk file name}:{line}`, with
  * `:{nextLapSeen}` added only when a page ends after some next-lap frames.
  * Those pages are rare, so nearly every cursor stays in the format older
- * servers read. An older server answers the longer form with an empty last
- * page, which ends that lap's read early during a rollback.
+ * servers read.
+ *
+ * Rollback (EVA-77): a server from before EVA-74 cannot read the longer form
+ * and answers it with an empty last page (no frames, no cursor), not an error.
+ * The replay then stops that lap's read early. Only the rest of the next lap's
+ * neighbour frames, and any frame of the lap stamped late among them, are
+ * missed; the lap's own frames came on earlier pages. The longer form needs a
+ * page to fill inside the 40 next-lap frames, so at the replay's 5000-frame
+ * pages it only happens on laps longer than one page (over about four minutes
+ * at 20 Hz). A fresh read of the lap on the older server gets it whole, since
+ * that server's own cursors never carry the count. Nothing is stored in this
+ * form, so a rollback leaves no data to repair.
  */
 function encodeFrameCursor(cursor: FrameCursor): string {
   const seen = cursor.nextLapSeen > 0 ? `:${cursor.nextLapSeen}` : "";
