@@ -30,10 +30,11 @@ pnpm workspace: `apps/*` and `packages/*`. Node 24 (`.nvmrc`). pnpm 10
 | `@pitcrew/web`          | `apps/web`              | Next.js 16 dashboard, live view, replay. Displays server results                                   | `@pitcrew/core`, `@pitcrew/protocol`                            |
 
 There is no `apps/relay` and no relay package yet (EVA-7 / EVA-10). CI fails
-if `apps/relay` exists. Do not grow a parser in the placeholder packages.
+if `apps/relay` exists. Do not grow a parser in `packages/ibt-parser` until
+EVA-9 is picked up, or in `packages/setup-parser` until EVA-35 is picked up.
 
 `packages/core` and `packages/protocol` stay in SI. Unit conversion happens
-only at display (`apps/web/lib/units.ts`).
+only at display (`apps/web/lib/units.ts`). Both packages export only `dist/`.
 
 ## Data flow
 
@@ -51,7 +52,8 @@ There is no sim reader in this tree. A paired relay (outside the repo) opens
    (player `LapDistPct` must be in 0..1; `CarIdx` arrays must match length).
 3. **Track and plan.** `StrategyEngine` (`apps/server/src/strategy.ts`) feeds
    each raw frame to `stepTracker` then `planFuel` in `@pitcrew/core`. It
-   publishes `strategy.recommendation`. Web code must not call `planFuel`
+   publishes `strategy.recommendation`. Web code must not call `planFuel`,
+   `playerLapsToFlag`, or `timedRaceEndSeconds`
    (`apps/web/lib/no-strategy-math.test.ts`).
 4. **Live UI.** Session info and strategy go to viewers through
    `apps/server/src/live.ts`. Domain snapshots (`domain.snapshot`) are on
@@ -75,20 +77,23 @@ opponents. `SessionLapsRemainEx` `32767` becomes `null` (not lap-limited).
 
 ### Fuel safety
 
-Never plan fewer laps than the driver still needs. When the tracker is
-unsure, plan one extra lap.
+Never plan fewer laps than the driver still needs.
 
-- `lapsLeft` in `packages/core/src/lap-tracker.ts`: a checkered bit before
-  the leader crosses does not shorten the count. `SessionLapsRemainEx` `0`
-  is not passed through while the flag shows and the player is unfinished.
-  A dropped flag bit keeps the last checkered plan when RemainEx is 0.
-- `nextCheckered` in the same file: a same-frame crossing by a car that
-  does not lead is not counted as finished, so one more lap is planned.
-  After a tracking gap, late P1 finish paths are skipped; that can only
-  add a lap.
+- Checkered-flag cases in `lapsLeft` / `nextCheckered`
+  (`packages/core/src/lap-tracker.ts`) add a lap when finish order is
+  unknown: a same-frame crossing by a car that does not lead is not counted
+  as finished; after a tracking gap, late P1 finish paths are skipped; a
+  checkered bit before the leader crosses does not shorten the count;
+  `SessionLapsRemainEx` `0` is not passed through while the flag shows and
+  the player is unfinished; a dropped flag bit keeps the last checkered
+  plan when RemainEx is 0.
+- Lap-limited sessions otherwise pass `SessionLapsRemainEx` through. Whether
+  that count includes the lap in progress is open (EVA-63).
+- Timed sessions estimate remaining laps from the leader's and the player's
+  lap times. Missing lap times return unknown, not a guessed count.
 - `planFuel` in `packages/core/src/fuel-strategy.ts` plans from that lap
   count. Missing inputs return `insufficient_data`, never a guessed plan.
-- Cover these cases with tests that fail if the extra-lap path is removed.
+- Cover the extra-lap paths with tests that fail if those paths are removed.
 
 ### Per-car slots can read `-1`
 
@@ -116,13 +121,19 @@ capture confirms them (EVA-63).
 
 - **Caution** (`CAUTION_FLAGS`: yellow, red, yellow waving, one-lap-to-green,
   caution, caution waving). A caution lap stays out of green lap times and
-  the fuel median. Caution on an invalid player frame still marks the lap
-  in progress. Debris, blue, and start-light bits are not caution.
+  the fuel median. On an invalid player frame, caution marks each car
+  clock's in-progress lap (`markCarsOnCaution`). The player's own lap is
+  excluded as `invalid_frame`, not as `caution`. Debris, blue, and
+  start-light bits are not caution. `YELLOW` (`0x0008`) and
+  `YELLOW_WAVING` (`0x0100`) are usually local yellows; whether they should
+  count as caution is open under EVA-63 (EVA-99).
 - **Checkered** (`CHECKERED_FLAG` `0x0001`, or `SessionState` checkered /
   cool-down). The flag starts at the leader's finish. The player has taken
   it after crossing the line once the leader has taken it. Cool-down means
-  the session is over. Inheriting P1 after the leader already took the flag
-  does not finish the player.
+  the session is over. The intended rule is that inheriting P1 after the
+  leader already took the flag does not finish the player. That rule does
+  not always hold today: if P1 is inherited a frame or more after a dropped
+  flag returns, the tracker can report finished and 0 laps (EVA-98).
 
 Open questions for a real GT3 capture (EVA-63), including follow-ups from
 EVA-78 / EVA-84:
@@ -134,8 +145,8 @@ EVA-78 / EVA-84:
 - Fuel-per-lap accuracy, `DriverCarFuelKgPerLtr`, and the 0.5 L / 1 s / 5%
   tracker thresholds.
 
-Do not "fix" those assumptions without a capture. Keep extra-lap planning
-until then.
+Do not "fix" those assumptions without a capture. Keep the checkered-flag
+extra-lap paths until then.
 
 ### Recordings store only valid frames
 
@@ -157,6 +168,10 @@ A `SessionNum` change (practice → qualifying → race) is handled in
 - Invalid frames do not move `sessionNum`. Formation (`SessionState` below
   racing) seen only on invalid frames is kept for that `SessionNum`.
 - `StrategyEngine` also starts a new tracker when `player.carIdx` changes.
+
+The recorder starts a new recording when the `session.info` key changes
+(`iracingSessionKey`: track id, session number, type) in
+`apps/server/src/recording.ts`.
 
 ## Hot spots
 
@@ -182,25 +197,34 @@ pnpm build
 ```
 
 `pnpm lint` is `biome check .`. Biome is the only linter and formatter
-(`pnpm format` writes). CI (`.github/workflows/ci.yml`) runs install,
-typecheck, lint, test, and build on pull requests and on `v2`.
+(`pnpm format` writes). CI (`.github/workflows/ci.yml`) also runs a
+secrets scan, `pnpm audit --audit-level high`, `@pitcrew/core` coverage,
+and a packaged migration check. Local `pnpm test` does not run those.
 
-One package:
-
-```bash
-pnpm --filter @pitcrew/core test
-pnpm --filter @pitcrew/protocol test
-pnpm --filter @pitcrew/server test
-pnpm --filter @pitcrew/web test
-pnpm --filter @pitcrew/ibt-parser test
-pnpm --filter @pitcrew/setup-parser test
-```
-
-One file (from that package directory, or with `--filter`):
+One package. Use Turbo so workspace dependencies rebuild first.
+`pnpm --filter @pitcrew/<pkg> test` skips that build: on a fresh checkout
+`@pitcrew/protocol` fails to resolve `@pitcrew/core`, and server or web
+tests can run against a stale `dist`.
 
 ```bash
-pnpm --filter @pitcrew/core exec vitest run src/lap-tracker.test.ts
+pnpm exec turbo run test --filter @pitcrew/core
+pnpm exec turbo run test --filter @pitcrew/protocol
+pnpm exec turbo run test --filter @pitcrew/server
+pnpm exec turbo run test --filter @pitcrew/web
+pnpm exec turbo run test --filter @pitcrew/ibt-parser
+pnpm exec turbo run test --filter @pitcrew/setup-parser
 ```
+
+One file: rebuild that package's dependencies, then run vitest. Quote the
+Turbo filter. `--filter @pitcrew/server^` is not a valid selector.
+
+```bash
+pnpm exec turbo run build --filter '@pitcrew/server^...'
+pnpm --filter @pitcrew/server exec vitest run src/ingest.test.ts
+```
+
+`@pitcrew/core` has no workspace dependencies, so its one-file form needs
+no rebuild: `pnpm --filter @pitcrew/core exec vitest run src/lap-tracker.test.ts`.
 
 Server database tests start `postgres:16-alpine` via Testcontainers and
 need Docker. Without Docker, set `PITCREW_TEST_DATABASE_URL` to a Postgres
@@ -225,17 +249,19 @@ file. Protocol fixtures live in `packages/protocol/fixtures/`.
 
 Every new test must fail without its fix. Run the new test against the
 unfixed code (or revert the fix) and confirm it fails, then restore the
-fix and confirm it passes.
+fix and confirm it passes. Use the Turbo commands above so that check
+sees the current dependency build.
 
 ## Pull requests
 
 - Base branch: `v2`.
-- Body starts with the author tag (this repo's review comments use
-  `Parker:`).
+- Body starts with the author's own tag. Parker's PRs and comments start
+  with `Parker:`. Other agents must not sign as Parker.
 - Then these sections, in order: **Before**, **After**, **How**, **Tests**.
 - End with `Resolves EVA-NNN` (or `Part of EVA-NNN` when the PR is only
   part of the ticket).
-- Parker (pre-merge review) and MCP must both clear before merge.
+- Merge requires Parker's pre-merge green light, MCP's all-clear, and
+  green CI, all on the same head SHA.
 - Address review comments on the same branch. Do not merge the PR
   yourself unless asked.
 
