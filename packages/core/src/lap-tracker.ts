@@ -82,7 +82,10 @@ export interface TrackerFrame {
   CarIdxLapDistPct?: readonly number[];
   /** 1 is the overall leader. 0 means not classified yet. */
   CarIdxPosition?: readonly number[];
-  /** Seconds. Used for the leader's lap time until one is measured here. */
+  /**
+   * Seconds. Used for the leader's lap time until one is measured here.
+   * Ignored while that last lap is a pace lap or an out lap.
+   */
   CarIdxLastLapTime?: readonly number[];
 }
 
@@ -310,6 +313,10 @@ interface CarClock {
   lastTimeS: number;
   lastCrossS: number | null;
   lapTimes: readonly number[];
+  /** True when the lap in progress started on pit road. */
+  startedOnPit: boolean;
+  /** True when the last completed lap started on pit road. */
+  lastLapOnPit: boolean;
 }
 
 interface RefuelEpisode {
@@ -371,6 +378,12 @@ export interface LapTrackerState {
   readonly fuelMin: { liters: number; timeS: number } | null;
   readonly refuel: RefuelEpisode | null;
   readonly cars: readonly (CarClock | null)[];
+  /**
+   * True once this session has shown `SessionState` below racing. Until the
+   * leader has a measured racing lap, `CarIdxLastLapTime` may still be the
+   * pace lap.
+   */
+  readonly sawNonRacing: boolean;
   /** Null while no checkered flag shows. */
   readonly checkered: CheckeredState | null;
 }
@@ -441,6 +454,7 @@ export function initialTrackerState(
     fuelMin: null,
     refuel: null,
     cars: [],
+    sawNonRacing: false,
     checkered: null,
   };
 }
@@ -666,6 +680,21 @@ function stintSample(laps: readonly StintLap[]): FuelPerLapSample | null {
   return { liters, laps: laps.length, lastSampleLap: last.lap };
 }
 
+function carOnPitRoad(
+  frame: TrackerFrame,
+  options: ResolvedOptions,
+  carIdx: number,
+): boolean {
+  const flagged = frame.CarIdxOnPitRoad?.[carIdx];
+  if (flagged !== undefined) {
+    return flagged;
+  }
+  if (options.playerCarIdx === carIdx) {
+    return pitStatus(frame, options) === true;
+  }
+  return false;
+}
+
 function updateCars(
   cars: readonly (CarClock | null)[],
   frame: TrackerFrame,
@@ -679,6 +708,7 @@ function updateCars(
   return dists.map((dist, carIdx): CarClock | null => {
     const previous = cars[carIdx] ?? null;
     const lapTimes = previous?.lapTimes ?? [];
+    const onPit = carOnPitRoad(frame, options, carIdx);
     if (!validLapDist(dist)) {
       return previous === null
         ? null
@@ -689,6 +719,8 @@ function updateCars(
       lastTimeS: time,
       lastCrossS: null,
       lapTimes,
+      startedOnPit: onPit,
+      lastLapOnPit: previous?.lastLapOnPit ?? false,
     };
     // Below racing, do not carry a lap start. Green can arrive before the
     // line, and the next crossing would otherwise record the whole pace lap.
@@ -706,25 +738,33 @@ function updateCars(
       return fresh;
     }
     if (wrap === 0) {
-      return { ...previous, lastDist: dist, lastTimeS: time };
+      return {
+        ...previous,
+        lastDist: dist,
+        lastTimeS: time,
+        startedOnPit: previous.startedOnPit || onPit,
+      };
     }
     const crossS = lerp(
       previous.lastTimeS,
       time,
       (1 - previous.lastDist) / (dist + 1 - previous.lastDist),
     );
+    const outLap = previous.startedOnPit || onPit;
     return {
       lastDist: dist,
       lastTimeS: time,
       lastCrossS: crossS,
       lapTimes:
-        previous.lastCrossS === null
+        previous.lastCrossS === null || outLap
           ? lapTimes
           : pushWindow(
               lapTimes,
               crossS - previous.lastCrossS,
               options.lapTimeWindow,
             ),
+      startedOnPit: onPit,
+      lastLapOnPit: outLap,
     };
   });
 }
@@ -776,6 +816,7 @@ export function stepTracker(
   let fuelMin = state.fuelMin;
   let refuel = state.refuel;
   let cars = state.cars;
+  let sawNonRacing = state.sawNonRacing;
   let checkered = state.checkered;
   let crossed = false;
 
@@ -840,6 +881,7 @@ export function stepTracker(
       fuelMin = null;
       refuel = null;
       cars = [];
+      sawNonRacing = false;
       checkered = null;
     }
   } else {
@@ -936,6 +978,7 @@ export function stepTracker(
     frame.SessionState < SESSION_STATE.RACING
   ) {
     lap = withReason(lap, "not_racing");
+    sawNonRacing = true;
   }
   if (frame.PlayerTrackSurface === TRACK_SURFACE.OFF_TRACK) {
     lap = withReason(lap, "off_track");
@@ -1002,6 +1045,7 @@ export function stepTracker(
       fuelMin,
       refuel,
       cars: updateCars(cars, frame, options),
+      sawNonRacing,
       checkered,
     },
     events,
@@ -1172,7 +1216,10 @@ export type LapsLeft =
       /** Null when `playerCarIdx` was not given. */
       leaderIsPlayer: boolean | null;
       leaderLapTimeS: number;
-      /** Measured here from line crossings, or the SDK's last lap until then. */
+      /**
+       * Measured here from line crossings, or the SDK's last lap until then.
+       * A pace-lap or out-lap `CarIdxLastLapTime` is not used.
+       */
       leaderLapTimeSource: "measured" | "sdk_last_lap";
       leaderLapFraction: number;
       playerLapTimeS: number;
@@ -1255,13 +1302,25 @@ export function lapsLeft(
   }
 
   const reasons: LapsLeftUnknownReason[] = [];
-  const measured = median(state.cars[leaderCarIdx]?.lapTimes ?? []);
+  const leaderClock = state.cars[leaderCarIdx];
+  const measured = median(leaderClock?.lapTimes ?? []);
   const sdkLast = frame.CarIdxLastLapTime?.[leaderCarIdx];
+  // Before a measured racing lap, LastLapTime can still be the pace lap
+  // (SessionState was below racing) or an out lap (the leader started that
+  // lap on pit road). Using either one stretches the laps-remaining estimate.
+  const sdkLastIsPaceOrOut =
+    measured === null &&
+    (state.sawNonRacing || leaderClock?.lastLapOnPit === true);
   let leaderLapTimeS: number | null = null;
   let leaderLapTimeSource: "measured" | "sdk_last_lap" = "measured";
   if (measured !== null && measured > 0) {
     leaderLapTimeS = measured;
-  } else if (sdkLast !== undefined && Number.isFinite(sdkLast) && sdkLast > 0) {
+  } else if (
+    !sdkLastIsPaceOrOut &&
+    sdkLast !== undefined &&
+    Number.isFinite(sdkLast) &&
+    sdkLast > 0
+  ) {
     leaderLapTimeS = sdkLast;
     leaderLapTimeSource = "sdk_last_lap";
   } else {

@@ -702,6 +702,158 @@ describe("laps left", () => {
       leaderIsPlayer: null,
     });
   });
+
+  it("ignores a pace-lap CarIdxLastLapTime until the leader has a racing lap", () => {
+    // Leader car 1: 150 s pace, then 90 s racing. Player car 0: 60 s racing
+    // laps after the same pace, so the player has a green lap while the
+    // leader still has none measured. CarIdxLastLapTime then still holds
+    // the 150 s pace lap. Using it would stretch the leader's finish.
+    const frames: TrackerFrame[] = [];
+    const push = (
+      sample: number,
+      player: number,
+      leader: number,
+      state: number,
+      leaderLastLap: number,
+    ) => {
+      frames.push({
+        SessionTime: sample / HZ,
+        Lap: 2,
+        LapDistPct: player,
+        FuelLevel: 40 - sample / HZ / 30,
+        SessionState: state,
+        SessionFlags: GREEN_FLAGS,
+        SessionLapsRemainEx: 32767,
+        SessionTimeRemain: 3600 - sample / HZ,
+        OnPitRoad: false,
+        CarIdxLapDistPct: [player, leader],
+        CarIdxPosition: [2, 1],
+        CarIdxLastLapTime: [-1, leaderLastLap],
+        CarIdxOnPitRoad: [false, false],
+      });
+    };
+    push(0, 0.98, 0.98, 3, -1);
+    push(1, 0.99, 0.99, 3, -1);
+    const paceSamples = 150 * HZ;
+    for (let sample = 0; sample < paceSamples; sample += 1) {
+      const frac = sample / paceSamples;
+      push(sample + 2, frac, frac, 3, -1);
+    }
+    // Green at the line: iRacing writes the pace lap into LastLapTime.
+    push(paceSamples + 2, 0, 0, SDK_STATE_RACING, 150);
+    const playerLap = 60 * HZ;
+    const leaderLap = 90 * HZ;
+    const afterPlayerLap = paceSamples + 2 + playerLap;
+    for (let sample = 1; sample <= playerLap; sample += 1) {
+      push(
+        paceSamples + 2 + sample,
+        (sample % playerLap) / playerLap,
+        sample / leaderLap,
+        SDK_STATE_RACING,
+        150,
+      );
+    }
+    const mid = trackLaps(frames, { playerCarIdx: PLAYER });
+    const midFrame = frames[frames.length - 1] as TrackerFrame;
+    expect(midFrame.SessionTime).toBeCloseTo(afterPlayerLap / HZ, 9);
+    expect(playerLapTimeS(mid.state)).toBeCloseTo(60, 9);
+    expect(mid.state.cars[1]?.lapTimes).toEqual([]);
+    expect(lapsLeft(mid.state, midFrame)).toEqual({
+      status: "unknown",
+      reasons: ["unknown_leader_lap_time"],
+    });
+
+    // First racing lap done: LastLapTime is 90 s, and the leader clock
+    // records that lap. The estimate uses the measured time.
+    for (let sample = playerLap + 1; sample <= leaderLap; sample += 1) {
+      push(
+        paceSamples + 2 + sample,
+        (sample % playerLap) / playerLap,
+        (sample % leaderLap) / leaderLap,
+        SDK_STATE_RACING,
+        sample < leaderLap ? 150 : 90,
+      );
+    }
+    const raced = trackLaps(frames, { playerCarIdx: PLAYER });
+    const racedFrame = frames[frames.length - 1] as TrackerFrame;
+    expect(raced.state.cars[1]?.lapTimes).toEqual([expect.closeTo(90, 9)]);
+    expect(lapsLeft(raced.state, racedFrame)).toMatchObject({
+      status: "ok",
+      kind: "timed",
+      leaderLapTimeS: expect.closeTo(90, 9),
+      leaderLapTimeSource: "measured",
+    });
+  });
+
+  it("ignores an out-lap CarIdxLastLapTime until the leader has a racing lap", () => {
+    // No pace: SessionState is racing from the start. Leader car 1 leaves
+    // pit road and takes 120 s to reach the line. Player car 0 is already
+    // on 60 s laps. After the out lap, LastLapTime is 120 s and the leader
+    // still has no measured racing lap.
+    const frames: TrackerFrame[] = [];
+    const push = (
+      sample: number,
+      player: number,
+      leader: number,
+      leaderOnPit: boolean,
+      leaderLastLap: number,
+    ) => {
+      frames.push({
+        SessionTime: sample / HZ,
+        Lap: 2,
+        LapDistPct: player,
+        FuelLevel: 40 - sample / HZ / 30,
+        SessionState: SDK_STATE_RACING,
+        SessionFlags: GREEN_FLAGS,
+        SessionLapsRemainEx: 32767,
+        SessionTimeRemain: 3600 - sample / HZ,
+        OnPitRoad: false,
+        CarIdxLapDistPct: [player, leader],
+        CarIdxPosition: [2, 1],
+        CarIdxLastLapTime: [-1, leaderLastLap],
+        CarIdxOnPitRoad: [false, leaderOnPit],
+      });
+    };
+    const outSamples = 120 * HZ;
+    const playerLap = 60 * HZ;
+    // Leader from 0.10 on pit road to the line; player from 0 on 60 s laps.
+    for (let sample = 0; sample <= outSamples; sample += 1) {
+      const leader =
+        sample === outSamples ? 0 : 0.1 + (0.9 * sample) / outSamples;
+      const player = (sample % playerLap) / playerLap;
+      const lastLap = sample < outSamples ? -1 : 120;
+      push(sample, player, leader, sample < outSamples / 2, lastLap);
+    }
+    const afterOut = trackLaps(frames, { playerCarIdx: PLAYER });
+    const outFrame = frames[frames.length - 1] as TrackerFrame;
+    expect(playerLapTimeS(afterOut.state)).toBeCloseTo(60, 9);
+    expect(afterOut.state.cars[1]?.lapTimes).toEqual([]);
+    expect(lapsLeft(afterOut.state, outFrame)).toEqual({
+      status: "unknown",
+      reasons: ["unknown_leader_lap_time"],
+    });
+
+    const raceSamples = 90 * HZ;
+    for (let sample = 1; sample <= raceSamples; sample += 1) {
+      const t = outSamples + sample;
+      push(
+        t,
+        (t % playerLap) / playerLap,
+        sample === raceSamples ? 0 : sample / raceSamples,
+        false,
+        sample < raceSamples ? 120 : 90,
+      );
+    }
+    const raced = trackLaps(frames, { playerCarIdx: PLAYER });
+    const racedFrame = frames[frames.length - 1] as TrackerFrame;
+    expect(raced.state.cars[1]?.lapTimes).toEqual([expect.closeTo(90, 9)]);
+    expect(lapsLeft(raced.state, racedFrame)).toMatchObject({
+      status: "ok",
+      kind: "timed",
+      leaderLapTimeS: expect.closeTo(90, 9),
+      leaderLapTimeSource: "measured",
+    });
+  });
 });
 
 describe("breaks, unknowns and housekeeping", () => {
@@ -1435,9 +1587,11 @@ describe("pace lap", () => {
   });
 
   it("does not record a pace lap when green comes before the line or on it", () => {
-    // Leader is car 1. 150 s pace, then two 90 s racing laps. Green either
-    // turns on at 0.95, before the line, or on the crossing frame itself.
-    // Either way the recorded leader laps must be 90, 90, not the pace lap.
+    // Leader is car 1. Two state-3 samples at 0.98 and 0.99 give the pace
+    // lap a start, so a clock that keeps a crossing from SessionState 3
+    // records 150 s. Then 150 s pace, then two 90 s racing laps. Green
+    // either turns on at 0.95, before the line, or on the crossing frame
+    // itself. Either way the recorded leader laps must be 90, 90.
     const leaderTimes = (greenAt: "before" | "line"): number[] => {
       const frames: TrackerFrame[] = [];
       const push = (sample: number, leader: number, state: number) => {
@@ -1456,18 +1610,20 @@ describe("pace lap", () => {
           CarIdxLastLapTime: [-1, -1],
         });
       };
+      push(0, 0.98, 3);
+      push(1, 0.99, 3);
       const paceSamples = 150 * HZ;
       for (let sample = 0; sample < paceSamples; sample += 1) {
         const leader = sample / paceSamples;
         const greenEarly = greenAt === "before" && leader >= 0.95;
-        push(sample, leader, greenEarly ? SDK_STATE_RACING : 3);
+        push(sample + 2, leader, greenEarly ? SDK_STATE_RACING : 3);
       }
       // Crossing frame: green on the line, or already green.
-      push(paceSamples, 0, SDK_STATE_RACING);
+      push(paceSamples + 2, 0, SDK_STATE_RACING);
       const raceSamples = 90 * HZ;
       for (let sample = 1; sample <= raceSamples * 2; sample += 1) {
         const leader = (sample % raceSamples) / raceSamples;
-        push(paceSamples + sample, leader, SDK_STATE_RACING);
+        push(paceSamples + 2 + sample, leader, SDK_STATE_RACING);
       }
       const { state } = trackLaps(frames, { playerCarIdx: PLAYER });
       return [...(state.cars[1]?.lapTimes ?? [])];
