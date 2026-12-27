@@ -1,5 +1,16 @@
 import { createHash, randomBytes, randomInt } from "node:crypto";
-import { and, asc, desc, eq, gt, isNotNull, isNull, lt, or } from "drizzle-orm";
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  gt,
+  isNotNull,
+  isNull,
+  lt,
+  max,
+  or,
+} from "drizzle-orm";
 import type { AppDatabase } from "./client.js";
 import {
   incidents,
@@ -233,6 +244,52 @@ export async function createLap(
     throw new Error("failed to create lap");
   }
   return lap;
+}
+
+/**
+ * A lap row from a recording. Writing the same lap twice keeps the first
+ * row and returns null, so a buffer reopened after a reconnect cannot fail
+ * on a row an earlier connection already wrote (EVA-64).
+ */
+export async function recordLapOnce(
+  db: AppDatabase,
+  input: {
+    ownerUserId: string;
+    sessionId: string;
+    lapNumber: number;
+    lapTimeSeconds: number;
+    fuelUsedLiters: number | null;
+  },
+) {
+  const session = await getSessionForOwner(
+    db,
+    input.ownerUserId,
+    input.sessionId,
+  );
+  if (session === null) {
+    throw new Error("session not found");
+  }
+  const [lap] = await db
+    .insert(laps)
+    .values(input)
+    .onConflictDoNothing({ target: [laps.sessionId, laps.lapNumber] })
+    .returning();
+  return lap ?? null;
+}
+
+/** The highest lap row a session has, or null when it has none. */
+export async function lastLapNumberForOwner(
+  db: AppDatabase,
+  ownerUserId: string,
+  sessionId: string,
+): Promise<number | null> {
+  const [row] = await db
+    .select({ last: max(laps.lapNumber) })
+    .from(laps)
+    .where(
+      and(eq(laps.ownerUserId, ownerUserId), eq(laps.sessionId, sessionId)),
+    );
+  return row?.last ?? null;
 }
 
 export async function createStint(

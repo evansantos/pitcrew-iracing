@@ -6,13 +6,14 @@ import type { AppDatabase } from "./db/client.js";
 import {
   attachIracingSession,
   clearRecording,
-  createLap,
   createSession,
   endOwnedSession,
   findOwnedSessionByIracingKey,
   getSessionForOwner,
+  lastLapNumberForOwner,
   listExpiredRecordings,
   markRecording,
+  recordLapOnce,
 } from "./db/records.js";
 import type { IngestedMessage } from "./ingest.js";
 import type { ObjectStore } from "./object-store.js";
@@ -229,60 +230,106 @@ function parseLapCounts(encoded: string): Map<number, number> | null {
 }
 
 /**
- * The highest lap already in a recording's chunks, so a reopened buffer only
- * writes a lap row when `Lap` moves past it (EVA-64). Null for a recording
- * with no lap frames yet. 0 when a chunk has no index, which keeps the old
- * rule: the first lap frame with a lap time writes a row.
+ * The laps a recording's chunks hold frames of, read from the chunk lap index,
+ * so a reopened buffer knows which completed laps it can write a row for
+ * (EVA-64). `unknown` is true when a chunk has no index: that chunk may hold
+ * any lap, so the buffer falls back to the old rule for laps it has not seen.
  */
-function recordedLastLap(
+function recordedLaps(
   prefix: string,
   keys: readonly string[],
-): number | null {
-  const chunks = keys.filter((key) => key.startsWith(`${prefix}chunks/`));
+): { laps: Set<number>; unknown: boolean } {
   const index = readChunkLapIndex(prefix, keys);
-  let last: number | null = null;
-  for (const key of chunks) {
+  const laps = new Set<number>();
+  let unknown = false;
+  for (const key of keys) {
+    if (!key.startsWith(`${prefix}chunks/`)) {
+      continue;
+    }
     const counts = index.get(chunkName(key));
     if (counts === undefined) {
-      return 0;
+      unknown = true;
+      continue;
     }
     for (const lap of counts.keys()) {
-      last = Math.max(last ?? lap, lap);
+      laps.add(lap);
     }
   }
-  return last;
+  return { laps, unknown };
+}
+
+/** What a recording knows when it decides whether a frame completes a lap. */
+export interface LapRowState {
+  /** The highest `Lap` in the recording's frames. Null before the first. */
+  highestLap: number | null;
+  /** The highest lap row the recording has written. Null before the first. */
+  lastRowLap: number | null;
+  /** Every `Lap` the recording holds frames of. */
+  recordedLaps: ReadonlySet<number>;
+  /**
+   * A chunk has no lap index, so it may hold frames of any lap. A lap the
+   * recording has not seen then counts as recorded, which is the old rule.
+   */
+  lapsUnknown: boolean;
+}
+
+export function emptyLapRowState(): LapRowState {
+  return {
+    highestLap: null,
+    lastRowLap: null,
+    recordedLaps: new Set(),
+    lapsUnknown: false,
+  };
 }
 
 /**
- * The lap row a frame completes, and the lap the recording is now on.
+ * The lap row a frame completes, and what the recording knows after it.
  *
- * Row N carries `LapLastLapTime` from the frame whose `Lap` turned N, so it
- * belongs to the lap whose frames carry N-1. A row is written only when `Lap`
- * moves past a lap this recording already holds frames of. A recording that
- * starts mid-session takes its first `Lap` as the starting point and writes
- * no row for the lap before it, which has no frames (EVA-64).
+ * Row N carries `LapLastLapTime` from a frame whose `Lap` is N, so it belongs
+ * to the lap whose frames carry N-1. Row N is written only when all of these
+ * hold (EVA-64):
+ * - the frame is on the newest lap, not a late frame of an earlier one;
+ * - its lap time is in (above zero). Until then the row waits, and a later
+ *   frame of the same lap tries again, also after a flush and a reopen;
+ * - N is past the last row written, so a reopen never writes a row twice;
+ * - the recording holds frames of lap N-1. A recording that starts
+ *   mid-session, or comes back after missing a whole lap, writes no row for
+ *   a lap it has no frames of.
  */
 export function nextLapRow(
-  lastLap: number | null,
+  state: LapRowState,
   payload: RawLap,
 ): {
-  lastLap: number | null;
+  state: LapRowState;
   row: { lapNumber: number; lapTimeSeconds: number } | null;
 } {
   const lap = payload.Lap;
-  if (typeof lap !== "number") {
-    return { lastLap, row: null };
+  if (typeof lap !== "number" || !Number.isSafeInteger(lap) || lap < 0) {
+    return { state, row: null };
   }
-  if (lastLap === null) {
-    return { lastLap: lap, row: null };
-  }
+  const previousHighest = state.highestLap;
+  const next: LapRowState = {
+    ...state,
+    highestLap: Math.max(previousHighest ?? lap, lap),
+    recordedLaps: state.recordedLaps.has(lap)
+      ? state.recordedLaps
+      : new Set([...state.recordedLaps, lap]),
+  };
   const lapTime = payload.LapLastLapTime;
-  // A lap time of zero or less is not in yet, so a later frame of the same
-  // lap tries again.
-  if (lap <= lastLap || lap <= 0 || lapTime === undefined || lapTime <= 0) {
-    return { lastLap, row: null };
+  if (
+    (previousHighest !== null && lap < previousHighest) ||
+    lap <= 0 ||
+    lapTime === undefined ||
+    lapTime <= 0 ||
+    (state.lastRowLap !== null && lap <= state.lastRowLap) ||
+    !(state.lapsUnknown || state.recordedLaps.has(lap - 1))
+  ) {
+    return { state: next, row: null };
   }
-  return { lastLap: lap, row: { lapNumber: lap, lapTimeSeconds: lapTime } };
+  return {
+    state: { ...next, lastRowLap: lap },
+    row: { lapNumber: lap, lapTimeSeconds: lapTime },
+  };
 }
 
 export function redactForViewer(message: unknown): unknown {
@@ -520,7 +567,17 @@ export class SessionRecorder {
     buffer.index = nextChunkIndex(
       existing.filter((key) => key.startsWith(`${prefix}chunks/`)),
     );
-    buffer.lastLap = recordedLastLap(prefix, existing);
+    const recorded = recordedLaps(prefix, existing);
+    let highestLap: number | null = null;
+    for (const lap of recorded.laps) {
+      highestLap = Math.max(highestLap ?? lap, lap);
+    }
+    buffer.laps = {
+      highestLap,
+      lastRowLap: await lastLapNumberForOwner(this.db, ownerUserId, sessionId),
+      recordedLaps: recorded.laps,
+      lapsUnknown: recorded.unknown,
+    };
     buffer.ownerUserId = ownerUserId;
     this.buffers.set(sessionId, buffer);
     return buffer;
@@ -647,12 +704,12 @@ export class SessionRecorder {
     if (buffer === undefined) {
       return;
     }
-    const next = nextLapRow(buffer.lastLap, payload);
-    buffer.lastLap = next.lastLap;
+    const next = nextLapRow(buffer.laps, payload);
+    buffer.laps = next.state;
     if (next.row === null) {
       return;
     }
-    await createLap(this.db, {
+    await recordLapOnce(this.db, {
       ownerUserId,
       sessionId: recordingId,
       lapNumber: next.row.lapNumber,
@@ -1055,14 +1112,14 @@ interface ChunkBuffer {
   lines: string[];
   bytes: number;
   index: number;
-  /** The highest `Lap` this recording has frames of. Null before the first. */
-  lastLap: number | null;
+  /** What decides the next lap row (EVA-64). */
+  laps: LapRowState;
   ownerUserId?: string;
   capped?: boolean;
 }
 
 function emptyBuffer(): ChunkBuffer {
-  return { lines: [], bytes: 0, index: 0, lastLap: null };
+  return { lines: [], bytes: 0, index: 0, laps: emptyLapRowState() };
 }
 
 function pushLine(buffer: ChunkBuffer, line: string): void {
