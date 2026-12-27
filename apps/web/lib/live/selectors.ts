@@ -17,7 +17,7 @@ export const selectEndReason = (s: LiveState) => s.endReason;
  * comes when the relay connects, before the first frame.
  */
 export const selectHasData = (s: LiveState) =>
-  s.snapshot !== null || s.strategy !== null;
+  s.snapshot !== null;
 
 export const selectSpeedMps = (s: LiveState) =>
   s.snapshot?.player.speedMps ?? null;
