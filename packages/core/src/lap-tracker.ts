@@ -615,21 +615,33 @@ function leaderTookFlag(
   if (leaderCrossedRecently(cars, frame, leader)) {
     return true;
   }
-  const seen = cars[leader]?.lastDist;
+  const clock = cars[leader];
   const dist = frame.CarIdxLapDistPct[leader];
-  return (
-    (seen === null || seen === undefined) &&
+  // A crossing we saw, even if the flag bit is later than the grace: the
+  // leader is still on the lap that started at that crossing.
+  if (
+    clock?.lastCrossS !== null &&
+    clock?.lastCrossS !== undefined &&
     dist !== undefined &&
     validLapDist(dist) &&
     dist < 0.5
-  );
+  ) {
+    return true;
+  }
+  // Tracking started with the flag already showing. We never saw this car,
+  // so the flag itself is the finish. A slot that went to -1 is not that
+  // case: lastDist is cleared, but the car was seen.
+  return clock === null || clock === undefined;
 }
 
 /**
  * The flag starts at the leader's finish. The player has taken it once they
  * cross the line after the leader has taken it. A crossing in the same frame
  * the leader takes it, by a car that does not lead, is not counted, so one
- * more lap is planned than may be needed, never one less. A flag bit that
+ * more lap is planned than may be needed, never one less. The same extra lap
+ * is planned when the car crosses after the leader finishes and before a
+ * late flag bit: that matches the earlier tracker, and a capture has not
+ * shown which side of the bit the crossing fell on (EVA-63). A flag bit that
  * shows before the leader crosses does not finish a car that crosses in
  * that window. Cool-down means the session is over.
  */
@@ -650,9 +662,14 @@ function nextCheckered(
     previous?.leaderTaken === true ||
     leaderTookFlag(cars, frame, options, crossed);
   const leads = playerLeads(frame, options);
+  const player = options.playerCarIdx;
+  const playerCrossedRecently =
+    player !== null && leaderCrossedRecently(cars, frame, player);
+  // Leading counts only when this car crossed. Inheriting P1 after the
+  // leader finishes does not end the player's race.
   const finished =
     previous?.finished === true ||
-    (leads && leaderTaken) ||
+    (leads && leaderTaken && (crossed || playerCrossedRecently)) ||
     (previous?.leaderTaken === true && crossed);
   return { finished, leaderTaken };
 }

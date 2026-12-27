@@ -1290,17 +1290,23 @@ describe("checkered flag (EVA-67)", () => {
       FuelLevel: 20,
       SessionNum: 2,
       SessionState: SDK_STATE_RACING,
-      SessionFlags: GREEN_FLAGS | SDK_CHECKERED,
+      SessionFlags: GREEN_FLAGS,
       SessionLapsRemainEx: 5,
       OnPitRoad: false,
       CarIdxLapDistPct: [player, leader],
       CarIdxPosition: [2, 1],
       ...extra,
     });
+    const flag = { SessionFlags: GREEN_FLAGS | SDK_CHECKERED };
     // 0.95 then -1 is not in the world. The clock rejects it, and so must
     // the flag: the player's later crossing does not finish them.
     const invalid = trackLaps(
-      [at(0, 0.9, 0.95), at(0.5, 0.95, -1), at(1, 0.02, 0.96)],
+      [
+        at(0, 0.88, 0.93),
+        at(0.5, 0.9, 0.95, flag),
+        at(1, 0.95, -1, flag),
+        at(1.5, 0.02, 0.96, flag),
+      ],
       { playerCarIdx: PLAYER },
     );
     expect(invalid.state.checkered).toEqual({
@@ -1310,7 +1316,12 @@ describe("checkered flag (EVA-67)", () => {
 
     // 0.95 to 0.40 looks like a wrap to wrapChange, but the step is too big.
     const jumped = trackLaps(
-      [at(0, 0.9, 0.95), at(0.5, 0.95, 0.4), at(1, 0.02, 0.42)],
+      [
+        at(0, 0.88, 0.93),
+        at(0.5, 0.9, 0.95, flag),
+        at(1, 0.95, 0.4, flag),
+        at(1.5, 0.02, 0.42, flag),
+      ],
       { playerCarIdx: PLAYER },
     );
     expect(jumped.state.checkered).toEqual({
@@ -1401,6 +1412,170 @@ describe("checkered flag (EVA-67)", () => {
       { playerCarIdx: PLAYER },
     );
     expect(state.checkered).toEqual({ finished: false, leaderTaken: true });
+  });
+
+  it("a leader that vanishes and reappears past the line has not taken the flag", () => {
+    const at = (
+      timeS: number,
+      player: number,
+      leader: number,
+      flag: boolean,
+    ): TrackerFrame => ({
+      SessionTime: timeS,
+      Lap: 9,
+      LapDistPct: player,
+      FuelLevel: 20,
+      SessionState: SDK_STATE_RACING,
+      SessionFlags: flag ? GREEN_FLAGS | SDK_CHECKERED : GREEN_FLAGS,
+      SessionLapsRemainEx: 5,
+      OnPitRoad: false,
+      CarIdxLapDistPct: [player, leader],
+      CarIdxPosition: [2, 1],
+    });
+    const { state } = trackLaps(
+      [
+        at(0, 0.9, 0.95, false),
+        at(0.5, 0.92, 0.95, true),
+        at(1, 0.94, -1, true),
+        at(1.5, 0.96, 0.2, true),
+      ],
+      { playerCarIdx: PLAYER },
+    );
+    expect(state.checkered).toEqual({ finished: false, leaderTaken: false });
+  });
+
+  it("a flag more than 5 s after the leader crosses still finishes the player", () => {
+    const at = (
+      timeS: number,
+      player: number,
+      leader: number,
+      flag: boolean,
+    ): TrackerFrame => ({
+      SessionTime: timeS,
+      Lap: player < 0.5 && timeS > 8 ? 10 : 9,
+      LapDistPct: player,
+      FuelLevel: 20,
+      SessionState: SDK_STATE_RACING,
+      SessionFlags: flag ? GREEN_FLAGS | SDK_CHECKERED : GREEN_FLAGS,
+      SessionLapsRemainEx: 5,
+      OnPitRoad: false,
+      CarIdxLapDistPct: [player, leader],
+      CarIdxPosition: [2, 1],
+    });
+    const frames = [
+      at(0, 0.9, 0.96, false),
+      at(0.5, 0.94, 0.99, false),
+      at(1, 0.96, 0.02, false),
+    ];
+    for (let timeS = 1.5; timeS < 8; timeS += 0.5) {
+      frames.push(at(timeS, 0.965, 0.02 + (timeS - 1) * 0.01, false));
+    }
+    frames.push(
+      at(8, 0.97, 0.1, true),
+      at(8.5, 0.99, 0.12, true),
+      at(9, 0.02, 0.14, true),
+    );
+    const { state } = trackLaps(frames, { playerCarIdx: PLAYER });
+    expect(state.checkered).toEqual({ finished: true, leaderTaken: true });
+    expect(
+      lapsLeft(state, frames[frames.length - 1] as TrackerFrame),
+    ).toMatchObject({ kind: "checkered", lapsRemaining: 0, finished: true });
+  });
+
+  it("tracking that starts after the flag counts it even with the leader past halfway", () => {
+    const at = (
+      timeS: number,
+      player: number,
+      leader: number,
+    ): TrackerFrame => ({
+      SessionTime: timeS,
+      Lap: player < 0.5 && timeS > 0 ? 10 : 9,
+      LapDistPct: player,
+      FuelLevel: 20,
+      SessionState: SDK_STATE_RACING,
+      SessionFlags: GREEN_FLAGS | SDK_CHECKERED,
+      SessionLapsRemainEx: 0,
+      OnPitRoad: false,
+      CarIdxLapDistPct: [player, leader],
+      CarIdxPosition: [2, 1],
+    });
+    const frames = [at(0, 0.96, 0.6), at(0.5, 0.99, 0.62), at(1, 0.02, 0.64)];
+    const { state } = trackLaps(frames, { playerCarIdx: PLAYER });
+    expect(state.checkered).toEqual({ finished: true, leaderTaken: true });
+    expect(lapsLeft(state, frames[2] as TrackerFrame)).toMatchObject({
+      lapsRemaining: 0,
+      finished: true,
+    });
+  });
+
+  it("becoming P1 without crossing does not finish the player", () => {
+    const at = (
+      timeS: number,
+      player: number,
+      leader: number,
+      position: readonly number[],
+      flag: boolean,
+    ): TrackerFrame => ({
+      SessionTime: timeS,
+      Lap: 9,
+      LapDistPct: player,
+      FuelLevel: 20,
+      SessionState: SDK_STATE_RACING,
+      SessionFlags: flag ? GREEN_FLAGS | SDK_CHECKERED : GREEN_FLAGS,
+      SessionLapsRemainEx: 1,
+      OnPitRoad: false,
+      CarIdxLapDistPct: [player, leader],
+      CarIdxPosition: position,
+    });
+    const { state } = trackLaps(
+      [
+        at(0, 0.8, 0.96, [2, 1], false),
+        at(0.5, 0.82, 0.99, [2, 1], false),
+        at(1, 0.84, 0.02, [2, 1], true),
+        at(1.5, 0.86, 0.04, [1, 2], true),
+      ],
+      { playerCarIdx: PLAYER },
+    );
+    expect(state.checkered).toEqual({ finished: false, leaderTaken: true });
+    expect(lapsLeft(state, at(1.5, 0.86, 0.04, [1, 2], true))).toMatchObject({
+      lapsRemaining: 1,
+      finished: false,
+    });
+  });
+
+  it("a crossing between the leader's finish and a late flag is planned one more lap", () => {
+    // Deliberate: the same extra lap as the tracker before EVA-73. The
+    // crossing is not counted as the finish, so one more lap is planned.
+    const at = (
+      timeS: number,
+      player: number,
+      leader: number,
+      flag: boolean,
+    ): TrackerFrame => ({
+      SessionTime: timeS,
+      Lap: player < 0.5 && timeS > 1 ? 10 : 9,
+      LapDistPct: player,
+      FuelLevel: 20,
+      SessionState: SDK_STATE_RACING,
+      SessionFlags: flag ? GREEN_FLAGS | SDK_CHECKERED : GREEN_FLAGS,
+      SessionLapsRemainEx: 1,
+      OnPitRoad: false,
+      CarIdxLapDistPct: [player, leader],
+      CarIdxPosition: [2, 1],
+    });
+    const frames = [
+      at(0, 0.96, 0.97, false),
+      at(0.5, 0.99, 0.99, false),
+      at(1, 0.02, 0.02, false),
+      at(1.5, 0.1, 0.08, true),
+    ];
+    const { state } = trackLaps(frames, { playerCarIdx: PLAYER });
+    expect(state.checkered).toEqual({ finished: false, leaderTaken: true });
+    expect(lapsLeft(state, frames[3] as TrackerFrame)).toMatchObject({
+      kind: "checkered",
+      lapsRemaining: 1,
+      finished: false,
+    });
   });
 });
 
