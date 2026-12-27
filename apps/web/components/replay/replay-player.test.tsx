@@ -239,6 +239,48 @@ describe("ReplayPlayer", () => {
     expect(screen.queryByText(en.replay.truncated)).toBeNull();
   });
 
+  it("gives truncation as the reason a cut-short comparison lap can't be compared", async () => {
+    // EVA-81: a truncated read ends partway through lap 4, so core finds no
+    // end line. Only the truncation is given, not "the recording ends".
+    const four = lapLoad(4, [30, 29.5, 30], 300);
+    const loads: Record<number, LoadedLap> = {
+      3: lapLoad(3, [30, 30, 30]),
+      4: {
+        ...four,
+        frames: four.frames.slice(0, 200),
+        after: [],
+        truncated: true,
+      },
+    };
+    renderPlayer({
+      loadLap: async (lap) => {
+        const load = loads[lap];
+        if (load === undefined) {
+          throw new Error(`no lap ${lap}`);
+        }
+        return load;
+      },
+    });
+    await screen.findByRole("slider");
+    fireEvent.change(screen.getByRole("combobox", { name: "Compare with" }), {
+      target: { value: "4" },
+    });
+    expect(
+      await screen.findByText(
+        "Lap 4 is very long, so only its first part is shown for comparison.",
+      ),
+    ).toBeTruthy();
+    expect(
+      screen.getByText(
+        "Lap 4 can't be compared: it's too long to load in full.",
+      ),
+    ).toBeTruthy();
+    expect(
+      screen.queryByText(new RegExp(en.replay.analysisReason.no_end_crossing)),
+    ).toBeNull();
+    expect(screen.queryByRole("table")).toBeNull();
+  });
+
   it("overlays a comparison lap's speed on the speed chart", async () => {
     const { loadLap } = renderPlayer();
     await screen.findByRole("slider");

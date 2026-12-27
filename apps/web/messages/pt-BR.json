@@ -244,12 +244,13 @@
       "no_end_crossing": "a gravação termina antes da linha de chegada",
       "time_gap": "a gravação tem uma falha nela",
       "position_jump": "o carro saltou de posição, como num reboque ou reset",
-      "invalid_sample": "um dos quadros dela está fora do intervalo",
+      "invalid_sample": "há quadros fora do intervalo no meio dela",
       "too_few_samples": "poucos quadros foram gravados",
       "no_samples": "ela não tem quadros gravados",
       "single_sample": "ela tem só um quadro gravado",
       "no_complete_lap": "nenhuma volta completa foi encontrada nos quadros",
-      "invalid_input": "alguns quadros estão fora do intervalo"
+      "invalid_input": "quadros demais dela estão fora do intervalo",
+      "truncated": "ela é longa demais para carregar inteira"
     }
   }
 }

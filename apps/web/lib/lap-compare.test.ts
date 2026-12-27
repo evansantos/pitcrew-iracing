@@ -46,6 +46,24 @@ describe("analyzeLoadedLap", () => {
     });
   });
 
+  it("says the lap was cut short, not that the recording ended (EVA-81)", () => {
+    // A truncated read stops partway through the lap, so core sees no end
+    // line. The reason is the truncation, not the end of the recording.
+    const cut = { ...LAP_3, frames: LAP_3.frames.slice(0, 200), after: [] };
+    expect(analyzeLoadedLap({ ...cut, truncated: true }, 3)).toEqual({
+      status: "unavailable",
+      reason: "truncated",
+    });
+    expect(analyzeLoadedLap({ ...cut, truncated: false }, 3)).toEqual({
+      status: "unavailable",
+      reason: "no_end_crossing",
+    });
+    // Truncation never hides a reason it did not cause.
+    expect(
+      analyzeLoadedLap({ ...cut, before: [], truncated: true }, 3),
+    ).toEqual({ status: "unavailable", reason: "no_start_crossing" });
+  });
+
   it("says why when there is too little to split", () => {
     expect(analyzeLoadedLap({ before: [], frames: [], after: [] }, 3)).toEqual({
       status: "unavailable",
@@ -77,9 +95,34 @@ describe("analyzeLoadedLap with a bad frame", () => {
     expect(lap.lapTimeS).toBeCloseTo(90, 9);
   });
 
-  it("says a bad frame broke the lap when it falls inside it", () => {
+  it("keeps the lap across one bad frame inside it (EVA-81)", () => {
+    // Frames are 0.25 s apart, so one bad frame leaves a 0.5 s hole, inside
+    // core's 1 s limit. Core skips it and the lap time is unchanged.
     const frames = LAP_3.frames.map((frame, index) =>
       index === 100 ? { ...frame, LapDistPct: -1 } : frame,
+    );
+    const lap = okLap(analyzeLoadedLap({ ...LAP_3, frames }, 3));
+    expect(lap.lapTimeS).toBeCloseTo(90, 9);
+  });
+
+  it("keeps the lap when the bad frame sits on its start line (EVA-81)", () => {
+    // The lap's first frame is on the line. Without it, the crossing is
+    // interpolated between the lap before's last frame and the lap's second
+    // frame, both at the same pace, so it still lands at 109 s.
+    const frames = LAP_3.frames.map((frame, index) =>
+      index === 0 ? { ...frame, Speed: Number.NaN } : frame,
+    );
+    const lap = okLap(analyzeLoadedLap({ ...LAP_3, frames }, 3));
+    expect(lap.startSessionTimeS).toBeCloseTo(109, 9);
+    expect(lap.lapTimeS).toBeCloseTo(90, 9);
+  });
+
+  it("says bad frames broke the lap when they leave a long hole", () => {
+    // Six bad frames in a row: the good frames either side are 1.75 s
+    // apart, over core's 1 s limit. EVA-81 changed this test from one bad
+    // frame, which now bridges.
+    const frames = LAP_3.frames.map((frame, index) =>
+      index >= 100 && index <= 105 ? { ...frame, LapDistPct: -1 } : frame,
     );
     expect(analyzeLoadedLap({ ...LAP_3, frames }, 3)).toEqual({
       status: "unavailable",
