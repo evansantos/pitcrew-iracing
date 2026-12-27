@@ -36,7 +36,11 @@ export default class EvidenceReporter implements Reporter {
       features,
       this.proofs.map((test) => ({
         tags: tagsOf(test),
-        location: `${relative(REPO_ROOT, test.location.file)}:${test.location.line}`,
+        // After the root, the project and the file come the titles.
+        name: [
+          relative(REPO_ROOT, test.location.file),
+          ...test.titlePath().slice(3),
+        ].join(" › "),
         status: this.results.get(test)?.status ?? null,
       })),
       process.env.CI !== undefined,

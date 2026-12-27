@@ -13,7 +13,7 @@ const gap: Feature = {
 };
 
 function run(id: string, extra: Partial<ProofRun> = {}): ProofRun {
-  return { tags: [id], location: `${id}.ts:1`, status: "passed", ...extra };
+  return { tags: [id], name: `${id}.ts › works`, status: "passed", ...extra };
 }
 
 describe("findProblems", () => {
@@ -31,9 +31,18 @@ describe("findProblems", () => {
   );
 
   it("refuses two proofs with one ID, even when both pass", () => {
-    const runs = [run("fuel"), run("fuel", { location: "other.ts:9" })];
+    const runs = [run("fuel"), run("fuel", { name: "other.ts › works" })];
     expect(findProblems([proven], runs, true)).toEqual([
-      "`fuel` has two proofs, fuel.ts:1 and other.ts:9. Give each its own row.",
+      "`fuel` has two proofs, fuel.ts › works and other.ts › works. Give each its own row.",
+    ]);
+  });
+
+  it("refuses cases made in one loop that share an ID", () => {
+    const runs = ["metric", "imperial"].map((units) =>
+      run("fuel", { name: `fuel.ts › shows ${units}` }),
+    );
+    expect(findProblems([proven], runs, true)).toEqual([
+      "`fuel` has two proofs, fuel.ts › shows metric and fuel.ts › shows imperial. Give each its own row.",
     ]);
   });
 
@@ -62,7 +71,7 @@ describe("findProblems", () => {
   it("refuses a proof without exactly one tag", () => {
     for (const tags of [[], ["fuel", "slow"]]) {
       expect(findProblems([], [run("fuel", { tags })], false)).toEqual([
-        "fuel.ts:1 needs exactly one tag, its feature ID.",
+        "fuel.ts › works needs exactly one tag, its feature ID.",
       ]);
     }
   });

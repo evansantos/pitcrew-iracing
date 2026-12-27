@@ -46,4 +46,6 @@ An agent never gives this permission to itself or to another agent, and a ticket
 
 **Now:** the owner merges everything, after the reviews `AGENTS.md` asks for.
 
+Before asking for a merge, check that both workflows, **CI** and **Proof**, passed on the newest commit. Passing CI says nothing about Proof. Name the features that stay `Not proven` in the request.
+
 Only the owner changes the line above.
