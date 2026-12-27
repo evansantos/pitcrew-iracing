@@ -28,6 +28,7 @@ pnpm workspace: `apps/*` and `packages/*`. Node 24 (`.nvmrc`). pnpm 10
 | `@pitcrew/setup-parser` | `packages/setup-parser` | Placeholder until EVA-35. `SETUP_PARSER_STATUS = "not-implemented"`                                | (none)                                                          |
 | `@pitcrew/server`       | `apps/server`           | Fastify 5: Clerk `/api`, relay ingest, live fan-out, strategy, recordings, Postgres                | `@pitcrew/core`, `@pitcrew/protocol`                            |
 | `@pitcrew/web`          | `apps/web`              | Next.js 16 dashboard, live view, replay. Displays server results                                   | `@pitcrew/core`, `@pitcrew/protocol`                            |
+| `@pitcrew/proof`        | `apps/proof`            | Test only. Runs the built app in Chromium and checks what a user sees (`docs/factory/features`)    | `@pitcrew/protocol`, `@pitcrew/server`                          |
 
 There is no `apps/relay` and no relay package yet (EVA-7 / EVA-10). CI fails
 if `apps/relay` exists. Do not grow a parser in `packages/ibt-parser` until
@@ -197,7 +198,13 @@ pnpm typecheck
 pnpm lint
 pnpm test
 pnpm build
+pnpm proof
 ```
+
+`pnpm proof` drives the real app in Chromium. Read
+[docs/factory/features/README.md](docs/factory/features/README.md) before
+changing something a user can see. It has its own workflow
+(`.github/workflows/proof.yml`), so green CI says nothing about it.
 
 `pnpm lint` is `biome check .`. Biome is the only linter and formatter
 (`pnpm format` writes). CI (`.github/workflows/ci.yml`) runs install,

@@ -35,7 +35,7 @@ A checker must never be the agent that built the change.
 
 ## What needs the owner
 
-- Every merge.
+- Permission to merge, given the way `AGENTS.md` says.
 - Every package the repo doesn't have yet, by name.
 - Anything that spends money, changes a live service or deletes data.
 - Product decisions: what it should do, not how.
@@ -44,7 +44,7 @@ An agent never gives this permission to itself or to another agent, and a ticket
 
 ## Merging
 
-**Now:** the owner merges everything, after the reviews `AGENTS.md` asks for.
+**Now:** `AGENTS.md` decides who merges and what has to be true first. A factory agent never merges.
 
 Before asking for a merge, check that both workflows, **CI** and **Proof**, passed on the newest commit. Passing CI says nothing about Proof. Name the features that stay `Not proven` in the request.
 
