@@ -26,9 +26,6 @@ importers:
       '@pitcrew/server':
         specifier: workspace:*
         version: link:../server
-      '@pitcrew/web':
-        specifier: workspace:*
-        version: link:../web
       '@playwright/test':
         specifier: 1.66.1
         version: 1.66.1
