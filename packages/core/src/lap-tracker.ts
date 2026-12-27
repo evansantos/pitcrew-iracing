@@ -509,23 +509,49 @@ function checkeredShows(frame: TrackerFrame): boolean {
   );
 }
 
+function validLapDist(dist: number): boolean {
+  return Number.isFinite(dist) && dist >= 0 && dist <= 1;
+}
+
+/**
+ * Wrap the car clock accepts: 0 for forward progress on the same lap, 1 for
+ * a line crossing. Null when the sample is out of range, late, backward, or
+ * farther than `maxDistanceStep`.
+ */
+function acceptedWrap(
+  previous: CarClock,
+  dist: number,
+  timeS: number,
+  options: ResolvedOptions,
+): 0 | 1 | null {
+  if (previous.lastDist === null || !validLapDist(dist)) {
+    return null;
+  }
+  const dt = timeS - previous.lastTimeS;
+  if (dt <= 0 || dt > options.maxSampleGapS) {
+    return null;
+  }
+  const wrap = wrapChange(previous.lastDist, dist);
+  const step = dist + wrap - previous.lastDist;
+  if (wrap === -1 || Math.abs(step) > options.maxDistanceStep) {
+    return null;
+  }
+  return wrap === 1 ? 1 : 0;
+}
+
 /** True when this car's lap distance wrapped forward since the last frame. */
 function carCrossed(
   cars: readonly (CarClock | null)[],
   frame: TrackerFrame,
+  options: ResolvedOptions,
   carIdx: number,
 ): boolean {
-  const previous = cars[carIdx]?.lastDist;
+  const previous = cars[carIdx];
   const dist = frame.CarIdxLapDistPct?.[carIdx];
-  if (
-    previous === null ||
-    previous === undefined ||
-    dist === undefined ||
-    !Number.isFinite(dist)
-  ) {
+  if (previous === null || previous === undefined || dist === undefined) {
     return false;
   }
-  return wrapChange(previous, dist) === 1;
+  return acceptedWrap(previous, dist, frame.SessionTime, options) === 1;
 }
 
 function playerLeads(frame: TrackerFrame, options: ResolvedOptions): boolean {
@@ -555,7 +581,7 @@ function leaderTookFlag(
   if (leader < 0 || frame.CarIdxLapDistPct?.[leader] === undefined) {
     return true;
   }
-  return carCrossed(cars, frame, leader);
+  return carCrossed(cars, frame, options, leader);
 }
 
 /**
@@ -612,7 +638,7 @@ function updateCars(
   return dists.map((dist, carIdx): CarClock | null => {
     const previous = cars[carIdx] ?? null;
     const lapTimes = previous?.lapTimes ?? [];
-    if (!(Number.isFinite(dist) && dist >= 0 && dist <= 1)) {
+    if (!validLapDist(dist)) {
       return previous === null
         ? null
         : { ...previous, lastDist: null, lastCrossS: null };
@@ -626,13 +652,8 @@ function updateCars(
     if (previous === null || previous.lastDist === null) {
       return fresh;
     }
-    const dt = time - previous.lastTimeS;
-    if (dt <= 0 || dt > options.maxSampleGapS) {
-      return fresh;
-    }
-    const wrap = wrapChange(previous.lastDist, dist);
-    const step = dist + wrap - previous.lastDist;
-    if (Math.abs(step) > options.maxDistanceStep || wrap === -1) {
+    const wrap = acceptedWrap(previous, dist, time, options);
+    if (wrap === null) {
       return fresh;
     }
     if (wrap === 0) {

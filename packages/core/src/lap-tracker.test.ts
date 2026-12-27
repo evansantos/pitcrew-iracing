@@ -1276,6 +1276,75 @@ describe("checkered flag (EVA-67)", () => {
       finished: false,
     });
   });
+
+  it("an invalid or jumping leader sample is not a crossing", () => {
+    const at = (
+      timeS: number,
+      player: number,
+      leader: number,
+      extra: Partial<TrackerFrame> = {},
+    ): TrackerFrame => ({
+      SessionTime: timeS,
+      Lap: player < 0.5 && timeS > 1 ? 10 : 9,
+      LapDistPct: player,
+      FuelLevel: 20,
+      SessionNum: 2,
+      SessionState: SDK_STATE_RACING,
+      SessionFlags: GREEN_FLAGS | SDK_CHECKERED,
+      SessionLapsRemainEx: 5,
+      OnPitRoad: false,
+      CarIdxLapDistPct: [player, leader],
+      CarIdxPosition: [2, 1],
+      ...extra,
+    });
+    // 0.95 then -1 is not in the world. The clock rejects it, and so must
+    // the flag: the player's later crossing does not finish them.
+    const invalid = trackLaps(
+      [at(0, 0.9, 0.95), at(0.5, 0.95, -1), at(1, 0.02, 0.96)],
+      { playerCarIdx: PLAYER },
+    );
+    expect(invalid.state.checkered).toEqual({
+      finished: false,
+      leaderTaken: false,
+    });
+
+    // 0.95 to 0.40 looks like a wrap to wrapChange, but the step is too big.
+    const jumped = trackLaps(
+      [at(0, 0.9, 0.95), at(0.5, 0.95, 0.4), at(1, 0.02, 0.42)],
+      { playerCarIdx: PLAYER },
+    );
+    expect(jumped.state.checkered).toEqual({
+      finished: false,
+      leaderTaken: false,
+    });
+  });
+
+  it("a missing leader distance still treats the flag as the leader's finish", () => {
+    const frame = (
+      timeS: number,
+      dist: number,
+      extra: Partial<TrackerFrame> = {},
+    ): TrackerFrame => ({
+      SessionTime: timeS,
+      Lap: 9,
+      LapDistPct: dist,
+      FuelLevel: 20,
+      SessionState: SDK_STATE_RACING,
+      SessionFlags: GREEN_FLAGS,
+      SessionLapsRemainEx: 5,
+      OnPitRoad: false,
+      CarIdxPosition: [2, 1],
+      ...extra,
+    });
+    const { state } = trackLaps(
+      [
+        frame(0, 0.9),
+        frame(0.5, 0.92, { SessionFlags: GREEN_FLAGS | SDK_CHECKERED }),
+      ],
+      { playerCarIdx: PLAYER },
+    );
+    expect(state.checkered).toEqual({ finished: false, leaderTaken: true });
+  });
 });
 
 describe("pace lap", () => {
