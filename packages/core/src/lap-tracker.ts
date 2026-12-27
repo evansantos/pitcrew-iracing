@@ -801,6 +801,7 @@ function nextCheckered(
   options: ResolvedOptions,
   cars: readonly (CarClock | null)[],
   crossed: boolean,
+  pitGapReconnect: boolean,
 ): CheckeredState | null {
   if (!checkeredShows(frame)) {
     return null;
@@ -833,9 +834,13 @@ function nextCheckered(
   const lateLeaderFinish =
     previous?.leaderTaken !== true && (playerPastLine || firstSightPastLine);
   const playerCrossed = crossed && playerDistOk;
+  // A stall or pit-road reconnect after a gap is not a finish, even for
+  // P1: lateLeaderFinish and playerCrossedRecently still see the clock
+  // from before the gap. Skipping the leader branch can only add a lap.
   const finished =
     previous?.finished === true ||
-    (leads &&
+    (!pitGapReconnect &&
+      leads &&
       leaderTaken &&
       (playerCrossed || playerCrossedRecently || lateLeaderFinish)) ||
     (previous?.leaderTaken === true && playerCrossed);
@@ -1207,7 +1212,14 @@ export function stepTracker(
   driverSwapPending = false;
 
   // 5. Checkered flag.
-  checkered = nextCheckered(checkered, frame, options, cars, crossed);
+  checkered = nextCheckered(
+    checkered,
+    frame,
+    options,
+    cars,
+    crossed,
+    breakReason === "time_gap" && onPit === true,
+  );
 
   return {
     state: {
