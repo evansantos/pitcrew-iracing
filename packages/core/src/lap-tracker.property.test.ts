@@ -6,11 +6,17 @@
  *
  *   FC_SEED=7 FC_NUM_RUNS=400 pnpm --filter @pitcrew/core test src/lap-tracker.property.test.ts
  *
- * Known open bugs are excluded from the passing properties and pinned as
- * deterministic `it.fails` cases so a later fix can flip them:
+ * Known open bugs are excluded from the passing properties. Each pin first
+ * checks setup in a passing test, then asserts the specific broken state
+ * observed on this head and names the desired state:
  *   EVA-98 late-finish hold misses P1 inherited after the flag returns
- *   EVA-99 local-yellow caution scope, and dt 0 clock reset
+ *   EVA-99 dt 0 clock reset. Local yellow is pinned as current behavior;
+ *   whether only a full-course caution should count is still EVA-63.
  *   EVA-100 dropped-frame gaps in lap analysis
+ *
+ * `raceArb` keeps the player on the lead lap. Pit and tow are chaos-only
+ * and feed the no-throw property, because those stops can put the player
+ * a lap behind the leader while RemainEx still follows the leader.
  */
 
 import * as fc from "fast-check";
@@ -33,6 +39,9 @@ import {
   type GeneratedRace,
   GREEN_FLAGS,
   generateRace,
+  independentLeaderFinishS,
+  independentPlayerLapsToFlag,
+  independentTimedLapsRemaining,
   PLAYER_CAR_IDX,
   raceArb,
 } from "./lap-tracker.race-gen.js";
@@ -319,132 +328,276 @@ describe("lap tracker properties (EVA-101)", () => {
   });
 });
 
-describe("known open bugs pinned for later fixes", () => {
-  it.fails("EVA-98: P1 inherited after the flag returns must not finish the player", async () => {
-    await fc.assert(
-      fc.property(eva98RaceArb, (race) => {
-        const { left, finished } = walkRace(race);
-        for (let i = 0; i < race.frames.length; i += 1) {
-          const truth = race.truth[i];
-          const result = left[i];
-          if (truth === undefined) {
-            continue;
-          }
-          if (finished[i] === true) {
-            expect(truth.playerTookFlag || truth.coolDown).toBe(true);
-          }
-          if (result?.status === "ok") {
-            expect(result.lapsRemaining).toBeGreaterThanOrEqual(
-              truth.trueLapsRemaining,
-            );
-          }
-        }
+function fuelSafetyHolds(
+  planned: readonly number[],
+  truth: readonly number[],
+): boolean {
+  return planned.every((laps, index) => laps >= (truth[index] ?? 0));
+}
+
+function eva98ProbeFrames(): TrackerFrame[] {
+  // Same shape as the #61 review probe: the player crosses before the flag,
+  // the leader takes the flag, the bit drops, the flag returns with the
+  // player still P2, then P1 is inherited under halfway without a crossing.
+  const at = (
+    timeS: number,
+    player: number,
+    leader: number,
+    position: readonly number[],
+    flag: boolean,
+    extra: Partial<TrackerFrame> = {},
+  ): TrackerFrame => ({
+    SessionTime: timeS,
+    Lap: player < 0.5 && timeS > 1 ? 10 : 9,
+    LapDistPct: player,
+    FuelLevel: 20,
+    SessionNum: 2,
+    SessionState: 4,
+    SessionFlags: flag ? GREEN_FLAGS | 0x0001 : GREEN_FLAGS,
+    SessionLapsRemainEx: 1,
+    OnPitRoad: false,
+    CarIdxLapDistPct: [player, leader],
+    CarIdxPosition: position,
+    ...extra,
+  });
+  const frames: TrackerFrame[] = [
+    at(0, 0.96, 0.42, [2, 1], false),
+    at(0.1, 0.99, 0.46, [2, 1], false),
+    at(0.2, 0.02, 0.5, [2, 1], false),
+  ];
+  let t = 0.3;
+  let player = 0.02;
+  let leader = 0.5;
+  while (leader < 0.98) {
+    player += 0.004;
+    leader = Math.min(0.98, leader + 0.006);
+    frames.push(at(t, player, leader, [2, 1], false));
+    t += 0.1;
+  }
+  player += 0.004;
+  frames.push(at(t, player, 0.02, [2, 1], true));
+  t += 0.1;
+  while (t < 9.3) {
+    player += 0.002;
+    leader = Math.min(0.56, leader + 0.004);
+    frames.push(at(t, player, leader, [2, 1], true));
+    t += 0.1;
+  }
+  frames.push(at(t, player, 0.58, [2, 1], false));
+  t += 0.1;
+  player += 0.002;
+  frames.push(at(t, player, 0.586, [2, 1], true));
+  t += 0.1;
+  frames.push(at(t, 0.445, 0.592, [1, 2], true, { SessionLapsRemainEx: 0 }));
+  return frames;
+}
+
+function dt0Frame(timeS: number, dist: number): TrackerFrame {
+  const leader = dist + 0.02 >= 1 ? dist + 0.02 - 1 : dist + 0.02;
+  return {
+    SessionTime: timeS,
+    Lap: dist < 0.5 && timeS >= 0.2 ? 3 : 2,
+    LapDistPct: dist,
+    FuelLevel: 20,
+    SessionNum: 2,
+    SessionState: 4,
+    SessionFlags: GREEN_FLAGS,
+    SessionLapsRemainEx: 32767,
+    SessionTimeRemain: 600,
+    OnPitRoad: false,
+    CarIdxLapDistPct: [dist, leader],
+    CarIdxPosition: [2, 1],
+    CarIdxLastLapTime: [10, 10],
+  };
+}
+
+function droppedFrameSamples(): LapSample[] {
+  // 20 Hz, 100 s laps, 0.9 s missing, car returns 0.04 lap further on.
+  // The recording runs long enough to close more than one lap.
+  const hz = 20;
+  const lapTimeS = 100;
+  const samples: LapSample[] = [];
+  for (let i = 0; i <= 330 * hz; i += 1) {
+    const t = i / hz;
+    if (t > 150 && t < 150.9) {
+      continue;
+    }
+    const progress = 0.1 + t / lapTimeS;
+    const whole = Math.floor(progress);
+    samples.push({
+      SessionTime: t,
+      Lap: whole + 1,
+      LapDistPct: progress - whole,
+      Speed: 50,
+      Throttle: 1,
+      Brake: 0,
+    });
+  }
+  return samples;
+}
+
+describe("independent timed oracle", () => {
+  it("counts a leader crossing that lands exactly on zero", () => {
+    // Leader on the line, 100 s lap, 100 s left: the next crossing is at
+    // 100 s, exactly when the clock hits zero, so the race ends then.
+    expect(independentLeaderFinishS(100, 100, 0)).toBe(100);
+    expect(
+      independentTimedLapsRemaining({
+        secondsRemaining: 100,
+        leaderLapS: 100,
+        playerLapS: 100,
+        leaderDist: 0,
+        playerDist: 0,
       }),
-      { seed, numRuns: Math.min(numRuns, 12) },
-    );
+    ).toBe(1);
   });
 
-  it.fails("EVA-98: deterministic probe, flag drop then P1 inherited on the next frame", () => {
-    // Same shape as the #61 review probe: leader takes the flag, the bit
-    // drops, the flag returns with the player still P2, then P1 is
-    // inherited under halfway without a crossing.
-    const at = (
-      timeS: number,
-      player: number,
-      leader: number,
-      position: readonly number[],
-      flag: boolean,
-      extra: Partial<TrackerFrame> = {},
-    ): TrackerFrame => ({
-      SessionTime: timeS,
-      Lap: player < 0.5 && timeS > 1 ? 10 : 9,
-      LapDistPct: player,
-      FuelLevel: 20,
-      SessionNum: 2,
-      SessionState: 4,
-      SessionFlags: flag ? GREEN_FLAGS | 0x0001 : GREEN_FLAGS,
-      SessionLapsRemainEx: 1,
-      OnPitRoad: false,
-      CarIdxLapDistPct: [player, leader],
-      CarIdxPosition: position,
-      ...extra,
+  it("adds a lap when the leader crosses just before zero", () => {
+    // 100 s left, leader at 0.5: crossings at 50 s (before zero) and 150 s.
+    expect(independentLeaderFinishS(100, 100, 0.5)).toBe(150);
+    // Player at 0.8 is 20 s from the line, then 120 s and 220 s. The first
+    // crossing at or after 150 s is 220 s, the third crossing.
+    expect(independentPlayerLapsToFlag(150, 100, 0.8)).toBe(3);
+  });
+
+  it("counts the player's crossing when it lands exactly on the finish", () => {
+    expect(independentPlayerLapsToFlag(20, 100, 0.8)).toBe(1);
+    expect(independentPlayerLapsToFlag(20.0000001, 100, 0.8)).toBe(2);
+  });
+
+  it("the fuel-safety check fails when timed laps are undercounted by one", () => {
+    const race = generateRace({
+      lapLimited: false,
+      raceLaps: 3,
+      timedSeconds: 22,
+      playerLapS: 10,
+      leaderLapS: 10,
+      otherLapS: 11,
+      hz: 10,
+      carCount: 2,
+      caution: false,
+      localYellow: false,
+      pit: false,
+      pitWithTow: false,
+      tow: false,
+      droppedFrames: false,
+      dt0: false,
+      sessionChange: false,
+      checkered: false,
+      flagDrop: false,
+      inheritP1AfterReturn: false,
+      leaderSlotMinusOne: false,
     });
-    const frames: TrackerFrame[] = [
-      at(0, 0.96, 0.42, [2, 1], false),
-      at(0.1, 0.99, 0.46, [2, 1], false),
-      at(0.2, 0.02, 0.5, [2, 1], false),
-    ];
-    let t = 0.3;
-    let player = 0.02;
-    let leader = 0.5;
-    while (leader < 0.98) {
-      player += 0.004;
-      leader = Math.min(0.98, leader + 0.006);
-      frames.push(at(t, player, leader, [2, 1], false));
-      t += 0.1;
+    const { left } = walkRace(race);
+    const planned: number[] = [];
+    const truth: number[] = [];
+    for (let i = 0; i < race.frames.length; i += 1) {
+      const result = left[i];
+      const row = race.truth[i];
+      if (result?.status !== "ok" || row === undefined) {
+        continue;
+      }
+      planned.push(result.lapsRemaining);
+      truth.push(row.trueLapsRemaining);
     }
-    player += 0.004;
-    frames.push(at(t, player, 0.02, [2, 1], true));
-    t += 0.1;
-    while (t < 9.3) {
-      player += 0.002;
-      leader = Math.min(0.56, leader + 0.004);
-      frames.push(at(t, player, leader, [2, 1], true));
-      t += 0.1;
+    expect(planned.length).toBeGreaterThan(0);
+    expect(fuelSafetyHolds(planned, truth)).toBe(true);
+    const undercounted = planned.map((laps, index) =>
+      laps > 0 && (truth[index] ?? 0) > 0 ? laps - 1 : laps,
+    );
+    expect(fuelSafetyHolds(undercounted, truth)).toBe(false);
+  });
+});
+
+describe("known open bugs pinned for later fixes", () => {
+  it("EVA-98 setup: the probe returns the flag, then inherits P1 under halfway", () => {
+    const frames = eva98ProbeFrames();
+    const last = frames[frames.length - 1];
+    const returned = frames[frames.length - 2];
+    const dropped = frames[frames.length - 3];
+    expect(last).toBeDefined();
+    expect(returned).toBeDefined();
+    expect(dropped).toBeDefined();
+    if (last === undefined || returned === undefined || dropped === undefined) {
+      return;
     }
-    frames.push(at(t, player, 0.58, [2, 1], false));
-    t += 0.1;
-    player += 0.002;
-    frames.push(at(t, player, 0.586, [2, 1], true));
-    t += 0.1;
-    frames.push(at(t, 0.445, 0.592, [1, 2], true, { SessionLapsRemainEx: 0 }));
+    expect(dropped.SessionFlags === GREEN_FLAGS).toBe(true);
+    expect(((returned.SessionFlags ?? 0) & 0x0001) !== 0).toBe(true);
+    expect(returned.CarIdxPosition).toEqual([2, 1]);
+    expect(last.CarIdxPosition).toEqual([1, 2]);
+    expect(last.LapDistPct).toBeLessThan(0.5);
+    let state = initialTrackerState({ playerCarIdx: PLAYER_CAR_IDX });
+    for (const frame of frames.slice(0, -1)) {
+      state = stepTracker(state, frame).state;
+    }
+    expect(state.cars[0]?.lastCrossS).not.toBeNull();
+    expect(() => stepTracker(state, last)).not.toThrow();
+  });
+
+  it("EVA-98: observed finish after P1 is inherited on the frame after the flag returns", () => {
+    // Observed on this head: finished true, 0 laps. Desired: finished false,
+    // 1 lap. The #61 note's sticky leaderTaken hold is the suggested fix.
+    const frames = eva98ProbeFrames();
     let state = initialTrackerState({ playerCarIdx: PLAYER_CAR_IDX });
     for (const frame of frames) {
       state = stepTracker(state, frame).state;
     }
     const last = frames[frames.length - 1] as TrackerFrame;
-    expect(state.checkered?.finished).toBe(false);
-    expect(lapsLeft(state, last)).toMatchObject({
-      lapsRemaining: 1,
-      finished: false,
+    const left = lapsLeft(state, last);
+    expect(state.checkered?.finished).toBe(true);
+    expect(left).toMatchObject({
+      lapsRemaining: 0,
+      finished: true,
     });
   });
 
-  it.fails("EVA-99: a dt 0 frame must not drop the car clock's last crossing", () => {
-    const frame = (timeS: number, dist: number): TrackerFrame => ({
-      SessionTime: timeS,
-      Lap: 2,
-      LapDistPct: dist,
-      FuelLevel: 20,
-      SessionNum: 2,
-      SessionState: 4,
-      SessionFlags: GREEN_FLAGS,
-      SessionLapsRemainEx: 32767,
-      SessionTimeRemain: 600,
-      OnPitRoad: false,
-      CarIdxLapDistPct: [dist, dist + 0.05 > 1 ? 0.02 : dist + 0.05],
-      CarIdxPosition: [2, 1],
-      CarIdxLastLapTime: [10, 10],
-    });
+  it("EVA-98 setup: generated inherit races run without throwing", async () => {
+    await fc.assert(
+      fc.property(eva98RaceArb, (race) => {
+        expect(race.frames.length).toBe(race.truth.length);
+        expect(() => walkRace(race)).not.toThrow();
+      }),
+      { seed, numRuns: Math.min(numRuns, 12) },
+    );
+  });
+
+  it("EVA-99 setup: a crossing is recorded before the dt 0 sample", () => {
     let state = initialTrackerState({ playerCarIdx: PLAYER_CAR_IDX });
-    const samples = [
-      frame(0, 0.9),
-      frame(0.1, 0.95),
-      frame(0.2, 0.02),
-      frame(0.3, 0.06),
-    ];
-    for (const sample of samples) {
+    for (const sample of [
+      dt0Frame(0, 0.96),
+      dt0Frame(0.1, 0.98),
+      dt0Frame(0.2, 0.0),
+      dt0Frame(0.3, 0.02),
+    ]) {
+      state = stepTracker(state, sample).state;
+    }
+    expect(state.cars[0]?.lastCrossS).not.toBeNull();
+    expect(state.cars[0]?.lastDist).toBe(0.02);
+  });
+
+  it("EVA-99: observed dt 0 frame clears the car clock's last crossing", () => {
+    // Observed: lastCrossS becomes null. Desired: the dt 0 sample is a
+    // no-op and lastCrossS stays at the recorded crossing.
+    let state = initialTrackerState({ playerCarIdx: PLAYER_CAR_IDX });
+    for (const sample of [
+      dt0Frame(0, 0.96),
+      dt0Frame(0.1, 0.98),
+      dt0Frame(0.2, 0.0),
+      dt0Frame(0.3, 0.02),
+    ]) {
       state = stepTracker(state, sample).state;
     }
     const crossedAt = state.cars[0]?.lastCrossS;
     expect(crossedAt).not.toBeNull();
-    state = stepTracker(state, frame(0.3, 0.06)).state;
-    expect(state.cars[0]?.lastCrossS).toBe(crossedAt);
+    state = stepTracker(state, dt0Frame(0.3, 0.02)).state;
+    expect(state.cars[0]?.lastCrossS).toBeNull();
   });
 
-  it.fails("EVA-99: a local yellow must not mark every car's lap as a full-course caution", () => {
-    // Current CAUTION_FLAGS include YELLOW and YELLOW_WAVING. The ticket
-    // leaves the product decision to EVA-63; this pins the reviewer note.
+  it("EVA-99: local yellow currently marks the other car's lap as caution", () => {
+    // Observed current behavior: CAUTION_FLAGS includes YELLOW 0x0008, so
+    // a local yellow sets startedOnCaution on every car. Whether only a
+    // full-course caution should count is still open under EVA-63. This
+    // pin records today's behavior; it does not require a product change.
     let state = initialTrackerState({ playerCarIdx: PLAYER_CAR_IDX });
     const green: TrackerFrame = {
       SessionTime: 0,
@@ -458,6 +611,7 @@ describe("known open bugs pinned for later fixes", () => {
       CarIdxPosition: [2, 1],
     };
     state = stepTracker(state, green).state;
+    expect(state.cars[1]?.startedOnCaution).toBe(false);
     state = stepTracker(state, {
       ...green,
       SessionTime: 0.1,
@@ -465,36 +619,34 @@ describe("known open bugs pinned for later fixes", () => {
       SessionFlags: GREEN_FLAGS | 0x0008,
       CarIdxLapDistPct: [0.21, 0.41],
     }).state;
-    expect(state.cars[1]?.startedOnCaution).toBe(false);
+    expect(state.cars[1]?.startedOnCaution).toBe(true);
   });
 
-  it.fails("EVA-100: a dropped-frame gap inside maxSampleGapS is a hole in splitRuns", () => {
-    // 20 Hz, 100 s laps, 0.9 s missing, car returns 0.04 lap further on.
-    const hz = 20;
-    const lapTimeS = 100;
-    const samples: LapSample[] = [];
-    for (let i = 0; i <= 8 * hz; i += 1) {
-      const t = i / hz;
-      if (t > 3 && t < 3.9) {
-        continue;
-      }
-      const progress = 0.1 + t / lapTimeS;
-      const whole = Math.floor(progress);
-      samples.push({
-        SessionTime: t,
-        Lap: whole + 1,
-        LapDistPct: progress - whole,
-        Speed: 50,
-        Throttle: 1,
-        Brake: 0,
-      });
-    }
-    const split = splitLaps(samples, { minSamplesPerLap: 10 });
+  it("EVA-100 setup: the dropped-frame recording still splits into laps", () => {
+    const split = splitLaps(droppedFrameSamples(), { minSamplesPerLap: 10 });
     expect(split.status).toBe("ok");
     if (split.status !== "ok") {
       return;
     }
-    expect(split.laps.some((lap) => lap.bridged)).toBe(true);
+    expect(split.laps.length).toBeGreaterThan(0);
+    const samples = droppedFrameSamples();
+    const gap = samples.some((sample, index) => {
+      const prev = samples[index - 1];
+      return prev !== undefined && sample.SessionTime - prev.SessionTime > 0.8;
+    });
+    expect(gap).toBe(true);
+  });
+
+  it("EVA-100: observed dropped-frame gap is interpolated with no bridged mark", () => {
+    // Observed: every lap has bridged false. Desired: the lap that covers
+    // the 0.9 s hole is marked bridged.
+    const split = splitLaps(droppedFrameSamples(), { minSamplesPerLap: 10 });
+    expect(split.status).toBe("ok");
+    if (split.status !== "ok") {
+      return;
+    }
+    expect(split.laps.every((lap) => lap.bridged === false)).toBe(true);
+    expect(split.laps.every((lap) => lap.bridgedSamples === 0)).toBe(true);
   });
 });
 

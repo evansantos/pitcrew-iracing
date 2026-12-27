@@ -3,12 +3,18 @@
  * property suite (EVA-101).
  *
  * The model is computed from the generated physics, not from tracker state.
+ * Timed remaining laps are counted from crossing times on the synthetic
+ * clock. They do not call `timedRaceEndSeconds` or `playerLapsToFlag`.
  * Frames reuse the same SDK field names as `lap-tracker.test.ts`. Distance
  * steps stay at or below 0.04 so a wrap is a crossing, not a jump.
+ *
+ * `raceArb` keeps the player on the lead lap so RemainEx, which follows the
+ * leader, is not treated as the player's own remaining laps (EVA-63). Pit
+ * and tow live on `chaosRaceArb`, which is used only for the no-throw
+ * property: those stops can put the player a lap down.
  */
 
 import * as fc from "fast-check";
-import { playerLapsToFlag, timedRaceEndSeconds } from "./fuel-strategy.js";
 import {
   CAUTION_FLAGS,
   CHECKERED_FLAG,
@@ -131,6 +137,60 @@ function advance(car: Car, dt: number): boolean {
   return false;
 }
 
+/**
+ * Seconds until the leader's first line crossing at or after the clock
+ * reaches zero. Counted from lap progress, not from the production planner.
+ * A crossing exactly at zero ends the race.
+ */
+export function independentLeaderFinishS(
+  secondsRemaining: number,
+  leaderLapS: number,
+  leaderDist: number,
+): number {
+  const frac = leaderDist >= 1 ? 0 : leaderDist;
+  let finishS = (1 - frac) * leaderLapS;
+  // 1e-9 s absorbs binary rounding on the synthetic clock. It is not the
+  // production planner's EPSILON.
+  while (finishS + 1e-9 < secondsRemaining) {
+    finishS += leaderLapS;
+  }
+  return finishS;
+}
+
+/**
+ * Player line crossings until the first one at or after `endS`, including
+ * the crossing that finishes the current lap.
+ */
+export function independentPlayerLapsToFlag(
+  endS: number,
+  playerLapS: number,
+  playerDist: number,
+): number {
+  const frac = playerDist >= 1 ? 0 : playerDist;
+  let crossingS = (1 - frac) * playerLapS;
+  let laps = 1;
+  while (crossingS + 1e-9 < endS) {
+    crossingS += playerLapS;
+    laps += 1;
+  }
+  return laps;
+}
+
+export function independentTimedLapsRemaining(args: {
+  secondsRemaining: number;
+  leaderLapS: number;
+  playerLapS: number;
+  leaderDist: number;
+  playerDist: number;
+}): number {
+  const endS = independentLeaderFinishS(
+    args.secondsRemaining,
+    args.leaderLapS,
+    args.leaderDist,
+  );
+  return independentPlayerLapsToFlag(endS, args.playerLapS, args.playerDist);
+}
+
 function remainingFromTruth(args: {
   playerTookFlag: boolean;
   leaderTookFlag: boolean;
@@ -152,13 +212,12 @@ function remainingFromTruth(args: {
   if (args.lapLimited) {
     return Math.max(0, args.raceLaps - args.playerCompleted);
   }
-  const end = timedRaceEndSeconds(args.timedSecondsRemaining, {
-    lapTimeS: args.leaderLapS,
-    lapFraction: args.leaderDist >= 1 ? 0 : args.leaderDist,
-  });
-  return playerLapsToFlag(end, {
-    lapTimeS: args.playerLapS,
-    lapFraction: args.playerDist >= 1 ? 0 : args.playerDist,
+  return independentTimedLapsRemaining({
+    secondsRemaining: args.timedSecondsRemaining,
+    leaderLapS: args.leaderLapS,
+    playerLapS: args.playerLapS,
+    leaderDist: args.leaderDist,
+    playerDist: args.playerDist,
   });
 }
 
