@@ -14,3 +14,20 @@ export function formatLapTime(seconds: number, locale: string): string {
 
   return `${minutes}:${secondsText}`;
 }
+
+/**
+ * A sector time: seconds with milliseconds under a minute ("29.500"), and
+ * like a lap time from a minute up ("1:02.250").
+ */
+export function formatSectorTime(seconds: number, locale: string): string {
+  if (!Number.isFinite(seconds) || seconds < 0) {
+    throw new Error("sector time must be a finite number of seconds");
+  }
+  if (Math.round(seconds * 1000) >= 60_000) {
+    return formatLapTime(seconds, locale);
+  }
+  return new Intl.NumberFormat(locale, {
+    minimumFractionDigits: 3,
+    maximumFractionDigits: 3,
+  }).format(seconds);
+}

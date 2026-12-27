@@ -13,6 +13,7 @@ import { NextIntlClientProvider } from "next-intl";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { live } from "@/lib/live/test-fixtures";
 import type { LoadedLap, ReplayLap } from "@/lib/replay";
+import { lapLoad } from "@/lib/replay-test-fixtures";
 import en from "@/messages/en.json";
 import { ReplayPlayer } from "./replay-player";
 
@@ -106,6 +107,8 @@ function renderPlayer(
     options.loadLap ??
     vi.fn(async (lap: number) => ({
       frames: lapFrames(lap),
+      before: [],
+      after: [],
       truncated: false,
     }));
   const view = render(
@@ -220,6 +223,95 @@ describe("ReplayPlayer", () => {
       ).toEqual(["Lap distance", "Lap 3 speed (km/h)", "Lap 4 speed (km/h)"]);
       expect(speedCharts[0]?.data).toHaveLength(3);
     });
+  });
+
+  it("draws the delta trace and sector table against the comparison lap", async () => {
+    // Lap 3 is 30 + 30 + 30 = 90 s, lap 4 is 30 + 29.5 + 30 = 89.5 s.
+    const loads: Record<number, LoadedLap> = {
+      3: lapLoad(3, [30, 30, 30]),
+      4: lapLoad(4, [30, 29.5, 30], 300),
+    };
+    renderPlayer({
+      loadLap: async (lap) => {
+        const load = loads[lap];
+        if (load === undefined) {
+          throw new Error(`no lap ${lap}`);
+        }
+        return load;
+      },
+    });
+    await screen.findByRole("slider");
+    expect(screen.queryByRole("table")).toBeNull();
+
+    fireEvent.change(screen.getByRole("combobox", { name: "Compare with" }), {
+      target: { value: "4" },
+    });
+    const table = await screen.findByRole("table");
+
+    const deltaCharts = charts.created.filter(
+      (chart) =>
+        !chart.destroyed &&
+        chart.options.series.some((series) => series.label?.includes("Delta")),
+    );
+    expect(deltaCharts).toHaveLength(1);
+    expect(
+      deltaCharts[0]?.options.series.map((series) => series.label),
+    ).toEqual(["Lap distance", "Delta to lap 4 (s)"]);
+    const [distance, delta] = (deltaCharts[0]?.data ?? []) as number[][];
+    expect(distance).toHaveLength(501);
+    expect(delta?.[250]).toBeCloseTo(0.25, 9);
+    expect(delta?.[500]).toBeCloseTo(0.5, 9);
+    expect(
+      screen.getByRole("img", { name: en.replay.deltaChart }),
+    ).toBeTruthy();
+
+    expect(screen.getByText("Lap 3 against lap 4:")).toBeTruthy();
+    const rows = within(table)
+      .getAllByRole("row")
+      .map((row) =>
+        [...row.querySelectorAll("th, td")].map((cell) => cell.textContent),
+      );
+    expect(rows).toEqual([
+      ["Sector", "Lap 3", "Lap 4", "Delta"],
+      ["S1", "30.000", "30.000", "0.000 s"],
+      ["S2Most time lost", "30.000", "29.500", "+0.500 s"],
+      ["S3", "30.000", "30.000", "0.000 s"],
+      ["Lap", "1:30.000", "1:29.500", "+0.500 s"],
+    ]);
+  });
+
+  it("says why a lap can't be compared instead of drawing a delta", async () => {
+    // Lap 3 is loaded without the end of the lap before it, as at the start
+    // of a recording, so core can't find its start line.
+    const loads: Record<number, LoadedLap> = {
+      3: { ...lapLoad(3, [30, 30, 30]), before: [] },
+      4: lapLoad(4, [30, 29.5, 30], 300),
+    };
+    renderPlayer({
+      loadLap: async (lap) => {
+        const load = loads[lap];
+        if (load === undefined) {
+          throw new Error(`no lap ${lap}`);
+        }
+        return load;
+      },
+    });
+    await screen.findByRole("slider");
+    fireEvent.change(screen.getByRole("combobox", { name: "Compare with" }), {
+      target: { value: "4" },
+    });
+    expect(
+      await screen.findByText(
+        "Lap 3 can't be compared: the recording starts partway through it.",
+      ),
+    ).toBeTruthy();
+    expect(screen.queryByText(/Lap 4 can't be compared/)).toBeNull();
+    expect(screen.queryByRole("table")).toBeNull();
+    expect(
+      charts.created.some((chart) =>
+        chart.options.series.some((series) => series.label?.includes("Delta")),
+      ),
+    ).toBe(false);
   });
 
   it("shows an error when a lap can't be loaded", async () => {

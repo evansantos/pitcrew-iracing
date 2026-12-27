@@ -153,12 +153,13 @@ Component tests use Testing Library and run in jsdom; put `// @vitest-environmen
 
 ### Replay
 
-The replay page (EVA-33) is at `/<locale>/sessions/<id>/replay`, and the sessions list links to it when a session has a recording. It reads the session and its laps on the server, then pages through `GET /api/sessions/<id>/frames` one lap at a time from the browser (`fromLap` = `toLap`, 5000 frames a page). The client keeps only `relay.raw_frame` items and checks each one with the protocol schema.
+The replay page (EVA-33) is at `/<locale>/sessions/<id>/replay`, and the sessions list links to it when a session has a recording. It reads the session and its laps on the server, then pages through `GET /api/sessions/<id>/frames` one lap at a time from the browser (the lap and its neighbours, `fromLap` = lap - 1 to `toLap` = lap + 1, 5000 frames a page). It keeps the lap's frames plus the last 40 of the lap before and the first 40 of the lap after, and stops reading once those have arrived. The client keeps only `relay.raw_frame` items and checks each one with the protocol schema.
 
 - Pick a completed lap, scrub it with the slider, or play it at 0.5x to 4x. Playback picks frames by `SessionTime`, so it keeps the recording's own pace.
-- uPlot draws speed, throttle and brake against `LapDistPct`, with a line at the scrub position. A second lap's speed can be overlaid; it is resampled onto the first lap's distances. The lap delta trace waits on EVA-20.
+- uPlot draws speed, throttle and brake against `LapDistPct`, with a line at the scrub position. A second lap's speed can be overlaid; it is resampled onto the first lap's distances.
+- With a comparison lap, a delta chart shows seconds gained or lost along the lap (positive is slower, zero line in the middle) and a table shows the time per sector (3 sectors), the delta per sector, and the sector where the selected lap lost the most. All of it comes from the lap analysis in `@pitcrew/core` (`splitLaps`, `lapTrace`, `lapDelta`, `analyzeSectors`, `compareSectors`). Core finds a lap by its line crossings, which is why the neighbouring frames are loaded. When core can't analyze a lap (the recording starts or ends mid-lap, a gap, a tow or reset), the page says why instead of drawing a chart.
 - Only the player's own car is shown. `CarIdx` arrays are never rendered.
-- The logic is in `apps/web/lib/replay.ts` as pure functions. Component tests mock `uplot`, since jsdom has no canvas.
+- The logic is in `apps/web/lib/replay.ts` and `apps/web/lib/lap-compare.ts` as pure functions. Component tests mock `uplot`, since jsdom has no canvas.
 
 ### Database tests
 

@@ -223,6 +223,31 @@
     "inputsChart": "Acelerador e freio pela distância na volta",
     "speedSeries": "Velocidade da volta {lap} ({unit})",
     "throttleSeries": "Acelerador (%)",
-    "brakeSeries": "Freio (%)"
+    "brakeSeries": "Freio (%)",
+    "compareEmpty": "A volta de comparação não tem quadros gravados.",
+    "deltaChart": "Tempo ganho ou perdido contra a volta de comparação, pela distância na volta",
+    "deltaSeries": "Diferença para a volta {lap} (s)",
+    "comparison": "Comparação de voltas",
+    "finalDelta": "Volta {lap} contra a volta {compareLap}:",
+    "deltaValue": "{delta} s",
+    "sectorTable": "Tempos por setor, volta {lap} contra a volta {compareLap}. Diferenças positivas são tempo perdido.",
+    "sector": "Setor",
+    "sectorName": "S{sector}",
+    "lapColumn": "Volta {lap}",
+    "deltaColumn": "Diferença",
+    "weakestSector": "Onde mais perdeu",
+    "lapTotal": "Volta",
+    "lapNotAnalyzed": "Não dá para comparar a volta {lap}: {reason}.",
+    "analysisReason": {
+      "no_start_crossing": "a gravação começa no meio dela",
+      "no_end_crossing": "a gravação termina antes da linha de chegada",
+      "time_gap": "a gravação tem uma falha nela",
+      "position_jump": "o carro saltou de posição, como num reboque ou reset",
+      "too_few_samples": "poucos quadros foram gravados",
+      "no_samples": "ela não tem quadros gravados",
+      "single_sample": "ela tem só um quadro gravado",
+      "no_complete_lap": "nenhuma volta completa foi encontrada nos quadros",
+      "invalid_input": "alguns quadros estão fora do intervalo"
+    }
   }
 }

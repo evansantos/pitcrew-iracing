@@ -54,37 +54,74 @@ export function replayLaps(laps: readonly ApiLap[]): ReplayLap[] {
   return [...byLap.values()].sort((a, b) => a.lap - b.lap);
 }
 
+/**
+ * Frames kept from each neighbouring lap. Core's lap split finds a lap's
+ * start and end by the line crossings, and the samples on the far side of
+ * each crossing carry the next or previous `Lap` value. Two seconds at the
+ * relay's 20 Hz, which also covers the few frames iRacing stamps with the
+ * wrong lap around the line.
+ */
+export const NEIGHBOUR_FRAMES = 40;
+
 export interface LoadedLap {
   /** The lap's frames by session time. */
   frames: RawSdkFrame[];
-  /** True when the lap had more pages than `MAX_FRAME_PAGES`. */
+  /** The last frames of the previous lap, by session time. For lap analysis. */
+  before: RawSdkFrame[];
+  /** The first frames of the next lap, by session time. For lap analysis. */
+  after: RawSdkFrame[];
+  /** True when the reads ran past `MAX_FRAME_PAGES` before the lap's end. */
   truncated: boolean;
 }
 
-/** Reads every page of one lap's recorded frames. */
+/**
+ * Reads one lap's recorded frames with a few from the laps either side.
+ *
+ * The server filters by `Lap` and reads in recorded order, so the previous
+ * lap comes in whole; only its last `NEIGHBOUR_FRAMES` are kept. Reading
+ * stops once that many frames of the next lap have arrived.
+ */
 export async function loadLapFrames(
   api: Pick<ApiClient, "frames">,
   sessionId: string,
   lap: number,
 ): Promise<LoadedLap> {
   const frames: RawSdkFrame[] = [];
+  let nextLapFrames = 0;
   let cursor: string | null = null;
   for (let page = 0; page < MAX_FRAME_PAGES; page += 1) {
     const result = await api.frames(sessionId, {
-      fromLap: lap,
-      toLap: lap,
+      fromLap: Math.max(0, lap - 1),
+      toLap: lap + 1,
       limit: FRAME_PAGE_LIMIT,
       cursor,
     });
     for (const message of result.frames) {
       frames.push(message.payload);
+      if (message.payload.Lap === lap + 1) {
+        nextLapFrames += 1;
+      }
     }
     cursor = result.nextCursor;
-    if (cursor === null) {
-      return { frames: framesOfLap(frames, lap), truncated: false };
+    if (cursor === null || nextLapFrames >= NEIGHBOUR_FRAMES) {
+      return withNeighbours(frames, lap, false);
     }
   }
-  return { frames: framesOfLap(frames, lap), truncated: true };
+  return withNeighbours(frames, lap, true);
+}
+
+function withNeighbours(
+  frames: readonly RawSdkFrame[],
+  lap: number,
+  truncated: boolean,
+): LoadedLap {
+  return {
+    frames: framesOfLap(frames, lap),
+    before:
+      lap > 0 ? framesOfLap(frames, lap - 1).slice(-NEIGHBOUR_FRAMES) : [],
+    after: framesOfLap(frames, lap + 1).slice(0, NEIGHBOUR_FRAMES),
+    truncated,
+  };
 }
 
 /**
