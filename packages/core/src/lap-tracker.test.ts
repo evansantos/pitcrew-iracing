@@ -1928,6 +1928,93 @@ describe("checkered flag (EVA-67)", () => {
     ).toMatchObject({ lapsRemaining: 1, finished: false });
   });
 
+  it("a one-sample flag drop after inheriting P1 under halfway does not finish the player", () => {
+    // Leader takes the flag, then the player inherits P1 under halfway
+    // without crossing. A one-sample drop of the flag bit, with
+    // SessionState still racing, must not treat the returning flag as
+    // first sight: that would mark the player finished with a lap still
+    // to run.
+    const at = (
+      timeS: number,
+      player: number,
+      leader: number,
+      position: readonly number[],
+      flag: boolean,
+    ): TrackerFrame => ({
+      SessionTime: timeS,
+      Lap: player < 0.5 && timeS > 1 ? 10 : 9,
+      LapDistPct: player,
+      FuelLevel: 20,
+      SessionState: SDK_STATE_RACING,
+      SessionFlags: flag ? GREEN_FLAGS | SDK_CHECKERED : GREEN_FLAGS,
+      SessionLapsRemainEx: 1,
+      OnPitRoad: false,
+      CarIdxLapDistPct: [player, leader],
+      CarIdxPosition: position,
+    });
+    const frames = [
+      at(0, 0.96, 0.42, [2, 1], false),
+      at(0.5, 0.99, 0.46, [2, 1], false),
+      at(1, 0.02, 0.5, [2, 1], false),
+    ];
+    let player = 0.02;
+    let leader = 0.5;
+    let timeS = 1.5;
+    while (leader < 0.98) {
+      player += 0.02;
+      leader = Math.min(0.98, leader + 0.03);
+      frames.push(at(timeS, player, leader, [2, 1], false));
+      timeS += 0.5;
+    }
+    player += 0.02;
+    frames.push(at(timeS, player, 0.02, [2, 1], true));
+    player += 0.01;
+    frames.push(at(timeS + 0.5, player, 0.04, [1, 2], true));
+    const inherited = trackLaps(frames, { playerCarIdx: PLAYER });
+    expect(inherited.state.checkered).toEqual({
+      finished: false,
+      leaderTaken: true,
+    });
+    player += 0.01;
+    frames.push(at(timeS + 1, player, 0.06, [1, 2], false));
+    const dropped = trackLaps(frames, { playerCarIdx: PLAYER });
+    expect(dropped.state.checkered).toBeNull();
+    player += 0.01;
+    frames.push(at(timeS + 1.5, player, 0.08, [1, 2], true));
+    const returned = trackLaps(frames, { playerCarIdx: PLAYER });
+    const flagFrame = frames[frames.length - 1] as TrackerFrame;
+    expect(returned.state.checkered).toEqual({
+      finished: false,
+      leaderTaken: true,
+    });
+    expect(lapsLeft(returned.state, flagFrame)).toMatchObject({
+      kind: "checkered",
+      lapsRemaining: 1,
+      finished: false,
+    });
+    // The next real crossing still finishes them.
+    player = flagFrame.LapDistPct;
+    let crossAt = flagFrame.SessionTime + 0.5;
+    const finishFrames = [...frames];
+    while (player < 0.96) {
+      player = Math.min(0.96, player + 0.04);
+      finishFrames.push(at(crossAt, player, 0.1, [1, 2], true));
+      crossAt += 0.5;
+    }
+    finishFrames.push(
+      at(crossAt, 0.99, 0.12, [1, 2], true),
+      at(crossAt + 0.5, 0.02, 0.14, [1, 2], true),
+    );
+    const done = trackLaps(finishFrames, { playerCarIdx: PLAYER });
+    expect(done.state.checkered).toEqual({ finished: true, leaderTaken: true });
+    expect(
+      lapsLeft(
+        done.state,
+        finishFrames[finishFrames.length - 1] as TrackerFrame,
+      ),
+    ).toMatchObject({ lapsRemaining: 0, finished: true });
+  });
+
   it("a leader back from -1 under an early flag has not taken it", () => {
     const at = (
       timeS: number,
@@ -1985,7 +2072,10 @@ describe("checkered flag (EVA-67)", () => {
     });
   });
 
-  it("a leading player at -1 is not finished by the halfway check", () => {
+  it("a -1 LapDistPct frame is rejected and does not apply the flag", () => {
+    // isValidFrame already drops LapDistPct outside 0 to 1, so a leading
+    // player at -1 never reaches the halfway check. The previous valid
+    // sample stays in last, and a later valid late flag still finishes.
     const at = (timeS: number, dist: number, flag: boolean): TrackerFrame => ({
       SessionTime: timeS,
       Lap: dist < 0.5 && timeS > 1 ? 10 : 9,
@@ -1995,7 +2085,7 @@ describe("checkered flag (EVA-67)", () => {
       SessionFlags: flag ? GREEN_FLAGS | SDK_CHECKERED : GREEN_FLAGS,
       SessionLapsRemainEx: 1,
       OnPitRoad: false,
-      CarIdxLapDistPct: [dist],
+      CarIdxLapDistPct: [dist < 0 ? 0.2 : dist],
       CarIdxPosition: [1],
     });
     const frames = [
@@ -2005,14 +2095,32 @@ describe("checkered flag (EVA-67)", () => {
     ];
     let dist = 0.02;
     let timeS = 1.5;
-    while (dist < 0.54) {
+    while (dist < 0.2) {
       dist += 0.04;
       frames.push(at(timeS, dist, false));
       timeS += 0.5;
     }
-    frames.push(at(timeS, -1, true), at(timeS + 0.5, -1, true));
-    const { state } = trackLaps(frames, { playerCarIdx: PLAYER });
-    expect(state.checkered?.finished).not.toBe(true);
+    const beforeInvalid = trackLaps(frames, { playerCarIdx: PLAYER });
+    expect(beforeInvalid.state.checkered).toBeNull();
+    const lastValid = frames[frames.length - 1] as TrackerFrame;
+    frames.push(at(timeS, -1, true));
+    const invalid = trackLaps(frames, { playerCarIdx: PLAYER });
+    expect(invalid.state.checkered).toBeNull();
+    expect(invalid.state.last).toEqual({
+      timeS: lastValid.SessionTime,
+      dist: lastValid.LapDistPct,
+      lap: lastValid.Lap,
+    });
+    expect(invalid.state.lap.reasons).toContain("invalid_frame");
+    frames.push(at(timeS + 0.5, lastValid.LapDistPct + 0.02, true));
+    const flagged = trackLaps(frames, { playerCarIdx: PLAYER });
+    expect(flagged.state.checkered).toEqual({
+      finished: true,
+      leaderTaken: true,
+    });
+    expect(
+      lapsLeft(flagged.state, frames[frames.length - 1] as TrackerFrame),
+    ).toMatchObject({ lapsRemaining: 0, finished: true });
   });
 
   it("a crossing between the leader's finish and a late flag is planned one more lap", () => {

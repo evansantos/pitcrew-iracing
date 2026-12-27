@@ -186,10 +186,10 @@ export const SESSION_STATE = {
 export const UNLIMITED_TIME_CUTOFF_S = 172800;
 
 /**
- * How long a leading player's own crossing still finishes them when the
- * flag arrives and their lap distance is not in the frame. With a distance,
- * a late flag counts for as long as they are still under halfway on the lap
- * that started at that crossing.
+ * Seconds after a crossing during which a late checkered flag still counts.
+ * A leading player past halfway is finished only when the flag arrives
+ * inside this window. Under halfway, a late flag counts for as long as they
+ * stay on the lap that started at that crossing.
  */
 export const LEADER_FLAG_GRACE_S = 5;
 
@@ -436,6 +436,12 @@ export interface LapTrackerState {
   /** Null while no checkered flag shows. */
   readonly checkered: CheckeredState | null;
   /**
+   * Last checkered state from a frame that showed the flag. Kept when the
+   * flag bit drops for a sample, so a returning flag is not treated as
+   * first sight. Cleared on a session change.
+   */
+  readonly lastCheckered: CheckeredState | null;
+  /**
    * Last valid tread remaining per channel. A channel missing on a later
    * frame keeps its previous reading. Null until one channel is known, and
    * after a session change with no wear.
@@ -531,6 +537,7 @@ export function initialTrackerState(
     cars: [],
     sawNonRacing: false,
     checkered: null,
+    lastCheckered: null,
     tireWear: null,
     driverSwapPending: false,
     tireWearOnTrack: null,
@@ -847,23 +854,24 @@ function nextCheckered(
   const playerClock = player === null ? null : cars[player];
   const playerCrossedRecently =
     player !== null && leaderCrossedRecently(cars, frame, player);
-  const playerDistOk = validLapDist(frame.LapDistPct);
+  // `isValidFrame` already requires `LapDistPct` in 0 to 1, so a -1 sample
+  // never reaches this check.
   const playerPastLine =
     playerClock?.lastCrossS !== null &&
     playerClock?.lastCrossS !== undefined &&
-    playerDistOk &&
     frame.LapDistPct < 0.5;
   const firstSightPastLine =
     (playerClock === null || playerClock === undefined) &&
-    playerDistOk &&
     frame.LapDistPct < 0.5;
   // Leading counts only when this car crossed. Inheriting P1 after the
   // leader has already taken the flag does not end the player's race.
   // A late flag still finishes a leader who is past the line on the lap
   // that crossing started, and only on the frame the flag is first taken.
+  // A one-sample flag drop keeps `lastCheckered`, so the returning flag
+  // is not first sight and cannot finish an inherited P1 under halfway.
   const lateLeaderFinish =
     previous?.leaderTaken !== true && (playerPastLine || firstSightPastLine);
-  const playerCrossed = crossed && playerDistOk;
+  const playerCrossed = crossed;
   // After a gap the car clocks are still the ones from before the gap, so
   // lateLeaderFinish and playerCrossedRecently cannot prove a finish. A
   // credited gap crossing (`playerCrossed`) still can. Skipping the late
@@ -1030,6 +1038,7 @@ export function stepTracker(
   let cars = state.cars;
   let sawNonRacing = state.sawNonRacing;
   let checkered = state.checkered;
+  let lastCheckered = state.lastCheckered;
   let tireWear = state.tireWear;
   let driverSwapPending = state.driverSwapPending;
   let tireWearOnTrack = state.tireWearOnTrack;
@@ -1100,6 +1109,7 @@ export function stepTracker(
       cars = [];
       sawNonRacing = false;
       checkered = null;
+      lastCheckered = null;
       tireWear = null;
       driverSwapPending = false;
       tireWearOnTrack = null;
@@ -1310,7 +1320,7 @@ export function stepTracker(
 
   // 5. Checkered flag.
   checkered = nextCheckered(
-    checkered,
+    checkered ?? lastCheckered,
     frame,
     options,
     cars,
@@ -1321,6 +1331,9 @@ export function stepTracker(
     // only add a lap.
     breakReason === "time_gap",
   );
+  if (checkered !== null) {
+    lastCheckered = checkered;
+  }
 
   return {
     state: {
@@ -1343,6 +1356,7 @@ export function stepTracker(
       cars: updateCars(cars, frame, options),
       sawNonRacing,
       checkered,
+      lastCheckered,
       tireWear,
       driverSwapPending,
       tireWearOnTrack,
