@@ -1177,6 +1177,83 @@ describe("laps left", () => {
       reasons: ["unknown_leader_lap_time"],
     });
   });
+
+  it("keeps a caution exclusion when it was seen only on invalid distances", () => {
+    // Valid green samples, then a short caution while the player or the
+    // leader is at -1, then valid green again, all within the 1 s gap.
+    // The completed leader lap must stay out of the clock. The invalid
+    // samples must not invent a crossing or move lastDist.
+    const run = (who: "player" | "leader"): void => {
+      const frames: TrackerFrame[] = [];
+      const push = (
+        timeS: number,
+        player: number,
+        leader: number,
+        flags: number,
+      ) => {
+        frames.push({
+          SessionTime: timeS,
+          Lap: 2,
+          LapDistPct: player,
+          FuelLevel: 40 - timeS / 30,
+          SessionState: SDK_STATE_RACING,
+          SessionFlags: flags,
+          SessionLapsRemainEx: 32767,
+          SessionTimeRemain: 3600 - timeS,
+          OnPitRoad: false,
+          CarIdxLapDistPct: [player, leader],
+          CarIdxPosition: [2, 1],
+          CarIdxLastLapTime: [-1, -1],
+          CarIdxOnPitRoad: [false, false],
+        });
+      };
+      const lapS = 90;
+      const lapSamples = lapS * HZ;
+      push(0, 0.98, 0.98, GREEN_FLAGS);
+      push(1 / HZ, 0.99, 0.99, GREEN_FLAGS);
+      // First racing lap so the next lap has a measured start.
+      for (let sample = 0; sample <= lapSamples; sample += 1) {
+        const dist = sample === lapSamples ? 0 : sample / lapSamples;
+        push(2 / HZ + sample / HZ, dist, dist, GREEN_FLAGS);
+      }
+      const lapStartS = 2 / HZ + lapS;
+      const cautionAt = Math.round(0.3 * lapSamples);
+      const cautionLen = 3;
+      for (let sample = 1; sample <= lapSamples; sample += 1) {
+        const dist = sample === lapSamples ? 0 : sample / lapSamples;
+        const inCaution =
+          sample >= cautionAt && sample < cautionAt + cautionLen;
+        const player = inCaution && who === "player" ? -1 : dist;
+        const leader = inCaution && who === "leader" ? -1 : dist;
+        push(
+          lapStartS + sample / HZ,
+          player,
+          leader,
+          inCaution ? GREEN_FLAGS | CAUTION_FLAGS.CAUTION : GREEN_FLAGS,
+        );
+      }
+      const beforeInvalid = trackLaps(
+        frames.slice(0, frames.length - lapSamples + cautionAt - 1),
+        { playerCarIdx: PLAYER },
+      );
+      const tracked = trackLaps(frames, { playerCarIdx: PLAYER });
+      expect(tracked.state.cars[1]?.lapTimes).toEqual([
+        expect.closeTo(lapS, 9),
+      ]);
+      expect(tracked.state.cars[1]?.lastCrossS).toBeCloseTo(
+        lapStartS + lapS,
+        6,
+      );
+      if (who === "leader") {
+        expect(beforeInvalid.state.cars[1]?.lastDist).toBeCloseTo(
+          (cautionAt - 1) / lapSamples,
+          9,
+        );
+      }
+    };
+    run("player");
+    run("leader");
+  });
 });
 
 describe("breaks, unknowns and housekeeping", () => {
@@ -3005,6 +3082,74 @@ describe("session changes (EVA-66)", () => {
       kind: "timed",
       leaderLapTimeS: 96,
       leaderLapTimeSource: "sdk_last_lap",
+    });
+  });
+
+  it("keeps a session-2 formation observation from invalid frames after the session change", () => {
+    // Valid session 1 frame, then session 2 formation with player
+    // LapDistPct -1, then the first valid session 2 frame is green and
+    // LastLapTime is the 150 s pace lap. The invalid frames must not move
+    // session 1's clock, and the pace observation belongs to session 2.
+    const frames: TrackerFrame[] = [];
+    const push = (
+      timeS: number,
+      sessionNum: number,
+      player: number,
+      leader: number,
+      state: number,
+      leaderLastLap: number,
+    ) => {
+      frames.push({
+        SessionTime: timeS,
+        Lap: 2,
+        LapDistPct: player,
+        FuelLevel: 40 - timeS / 30,
+        SessionNum: sessionNum,
+        SessionState: state,
+        SessionFlags: GREEN_FLAGS,
+        SessionLapsRemainEx: 32767,
+        SessionTimeRemain: 3600 - timeS,
+        OnPitRoad: false,
+        CarIdxLapDistPct: [player < 0 ? 0.2 : player, leader],
+        CarIdxPosition: [2, 1],
+        CarIdxLastLapTime: [-1, leaderLastLap],
+        CarIdxOnPitRoad: [false, false],
+      });
+    };
+    push(0, 1, 0.2, 0.2, SDK_STATE_RACING, 96);
+    const session1 = trackLaps(frames, { playerCarIdx: PLAYER });
+    expect(session1.state.last).toEqual({ timeS: 0, dist: 0.2, lap: 2 });
+    expect(session1.state.sessionNum).toBe(1);
+
+    for (let sample = 1; sample <= 5; sample += 1) {
+      push(sample / HZ, 2, -1, 0.2 + sample / 100, 3, -1);
+    }
+    const duringInvalid = trackLaps(frames, { playerCarIdx: PLAYER });
+    expect(duringInvalid.state.last).toEqual({ timeS: 0, dist: 0.2, lap: 2 });
+    expect(duringInvalid.state.sessionNum).toBe(1);
+
+    const greenAt = 6 / HZ;
+    push(greenAt, 2, 0, 0, SDK_STATE_RACING, 150);
+    const playerLap = 60 * HZ;
+    for (let sample = 1; sample <= playerLap * 2; sample += 1) {
+      push(
+        greenAt + sample / HZ,
+        2,
+        (sample % playerLap) / playerLap,
+        (0.4 * sample) / playerLap,
+        SDK_STATE_RACING,
+        150,
+      );
+    }
+    const raced = trackLaps(frames, { playerCarIdx: PLAYER });
+    const last = frames[frames.length - 1] as TrackerFrame;
+    expect(raced.state.sessionNum).toBe(2);
+    expect(raced.state.sawNonRacing).toBe(true);
+    expect(raced.state.cars[1]?.lapTimes).toEqual([]);
+    expect(playerLapTimeS(raced.state)).toBeCloseTo(60, 9);
+    expect(lapsLeft(raced.state, last)).toEqual({
+      status: "unknown",
+      reasons: ["unknown_leader_lap_time"],
     });
   });
 

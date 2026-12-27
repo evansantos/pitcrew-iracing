@@ -437,6 +437,13 @@ export interface LapTrackerState {
    * `CarIdxLastLapTime` may still be the pace lap.
    */
   readonly sawNonRacing: boolean;
+  /**
+   * `SessionNum` that `sawNonRacing` belongs to. An invalid frame can
+   * observe formation for a new session before the first valid frame of
+   * that session arrives; the later session-change reset keeps the flag
+   * only when this matches the new `SessionNum`.
+   */
+  readonly sawNonRacingSessionNum: number | null;
   /** Null while no checkered flag shows. */
   readonly checkered: CheckeredState | null;
   /**
@@ -544,6 +551,7 @@ export function initialTrackerState(
     refuel: null,
     cars: [],
     sawNonRacing: false,
+    sawNonRacingSessionNum: null,
     checkered: null,
     lastCheckered: null,
     tireWear: null,
@@ -933,24 +941,39 @@ function carOnPitRoad(
   return false;
 }
 
+/** Mark in-progress car laps as caution without moving a clock. */
+function markCarsOnCaution(
+  cars: readonly (CarClock | null)[],
+): readonly (CarClock | null)[] {
+  return cars.map((clock) =>
+    clock === null || clock.startedOnCaution
+      ? clock
+      : { ...clock, startedOnCaution: true },
+  );
+}
+
 function updateCars(
   cars: readonly (CarClock | null)[],
   frame: TrackerFrame,
   options: ResolvedOptions,
 ): readonly (CarClock | null)[] {
   const dists = frame.CarIdxLapDistPct;
+  const onCaution = cautionShows(frame);
   if (dists === undefined) {
-    return cars;
+    return onCaution ? markCarsOnCaution(cars) : cars;
   }
   const time = frame.SessionTime;
   return dists.map((dist, carIdx): CarClock | null => {
     const previous = cars[carIdx] ?? null;
     const lapTimes = previous?.lapTimes ?? [];
     const onPit = carOnPitRoad(frame, options, carIdx);
-    const onCaution = cautionShows(frame);
     if (!validLapDist(dist)) {
       // Ignore the sample. Clearing the clock would lose a finish the flag
-      // has not caught up with yet.
+      // has not caught up with yet. A caution bit still belongs to the lap
+      // in progress, even though this sample cannot move the clock.
+      if (previous !== null && onCaution && !previous.startedOnCaution) {
+        return { ...previous, startedOnCaution: true };
+      }
       return previous;
     }
     const fresh: CarClock = {
@@ -1039,21 +1062,38 @@ export function stepTracker(
   const events: TrackerEvent[] = [];
 
   if (!isValidFrame(frame)) {
-    // Keep `last` so a gap that starts or ends on a bad frame is still a
-    // time gap on the next valid one: the tyre check and a finish under
-    // the flag both need that.
+    // Keep `last` and `sessionNum` so a gap that starts or ends on a bad
+    // frame is still a time gap on the next valid one, and so a session
+    // change on that valid frame still clears the old session. The old
+    // session's tracking clock must not move.
     // SessionState below racing still counts: if every formation frame is
     // invalid (LapDistPct -1), sawNonRacing would otherwise stay false and
     // the pace-lap LastLapTime would be used after green.
-    const sawNonRacing =
-      state.sawNonRacing ||
-      (frame.SessionState !== undefined &&
-        frame.SessionState < SESSION_STATE.RACING);
+    const frameSession = frame.SessionNum ?? state.sessionNum;
+    const newSession =
+      state.started &&
+      frame.SessionNum !== undefined &&
+      frame.SessionNum !== state.sessionNum;
+    // A new SessionNum on an invalid frame starts a fresh observation.
+    // Old-session formation must not carry into a racing join.
+    let sawNonRacing = newSession ? false : state.sawNonRacing;
+    let sawNonRacingSessionNum = newSession
+      ? null
+      : state.sawNonRacingSessionNum;
+    if (
+      frame.SessionState !== undefined &&
+      frame.SessionState < SESSION_STATE.RACING
+    ) {
+      sawNonRacing = true;
+      sawNonRacingSessionNum = frameSession;
+    }
     return {
       state: {
         ...state,
         best: null,
         sawNonRacing,
+        sawNonRacingSessionNum,
+        cars: cautionShows(frame) ? markCarsOnCaution(state.cars) : state.cars,
         lap: {
           ...withReason(state.lap, "invalid_frame"),
           startTimeS: null,
@@ -1081,6 +1121,7 @@ export function stepTracker(
   let refuel = state.refuel;
   let cars = state.cars;
   let sawNonRacing = state.sawNonRacing;
+  let sawNonRacingSessionNum = state.sawNonRacingSessionNum;
   let checkered = state.checkered;
   let lastCheckered = state.lastCheckered;
   let tireWear = state.tireWear;
@@ -1151,7 +1192,11 @@ export function stepTracker(
       fuelMin = null;
       refuel = null;
       cars = [];
-      sawNonRacing = false;
+      // Keep a formation observation already recorded for this SessionNum
+      // on invalid frames. An observation from the old session is dropped.
+      sawNonRacing =
+        state.sawNonRacing && state.sawNonRacingSessionNum === sessionNum;
+      sawNonRacingSessionNum = sawNonRacing ? sessionNum : null;
       checkered = null;
       lastCheckered = null;
       tireWear = null;
@@ -1273,6 +1318,7 @@ export function stepTracker(
   ) {
     lap = withReason(lap, "not_racing");
     sawNonRacing = true;
+    sawNonRacingSessionNum = sessionNum;
   }
   if (frame.PlayerTrackSurface === TRACK_SURFACE.OFF_TRACK) {
     lap = withReason(lap, "off_track");
@@ -1403,6 +1449,7 @@ export function stepTracker(
       refuel,
       cars: updateCars(cars, frame, options),
       sawNonRacing,
+      sawNonRacingSessionNum,
       checkered,
       lastCheckered,
       tireWear,
