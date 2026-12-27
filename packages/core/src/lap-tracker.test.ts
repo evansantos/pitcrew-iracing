@@ -2900,6 +2900,245 @@ describe("reconnect gaps (EVA-82)", () => {
     });
   });
 
+  it("a P1 stall reconnect with no crossing seen still plans one more lap", () => {
+    // Player is P1 and has never crossed since tracking began. Distances
+    // are in the frame, so the missing-distance shortcut cannot take the
+    // flag. After a stall reconnect under the flag, SessionLapsRemainEx is
+    // 0; passing that through would under-fuel. Plan one more lap.
+    const p1 = { CarIdxPosition: [1, 2] };
+    const frames = [
+      flagged(0, 0.68, {
+        ...p1,
+        Lap: 5,
+        CarIdxLapDistPct: [0.68, 0.4],
+      }),
+      flagged(0.5, 0.7, {
+        ...p1,
+        Lap: 5,
+        CarIdxLapDistPct: [0.7, 0.42],
+      }),
+      flagged(50.5, 0.05, {
+        ...p1,
+        ...checkered,
+        SessionLapsRemainEx: 0,
+        Lap: 6,
+        OnPitRoad: true,
+        PlayerCarInPitStall: true,
+        CarIdxLapDistPct: [0.05, 0.1],
+      }),
+    ];
+    const { state } = trackLaps(frames, { playerCarIdx: PLAYER });
+    const last = frames[frames.length - 1] as TrackerFrame;
+    expect(state.checkered?.finished).toBe(false);
+    expect(lapsLeft(state, last)).toMatchObject({
+      lapsRemaining: 1,
+      finished: false,
+    });
+  });
+
+  it("a P1 stall reconnect with no crossing since the last gap still plans one more lap", () => {
+    // An earlier crossing is wiped by a later on-track gap. The next stall
+    // reconnect under the flag is the same no-crossing case as a first join.
+    const p1 = { CarIdxPosition: [1, 2] };
+    const frames = [
+      flagged(0, 0.96, { ...p1, CarIdxLapDistPct: [0.96, 0.4] }),
+      flagged(0.5, 0.99, { ...p1, CarIdxLapDistPct: [0.99, 0.42] }),
+      flagged(1, 0.02, { ...p1, Lap: 10, CarIdxLapDistPct: [0.02, 0.44] }),
+      flagged(1.5, 0.2, { ...p1, Lap: 10, CarIdxLapDistPct: [0.2, 0.46] }),
+      flagged(40, 0.5, { ...p1, Lap: 10, CarIdxLapDistPct: [0.5, 0.5] }),
+      flagged(40.5, 0.52, { ...p1, Lap: 10, CarIdxLapDistPct: [0.52, 0.52] }),
+      flagged(90.5, 0.05, {
+        ...p1,
+        ...checkered,
+        SessionLapsRemainEx: 0,
+        Lap: 11,
+        OnPitRoad: true,
+        PlayerCarInPitStall: true,
+        CarIdxLapDistPct: [0.05, 0.1],
+      }),
+    ];
+    const { state } = trackLaps(frames, { playerCarIdx: PLAYER });
+    const last = frames[frames.length - 1] as TrackerFrame;
+    expect(state.checkered?.finished).toBe(false);
+    expect(lapsLeft(state, last)).toMatchObject({
+      lapsRemaining: 1,
+      finished: false,
+    });
+  });
+
+  it("a tow that advances Lap with unknown pit status does not finish", () => {
+    // Pit status unknown is not proof of a line crossing. Crediting the
+    // Lap advance would finish a car that may still have the lap to run.
+    // Err toward one extra lap; a real capture can settle the tow later
+    // (EVA-63).
+    const withoutPit = (
+      timeS: number,
+      dist: number,
+      extra: Partial<TrackerFrame> = {},
+    ): TrackerFrame => {
+      const { OnPitRoad: _onPit, ...rest } = flagged(timeS, dist, extra);
+      return rest;
+    };
+    const frames = [
+      withoutPit(0, 0.8),
+      withoutPit(0.5, 0.82, { ...checkered, SessionLapsRemainEx: 0 }),
+      withoutPit(30, 0.05, {
+        ...checkered,
+        SessionLapsRemainEx: 0,
+        Lap: 10,
+        PlayerCarTowTime: 20,
+      }),
+    ];
+    const { state } = trackLaps(frames, { playerCarIdx: PLAYER });
+    const last = frames[frames.length - 1] as TrackerFrame;
+    expect(state.onPitRoad).toBeNull();
+    expect(state.checkered).toEqual({ finished: false, leaderTaken: true });
+    expect(lapsLeft(state, last)).toMatchObject({
+      kind: "checkered",
+      lapsRemaining: 1,
+      finished: false,
+    });
+  });
+
+  it("a P1 tow with unknown pit status after an earlier crossing does not finish", () => {
+    // Samples stay continuous after the crossing so lastCrossS is still
+    // set on the reconnect frame. Unknown pit status must skip the P1
+    // late-flag finish, the same way a known stall reconnect does.
+    const p1 = { CarIdxPosition: [1, 2] };
+    const withoutPit = (
+      timeS: number,
+      dist: number,
+      extra: Partial<TrackerFrame> = {},
+    ): TrackerFrame => {
+      const { OnPitRoad: _onPit, ...rest } = flagged(timeS, dist, extra);
+      return rest;
+    };
+    const frames = [
+      withoutPit(0, 0.96, { ...p1, CarIdxLapDistPct: [0.96, 0.4] }),
+      withoutPit(0.5, 0.99, { ...p1, CarIdxLapDistPct: [0.99, 0.42] }),
+      withoutPit(1, 0.02, {
+        ...p1,
+        Lap: 10,
+        CarIdxLapDistPct: [0.02, 0.44],
+      }),
+    ];
+    let dist = 0.02;
+    let timeS = 1.5;
+    while (dist < 0.7) {
+      dist = Math.min(0.7, dist + 0.04);
+      frames.push(
+        withoutPit(timeS, dist, {
+          ...p1,
+          Lap: 10,
+          CarIdxLapDistPct: [dist, 0.5],
+        }),
+      );
+      timeS += 0.5;
+    }
+    frames.push(
+      withoutPit(timeS + 50, 0.05, {
+        ...p1,
+        ...checkered,
+        SessionLapsRemainEx: 0,
+        Lap: 11,
+        PlayerCarTowTime: 20,
+        CarIdxLapDistPct: [0.05, 0.1],
+      }),
+    );
+    const { state } = trackLaps(frames, { playerCarIdx: PLAYER });
+    const last = frames[frames.length - 1] as TrackerFrame;
+    expect(state.checkered?.finished).toBe(false);
+    expect(lapsLeft(state, last)).toMatchObject({
+      lapsRemaining: 1,
+      finished: false,
+    });
+  });
+
+  it("P1 pit exit then the next line crossing finishes after a stall reconnect", () => {
+    // Same path as the non-leader pit-exit test, with the player in P1 and
+    // an earlier crossing, matching the existing P1 stall-reconnect probe.
+    const p1 = { CarIdxPosition: [1, 2] };
+    const frames = [
+      flagged(0, 0.96, p1),
+      flagged(0.5, 0.99, p1),
+      flagged(1, 0.02, { ...p1, Lap: 10 }),
+      flagged(1.5, 0.2, { ...p1, Lap: 10 }),
+      flagged(20, 0.7, { ...p1, Lap: 10 }),
+      flagged(70, 0.05, {
+        ...p1,
+        ...checkered,
+        SessionLapsRemainEx: 0,
+        Lap: 11,
+        OnPitRoad: true,
+        PlayerCarInPitStall: true,
+        PlayerCarTowTime: 20,
+      }),
+      flagged(70.5, 0.08, {
+        ...p1,
+        ...checkered,
+        SessionLapsRemainEx: 0,
+        Lap: 11,
+        OnPitRoad: true,
+      }),
+      flagged(71, 0.12, {
+        ...p1,
+        ...checkered,
+        SessionLapsRemainEx: 0,
+        Lap: 11,
+      }),
+    ];
+    let dist = 0.12;
+    let timeS = 71.5;
+    while (dist < 0.96) {
+      dist = Math.min(0.96, dist + 0.04);
+      frames.push(
+        flagged(timeS, dist, {
+          ...p1,
+          ...checkered,
+          SessionLapsRemainEx: 0,
+          Lap: 11,
+        }),
+      );
+      timeS += 0.5;
+    }
+    frames.push(
+      flagged(timeS, 0.99, {
+        ...p1,
+        ...checkered,
+        SessionLapsRemainEx: 0,
+        Lap: 11,
+      }),
+      flagged(timeS + 0.5, 0.02, {
+        ...p1,
+        ...checkered,
+        SessionLapsRemainEx: 0,
+        Lap: 12,
+      }),
+    );
+    const afterReconnect = trackLaps(frames.slice(0, 6), {
+      playerCarIdx: PLAYER,
+    });
+    expect(afterReconnect.state.checkered).toEqual({
+      finished: false,
+      leaderTaken: true,
+    });
+    expect(
+      lapsLeft(afterReconnect.state, frames[5] as TrackerFrame),
+    ).toMatchObject({
+      kind: "checkered",
+      lapsRemaining: 1,
+      finished: false,
+    });
+    const { state } = trackLaps(frames, { playerCarIdx: PLAYER });
+    const last = frames[frames.length - 1] as TrackerFrame;
+    expect(state.checkered).toEqual({ finished: true, leaderTaken: true });
+    expect(lapsLeft(state, last)).toMatchObject({
+      kind: "checkered",
+      lapsRemaining: 0,
+      finished: true,
+    });
+  });
+
   it("a backwards clock across the line does not finish the player", () => {
     const frames = [
       flagged(10, 0.8),
