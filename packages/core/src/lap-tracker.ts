@@ -13,8 +13,9 @@
  * counter only labels a lap.
  *
  * Fuel per lap: the median of green-lap fuel deltas in the current stint. A
- * stint starts at the first frame off pit road, at every pit exit, and at a
- * fuel jump off pit road (a reset). The median keeps the last stint's laps
+ * stint starts at the first frame off pit road, at every pit exit, at a
+ * fuel jump off pit road (a reset), and when a time gap hid a stop that
+ * tyre wear shows (a missed stop). The median keeps the last stint's laps
  * while the car is in the pits, so a fill can still be planned there, and
  * starts empty when the next stint starts. It needs no fuel density.
  *
@@ -84,6 +85,22 @@ export interface TrackerFrame {
   CarIdxPosition?: readonly number[];
   /** Seconds. Used for the leader's lap time until one is measured here. */
   CarIdxLastLapTime?: readonly number[];
+  /**
+   * Tread remaining, 0 to 1, 1 is new. Optional: a time gap with no wear
+   * cannot show a tyre-only stop. A jump up after a gap is a new set.
+   */
+  LFwearL?: number;
+  LFwearM?: number;
+  LFwearR?: number;
+  RFwearL?: number;
+  RFwearM?: number;
+  RFwearR?: number;
+  LRwearL?: number;
+  LRwearM?: number;
+  LRwearR?: number;
+  RRwearL?: number;
+  RRwearM?: number;
+  RRwearR?: number;
 }
 
 export interface LapTrackerOptions {
@@ -173,6 +190,13 @@ export const UNLIMITED_TIME_S = 604800;
 export const DEFAULT_REFUEL_THRESHOLD_LITERS = 0.5;
 
 /**
+ * Rise in the lowest tyre-wear reading that counts as a new set after a
+ * time gap. Wear only falls during a stint, so a jump this large is a stop
+ * the tracker did not see.
+ */
+export const TIRE_CHANGE_WEAR_JUMP = 0.02;
+
+/**
  * Fuel density limits for `DriverCarFuelKgPerLtr`, kg per liter. Road fuels
  * sit around 0.72 to 0.85; outside this range the value is treated as bad.
  */
@@ -216,8 +240,16 @@ export type LapExclusionReason =
    */
   | "not_racing";
 
-export type StintStartCause = "session_start" | "pit_exit" | "refuel";
-export type StintEndCause = "pit_entry" | "refuel" | "session_change";
+export type StintStartCause =
+  | "session_start"
+  | "pit_exit"
+  | "refuel"
+  | "missed_stop";
+export type StintEndCause =
+  | "pit_entry"
+  | "refuel"
+  | "session_change"
+  | "missed_stop";
 
 export interface LapCompletedEvent {
   type: "lap_completed";
@@ -373,6 +405,11 @@ export interface LapTrackerState {
   readonly cars: readonly (CarClock | null)[];
   /** Null while no checkered flag shows. */
   readonly checkered: CheckeredState | null;
+  /**
+   * Lowest tread remaining seen on the last frame that had wear. Null until
+   * one is known, and after a session change with no wear.
+   */
+  readonly tireWear: number | null;
 }
 
 export interface TrackerStep {
@@ -442,6 +479,7 @@ export function initialTrackerState(
     refuel: null,
     cars: [],
     checkered: null,
+    tireWear: null,
   };
 }
 
@@ -492,6 +530,39 @@ function isValidFrame(frame: TrackerFrame): boolean {
     Number.isFinite(frame.FuelLevel) &&
     frame.FuelLevel >= 0
   );
+}
+
+const TIRE_WEAR_KEYS = [
+  "LFwearL",
+  "LFwearM",
+  "LFwearR",
+  "RFwearL",
+  "RFwearM",
+  "RFwearR",
+  "LRwearL",
+  "LRwearM",
+  "LRwearR",
+  "RRwearL",
+  "RRwearM",
+  "RRwearR",
+] as const;
+
+/** Lowest valid tread remaining on the frame, or null when none is sent. */
+function minTireWear(frame: TrackerFrame): number | null {
+  let min: number | null = null;
+  for (const key of TIRE_WEAR_KEYS) {
+    const value = frame[key];
+    if (
+      value === undefined ||
+      !Number.isFinite(value) ||
+      value < 0 ||
+      value > 1
+    ) {
+      continue;
+    }
+    min = min === null ? value : Math.min(min, value);
+  }
+  return min;
 }
 
 function pitStatus(
@@ -777,7 +848,9 @@ export function stepTracker(
   let refuel = state.refuel;
   let cars = state.cars;
   let checkered = state.checkered;
+  let tireWear = state.tireWear;
   let crossed = false;
+  const wear = minTireWear(frame);
 
   const endStint = (cause: StintEndCause, lapNumber: number): void => {
     if (stint === null) {
@@ -841,6 +914,15 @@ export function stepTracker(
       refuel = null;
       cars = [];
       checkered = null;
+      tireWear = null;
+    } else if (
+      breakReason === "time_gap" &&
+      last !== null &&
+      (frame.Lap > last.lap || wrapChange(last.dist, dist) === 1)
+    ) {
+      // The line was crossed while no frames arrived. Checkered uses this
+      // the same way as a wrap seen sample by sample.
+      crossed = true;
     }
   } else {
     wraps += wrapChange(last.dist, dist);
@@ -903,6 +985,7 @@ export function stepTracker(
   // 2. Pit road and stints.
   const onPit = pitStatus(frame, options);
   const wasOnPit = breakReason === "session_change" ? null : state.onPitRoad;
+  const stintCountBeforePits = stintCount;
   if (!state.started || breakReason === "session_change") {
     if (onPit === true) {
       lap = withReason(lap, "out_lap");
@@ -980,6 +1063,25 @@ export function stepTracker(
     fuelMin = { liters: fuel, timeS: time };
   }
 
+  // A stop done entirely in a time gap: no pit edge, and fuel may be
+  // unchanged. A jump in tread remaining is a new set, so a new stint.
+  // A fuel jump already started one; do not start a second.
+  if (
+    breakReason === "time_gap" &&
+    stint !== null &&
+    onPit !== true &&
+    stintCount === stintCountBeforePits &&
+    tireWear !== null &&
+    wear !== null &&
+    wear - tireWear > TIRE_CHANGE_WEAR_JUMP
+  ) {
+    endStint("missed_stop", frame.Lap);
+    startStint("missed_stop");
+  }
+  if (wear !== null) {
+    tireWear = wear;
+  }
+
   // 5. Checkered flag.
   checkered = nextCheckered(checkered, frame, options, cars, crossed);
 
@@ -1003,6 +1105,7 @@ export function stepTracker(
       refuel,
       cars: updateCars(cars, frame, options),
       checkered,
+      tireWear,
     },
     events,
   };
@@ -1032,6 +1135,24 @@ export function stintFuelPerLap(
   state: LapTrackerState,
 ): FuelPerLapSample | null {
   return stintSample(state.stintLaps);
+}
+
+/**
+ * A driver swap the frames did not show as a pit stop. Starts a new stint
+ * and clears the fuel median. No-op before the first frame, and in the
+ * pits: pit exit already starts the next stint.
+ */
+export function noteDriverChange(state: LapTrackerState): LapTrackerState {
+  if (!state.started || state.stint === null) {
+    return state;
+  }
+  const stint = state.stintCount + 1;
+  return {
+    ...state,
+    stint,
+    stintCount: stint,
+    stintLaps: [],
+  };
 }
 
 /** Median of the player's last green lap times. Null before the first one. */
@@ -1117,9 +1238,8 @@ export type LapsLeftUnknownReason =
 /**
  * What `lapsRemaining` counts differs by kind, because the sources differ:
  *
- * - `checkered`: once the leader has taken the flag, laps the player still
- *   has to start, counting the one in progress: 1, or 0 once they crossed
- *   under the flag.
+ * - `checkered`: once the leader has taken the flag, laps left to complete,
+ *   including the current one: 1, or 0 once they crossed under the flag.
  * - `timed`: the same, worked out here from the leader's clock and the
  *   player's lap time.
  * - `laps`: `SessionLapsRemainEx` passed through unchanged. It is iRacing's
@@ -1161,8 +1281,7 @@ export type LapsLeft =
       status: "ok";
       kind: "timed";
       /**
-       * Player line crossings until the flag, counting the current lap: the
-       * laps the player still has to start.
+       * Laps left to complete, including the current one.
        */
       lapsRemaining: number;
       secondsRemaining: number;
@@ -1182,10 +1301,10 @@ export type LapsLeft =
   | { status: "unknown"; reasons: LapsLeftUnknownReason[] };
 
 /**
- * Laps the player still has to start. Once the leader has taken the
- * checkered flag, that is the lap in progress, or none once the player has
- * crossed under it. A flag bit before the leader crosses does not change
- * the count.
+ * Laps left to complete, including the current one. Once the leader has
+ * taken the checkered flag, that is the lap in progress, or none once the
+ * player has crossed under it. A flag bit before the leader crosses does
+ * not change the count.
  * Otherwise lap-limited sessions use `SessionLapsRemainEx`. Timed sessions
  * (32767) follow the overall leader's clock: the race ends at the leader's
  * first crossing at or after zero. The leader is the car with

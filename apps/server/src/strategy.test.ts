@@ -36,6 +36,7 @@ const DT = 0.1;
 function sessionInfo(
   carIdx: number,
   fuelKgPerLiter?: number,
+  displayName?: string,
 ): SessionInfoMessage {
   const base = canonical.sessionInfo;
   return {
@@ -47,6 +48,7 @@ function sessionInfo(
         ...base.payload.player,
         carIdx,
         ...(fuelKgPerLiter === undefined ? {} : { fuelKgPerLiter }),
+        ...(displayName === undefined ? {} : { displayName }),
       },
     },
   };
@@ -666,5 +668,71 @@ describe("StrategyEngine: reconnect grace (EVA-72)", () => {
     engine.releaseLater(SESSION);
     await new Promise((resolve) => setTimeout(resolve, 30));
     expect(engine.size).toBe(0);
+  });
+
+  it("starts a new stint when tyre wear jumps across a reconnect gap (EVA-82)", () => {
+    const { engine } = setup();
+    expect(engine.trackerFor(SESSION)?.stint).toBe(2);
+    engine.releaseLater(SESSION);
+    const worn = {
+      LFwearL: 0.8,
+      LFwearM: 0.8,
+      LFwearR: 0.8,
+      RFwearL: 0.8,
+      RFwearM: 0.8,
+      RFwearR: 0.8,
+      LRwearL: 0.8,
+      LRwearM: 0.8,
+      LRwearR: 0.8,
+      RRwearL: 0.8,
+      RRwearM: 0.8,
+      RRwearR: 0.8,
+    };
+    // The drive used the fixture's ~0.96 wear. Drop it on a continuous
+    // frame so the later jump is a new set, not noise.
+    engine.accept(
+      frame({
+        i: 213,
+        progress: END + STEP,
+        fuel: 30,
+        onPit: false,
+        extra: worn,
+      }),
+    );
+    engine.releaseLater(SESSION);
+    const next = engine.accept(
+      frame({
+        i: 500,
+        progress: END + STEP * 2,
+        fuel: 29.8,
+        onPit: false,
+        extra: {
+          LFwearL: 0.99,
+          LFwearM: 0.99,
+          LFwearR: 0.99,
+          RFwearL: 0.99,
+          RFwearM: 0.99,
+          RFwearR: 0.99,
+          LRwearL: 0.99,
+          LRwearM: 0.99,
+          LRwearR: 0.99,
+          RRwearL: 0.99,
+          RRwearM: 0.99,
+          RRwearR: 0.99,
+        },
+      }),
+    );
+    expect(engine.trackerFor(SESSION)?.stint).toBe(3);
+    expect(engine.trackerFor(SESSION)?.stintLaps).toEqual([]);
+    expect(next?.payload.fuel.status).toBe("insufficient_data");
+  });
+
+  it("starts a new stint when session info names another driver (EVA-82)", () => {
+    const { engine } = setup();
+    expect(engine.trackerFor(SESSION)?.stintLaps.length).toBeGreaterThan(0);
+    engine.accept(sessionInfo(1, undefined, "Relief Driver"));
+    expect(engine.trackerFor(SESSION)?.stint).toBe(3);
+    expect(engine.trackerFor(SESSION)?.stintLaps).toEqual([]);
+    expect(engine.trackerFor(SESSION)?.options.playerCarIdx).toBe(1);
   });
 });
