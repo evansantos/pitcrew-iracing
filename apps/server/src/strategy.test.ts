@@ -321,6 +321,201 @@ describe("StrategyEngine", () => {
   });
 });
 
+// iRacing SDK header values, written out so the tests do not lean on core's
+// constants: irsdk_checkered is SessionFlags bit 0, IRSDK_UNLIMITED_TIME is
+// 604800 s.
+const SDK_CHECKERED = 0x0001;
+const SDK_UNLIMITED_TIME = 604800;
+
+interface TimedInput {
+  i: number;
+  sessionTime: number;
+  sessionNum: number;
+  progress: number;
+  fuel: number;
+  /** Car 0, the overall leader. */
+  leaderProgress: number;
+  timeRemain: number;
+  flags?: number;
+  lapTimes?: [number, number];
+}
+
+/** Timed race frame. The player is car 1 and runs second to car 0. */
+function timedFrame(input: TimedInput): RelayRawFrameMessage {
+  const base = canonical.relayRawFrame;
+  const lap = Math.floor(input.progress);
+  const dist = input.progress - lap;
+  const leaderDist = input.leaderProgress - Math.floor(input.leaderProgress);
+  return {
+    ...base,
+    sessionId: SESSION,
+    seq: input.i,
+    payload: {
+      ...base.payload,
+      SessionTime: input.sessionTime,
+      SessionNum: input.sessionNum,
+      SessionState: 4,
+      SessionFlags: input.flags ?? 0,
+      SessionLapsRemainEx: 32767,
+      SessionTimeRemain: input.timeRemain,
+      Lap: lap,
+      LapDistPct: dist,
+      FuelLevel: input.fuel,
+      FuelLevelPct: input.fuel / TANK,
+      PlayerCarInPitStall: false,
+      CarIdxLapDistPct: [leaderDist, dist],
+      CarIdxPosition: [1, 2],
+      CarIdxOnPitRoad: [false, false],
+      CarIdxLastLapTime: input.lapTimes ?? [2.5, 2.5],
+    },
+  };
+}
+
+describe("StrategyEngine: end of session and session changes", () => {
+  it("counts only the current lap once the leader takes the checkered flag (EVA-67)", () => {
+    // Both cars on 2.5 s laps (0.04 a frame), 3 L a lap for the player. The
+    // leader is a lap up and 0.04 behind on track: it crosses at frame 125.5,
+    // just after the player starts its last lap at frame 124.5. The clock
+    // hits zero at frame 115, so the leader's crossing is the flag.
+    const engine = new StrategyEngine();
+    engine.accept(sessionInfo(1));
+    const flagAt = 126;
+    const fuelAt = (progress: number): number => 18.62 - 3 * (progress - 0.02);
+    const messages = new Map<number, StrategyMessage | null>();
+    for (let i = 0; i <= 151; i += 1) {
+      const progress = 0.02 + i * STEP;
+      const sessionTime = 100 + i * DT;
+      messages.set(
+        i,
+        engine.accept(
+          timedFrame({
+            i,
+            sessionTime,
+            sessionNum: 2,
+            progress,
+            fuel: fuelAt(progress),
+            leaderProgress: progress + 0.96,
+            timeRemain: Math.max(0, 111.5 - sessionTime),
+            flags: i >= flagAt ? SDK_CHECKERED : 0,
+          }),
+        ),
+      );
+    }
+    // At the flag: 0.06 into the last lap with 3.5 L. 0.94 of a lap at 3 L
+    // is 2.82 L, so it reaches the line. Before the fix the leader's next
+    // line was taken as the flag, 2 laps: 5.82 L, 2.32 L to add.
+    const atFlag = messages.get(flagAt)?.payload.fuel;
+    expect(atFlag?.litersRemaining).toBeCloseTo(3.5, 9);
+    expect(atFlag).toMatchObject({
+      status: "estimated",
+      litersPerLap: expect.closeTo(3, 6),
+      litersToAdd: 0,
+      canFinish: true,
+    });
+    // Past the line under the flag: done, nothing to add.
+    const done = messages.get(151)?.payload.fuel;
+    expect(done).toMatchObject({
+      status: "estimated",
+      litersToAdd: 0,
+      canFinish: true,
+    });
+    expect(engine.trackerFor(SESSION)?.checkered).toEqual({ finished: true });
+  });
+
+  it("plans the race from race laps only after practice (EVA-66)", () => {
+    // Frames 1 s apart. Practice (session 1): 110 s laps at 3 L. Race
+    // (session 2): SessionTime starts again, 80 L, 90 s laps at 3 L. The
+    // leader (car 0) runs half a lap ahead at the same pace in each.
+    const practiceLaps = (engine: StrategyEngine): void => {
+      for (let t = 0; t <= 4 * 110; t += 1) {
+        const progress = 0.5 + t / 110;
+        engine.accept(
+          timedFrame({
+            i: t,
+            sessionTime: t,
+            sessionNum: 1,
+            progress,
+            fuel: 20 - 3 * (t / 110),
+            leaderProgress: progress + 0.5,
+            timeRemain: 1800 - t,
+            lapTimes: [110, 110],
+          }),
+        );
+      }
+    };
+    const race = (engine: StrategyEngine): StrategyMessage | null => {
+      let first: StrategyMessage | null = null;
+      for (let t = 0; t <= 3 * 90; t += 1) {
+        const progress = 0.95 + t / 90;
+        const message = engine.accept(
+          timedFrame({
+            i: 1000 + t,
+            sessionTime: t,
+            sessionNum: 2,
+            progress,
+            fuel: 80 - 3 * (t / 90),
+            leaderProgress: progress + 0.5,
+            timeRemain: 3785 - t,
+            lapTimes: [90, 90],
+          }),
+        );
+        if (first === null && message?.payload.fuel.status === "estimated") {
+          first = message;
+        }
+      }
+      return first;
+    };
+
+    const afterPractice = new StrategyEngine();
+    afterPractice.accept(sessionInfo(1));
+    practiceLaps(afterPractice);
+    const first = race(afterPractice);
+
+    const raceOnly = new StrategyEngine();
+    raceOnly.accept(sessionInfo(1));
+    const clean = race(raceOnly);
+
+    // First estimate after two green race laps, 3600 s left. 90 s laps for
+    // both cars: about 41 laps at 3 L, 123 L, with about 73.8 L on board.
+    expect(clean?.payload.fuel).toMatchObject({
+      status: "estimated",
+      litersToAdd: expect.closeTo(49.17, 1),
+    });
+    expect(first?.payload.fuel).toEqual(clean?.payload.fuel);
+    const tracker = afterPractice.trackerFor(SESSION);
+    expect(tracker?.greenLapTimes.every((t) => Math.abs(t - 90) < 1e-6)).toBe(
+      true,
+    );
+  });
+
+  it("leaves the fuel block insufficient_data in a session with no time limit", () => {
+    const engine = new StrategyEngine();
+    engine.accept(sessionInfo(1));
+    const messages = record(engine, () => ({
+      SessionLapsRemainEx: 32767,
+      SessionTimeRemain: SDK_UNLIMITED_TIME,
+    }));
+    for (const message of messages.values()) {
+      expect(message?.payload.fuel.status).toBe("insufficient_data");
+    }
+  });
+
+  it("forgets the tank size when session info names another car", () => {
+    const engine = new StrategyEngine();
+    engine.accept(sessionInfo(1));
+    record(engine);
+    // The new car's frames never give a readable tank size.
+    engine.accept(sessionInfo(0));
+    const messages = record(engine, (progress) => ({
+      OnPitRoad: progress >= PIT_IN && progress < PIT_OUT,
+      FuelLevelPct: MIN_TANK_READ_PCT / 2,
+    }));
+    for (const message of messages.values()) {
+      expect(message?.payload.fuel.status).toBe("insufficient_data");
+    }
+  });
+});
+
 describe("tankFrom", () => {
   const base = canonical.relayRawFrame.payload;
 

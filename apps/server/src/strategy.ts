@@ -46,8 +46,9 @@ interface SessionStrategy {
  *
  * One tracker per session, in memory. The player's car index comes from
  * session info and is what lets the tracker read `CarIdxOnPitRoad`. A new car
- * index starts a new tracker. A `SessionNum` change is handled by the tracker
- * itself. `release` frees a session once its relay is gone.
+ * index starts a new tracker and forgets the tank size. A `SessionNum` change
+ * is handled by the tracker itself, which clears everything measured in the
+ * old session. `release` frees a session once its relay is gone.
  *
  * Every frame costs one `stepTracker` and one `planFuel`; nothing is
  * recomputed over history. LiveHub throttles what reaches viewers.
@@ -76,6 +77,7 @@ export class StrategyEngine {
       if (carIdx !== state.playerCarIdx) {
         state.playerCarIdx = carIdx;
         state.tracker = initialTrackerState({ playerCarIdx: carIdx });
+        state.tankLiters = null;
       }
       state.fuelKgPerLiter = fuelKgPerLiter ?? null;
       return null;

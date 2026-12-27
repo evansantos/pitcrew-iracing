@@ -82,6 +82,7 @@ export type {
 } from "./lap-tracker.js";
 export {
   CAUTION_FLAGS,
+  CHECKERED_FLAG,
   DEFAULT_REFUEL_THRESHOLD_LITERS,
   FUEL_DENSITY_RANGE,
   fuelUseRate,
@@ -89,10 +90,12 @@ export {
   lapsLeft,
   median,
   playerLapTimeS,
+  SESSION_STATE,
   stepTracker,
   stintFuelPerLap,
   TRACK_SURFACE,
   trackLaps,
+  UNLIMITED_TIME_S,
 } from "./lap-tracker.js";
 export type { AppLocale, UnitSystem, UserPreferences } from "./preferences.js";
 export {
