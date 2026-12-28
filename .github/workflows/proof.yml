@@ -1,0 +1,66 @@
+name: Proof
+
+# Runs the built app and does what a user does (docs/factory/features). Kept out
+# of ci.yml so a browser problem never hides a unit test result.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: proof-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  proof:
+    name: run the real app
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TURBO_TELEMETRY_DISABLED: "1"
+      NEXT_TELEMETRY_DISABLED: "1"
+      TESTCONTAINERS_RYUK_DISABLED: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Install Chromium
+        run: pnpm --filter @pitcrew/proof exec playwright install --with-deps --only-shell chromium
+
+      - name: Proof run
+        run: pnpm proof
+
+      - name: Put the summary on this run's page
+        if: ${{ !cancelled() }}
+        run: |
+          if [ -f apps/proof/evidence/summary.md ]; then
+            cat apps/proof/evidence/summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # The log is the quickest place for an agent to read what the pages said.
+      - name: Print what each page showed
+        if: ${{ !cancelled() }}
+        run: find apps/proof/evidence -name '*.txt' | sort | xargs -r tail -v -n +1
+
+      - name: Keep the evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: proof-evidence
+          path: |
+            apps/proof/evidence
+            apps/proof/test-results
+          retention-days: 14

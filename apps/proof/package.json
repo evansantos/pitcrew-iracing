@@ -1,0 +1,19 @@
+{
+  "name": "@pitcrew/proof",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "proof": "playwright test",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@pitcrew/protocol": "workspace:*",
+    "@pitcrew/server": "workspace:*",
+    "@playwright/test": "1.66.1",
+    "@types/node": "^24.10.1",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}

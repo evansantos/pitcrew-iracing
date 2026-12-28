@@ -12,7 +12,8 @@
     "typecheck": "turbo run typecheck",
     "test": "turbo run test",
     "lint": "biome check .",
-    "format": "biome check --write ."
+    "format": "biome check --write .",
+    "proof": "pnpm --filter @pitcrew/proof proof"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.9",
