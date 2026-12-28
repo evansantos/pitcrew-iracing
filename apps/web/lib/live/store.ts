@@ -43,6 +43,23 @@ export interface LiveState {
   sessionInfo: SessionInfoPayload | null;
   snapshot: DomainSnapshotPayload | null;
   strategy: StrategyPayload | null;
+  /**
+   * When `strategy` was sent, on this viewer's clock. Null before any. The
+   * server's own time can't be compared with a phone whose clock is wrong.
+   */
+  strategySentAt: number | null;
+  /** The same moment as the server wrote it, which tells a plan seen before. */
+  strategyStamp: string | null;
+  /**
+   * Whether a fuel message has already come over the current connection. The
+   * first one may be the server's replay of an old one. The rest are new.
+   */
+  strategyIsLive: boolean;
+  /**
+   * How far the server's clock is ahead of this viewer's, in milliseconds. The
+   * network's delay hides the exact figure, so this is the range it lies in.
+   */
+  serverAhead: { readonly atLeast: number; readonly atMost: number };
   /** Newest last, at most `MAX_LIVE_EVENTS`. */
   events: readonly LiveEvent[];
   /** Owners only. Spectators never receive viewer counts. */
@@ -55,6 +72,11 @@ export type LiveAction =
   | { type: "connecting"; reconnect: boolean }
   /** A socket opened. The server restarts `seq` at 0 on every connection. */
   | { type: "opened" }
+  /**
+   * The server's clock said `serverTime` at some moment between `askedAt`, on
+   * this viewer's clock, and now. Both in milliseconds since the epoch.
+   */
+  | { type: "server_time"; serverTime: number; askedAt: number }
   | { type: "message"; message: WireMessage }
   | { type: "ended"; reason: LiveEndReason }
   | { type: "reset" };
@@ -69,6 +91,10 @@ export function initialLiveState(sessionId: string | null = null): LiveState {
     sessionInfo: null,
     snapshot: null,
     strategy: null,
+    strategySentAt: null,
+    strategyStamp: null,
+    strategyIsLive: false,
+    serverAhead: { atLeast: 0, atMost: 0 },
     events: [],
     viewers: null,
     lastSeq: -1,
@@ -84,8 +110,14 @@ export function initialLiveState(sessionId: string | null = null): LiveState {
  *   wrong racer.
  * - Session info, snapshots and strategy are full replacements (the server
  *   replays the latest of each on connect). Events append.
+ *
+ * `now` is this viewer's clock when the action happened.
  */
-export function reduceLive(state: LiveState, action: LiveAction): LiveState {
+export function reduceLive(
+  state: LiveState,
+  action: LiveAction,
+  now: number,
+): LiveState {
   switch (action.type) {
     case "connecting": {
       if (state.status === "ended") {
@@ -98,17 +130,29 @@ export function reduceLive(state: LiveState, action: LiveAction): LiveState {
       if (state.status === "ended") {
         return state;
       }
-      return { ...state, status: "open", lastSeq: -1 };
+      return { ...state, status: "open", lastSeq: -1, strategyIsLive: false };
+    case "server_time":
+      return {
+        ...state,
+        serverAhead: {
+          atLeast: action.serverTime - now,
+          atMost: action.serverTime - action.askedAt,
+        },
+      };
     case "ended":
       return { ...state, status: "ended", endReason: action.reason };
     case "reset":
       return initialLiveState(state.sessionId);
     case "message":
-      return applyMessage(state, action.message);
+      return applyMessage(state, action.message, now);
   }
 }
 
-function applyMessage(state: LiveState, message: WireMessage): LiveState {
+function applyMessage(
+  state: LiveState,
+  message: WireMessage,
+  now: number,
+): LiveState {
   if (state.status === "ended" || message.seq <= state.lastSeq) {
     return state;
   }
@@ -126,7 +170,11 @@ function applyMessage(state: LiveState, message: WireMessage): LiveState {
     case "domain.snapshot":
       return { ...base, snapshot: message.payload };
     case "strategy.recommendation":
-      return { ...base, strategy: message.payload };
+      return {
+        ...base,
+        strategy: message.payload,
+        ...dateStrategy(state, message.sentAt, now),
+      };
     case "session.viewers":
       return { ...base, viewers: message.payload };
     case "event.pit":
@@ -142,6 +190,43 @@ function applyMessage(state: LiveState, message: WireMessage): LiveState {
   }
 }
 
+/**
+ * Puts a fuel message's `sentAt` on this viewer's clock. Its arrival says
+ * little: it may be a replay, or have waited in a frozen page.
+ *
+ * - The first of a connection may be a replay, so it gets the oldest date the
+ *   range allows and never looks newer than it is. If this viewer already had
+ *   that plan, its date doesn't get newer either.
+ * - The rest get the newest, so a slow ticket can't make a running stream look
+ *   old. No message arrives before it was sent, so each can narrow the range,
+ *   and a running stream soon makes it as exact as its own delay.
+ */
+function dateStrategy(
+  state: LiveState,
+  stamp: string,
+  now: number,
+): Pick<
+  LiveState,
+  "strategySentAt" | "strategyStamp" | "strategyIsLive" | "serverAhead"
+> {
+  const sentAt = Date.parse(stamp);
+  const atLeast = Math.max(state.serverAhead.atLeast, sentAt - now);
+  const atMost = Math.max(state.serverAhead.atMost, atLeast);
+  let date = sentAt - atLeast;
+  if (!state.strategyIsLive) {
+    date = sentAt - atMost;
+    if (state.strategySentAt !== null && state.strategyStamp === stamp) {
+      date = Math.min(date, state.strategySentAt);
+    }
+  }
+  return {
+    strategySentAt: date,
+    strategyStamp: stamp,
+    strategyIsLive: true,
+    serverAhead: { atLeast, atMost },
+  };
+}
+
 export interface LiveStore extends StoreApi<LiveState> {
   dispatch(action: LiveAction): void;
 }
@@ -152,7 +237,7 @@ export function createLiveStore(sessionId: string | null = null): LiveStore {
     ...store,
     dispatch: (action) => {
       const current = store.getState();
-      const next = reduceLive(current, action);
+      const next = reduceLive(current, action, Date.now());
       if (next !== current) {
         store.setState(next, true);
       }

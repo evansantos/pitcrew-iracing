@@ -169,7 +169,13 @@
     "yes": "Yes",
     "no": "Needs a stop",
     "insufficient": "Not enough laps yet for a fuel plan.",
-    "none": "No fuel plan on this stream yet."
+    "none": "No fuel plan on this stream yet.",
+    "lastUpdate": {
+      "second": "Last update {count, plural, one {# second} other {# seconds}} ago.",
+      "minute": "Last update {count, plural, one {# minute} other {# minutes}} ago.",
+      "hour": "Last update {count, plural, one {# hour} other {# hours}} ago."
+    },
+    "outOfDate": "The fuel numbers may be out of date."
   },
   "relay": {
     "metaTitle": "Relay · PitCrew",

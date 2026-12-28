@@ -169,7 +169,13 @@
     "yes": "Sim",
     "no": "Precisa parar",
     "insufficient": "Ainda não há voltas suficientes para um plano de combustível.",
-    "none": "Ainda não há plano de combustível neste fluxo."
+    "none": "Ainda não há plano de combustível neste fluxo.",
+    "lastUpdate": {
+      "second": "Última atualização há {count, plural, one {# segundo} other {# segundos}}.",
+      "minute": "Última atualização há {count, plural, one {# minuto} other {# minutos}}.",
+      "hour": "Última atualização há {count, plural, one {# hora} other {# horas}}."
+    },
+    "outOfDate": "Os números de combustível podem estar desatualizados."
   },
   "relay": {
     "metaTitle": "Relay · PitCrew",

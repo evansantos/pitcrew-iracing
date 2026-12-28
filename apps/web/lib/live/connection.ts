@@ -1,4 +1,4 @@
-import { parseWireMessage } from "@pitcrew/protocol";
+import { type ApiLiveTicket, parseWireMessage } from "@pitcrew/protocol";
 import { ApiError, ApiUnavailableError } from "../api";
 import type { LiveAction, LiveEndReason } from "./store";
 
@@ -15,7 +15,7 @@ export interface LiveConnectionOptions {
   /** `webEnv.wsUrl`. Null means no socket URL is configured. */
   wsUrl: string | null;
   /** Asks the API for a fresh ticket. Called before every attempt. */
-  getTicket: () => Promise<string>;
+  getTicket: () => Promise<ApiLiveTicket>;
   dispatch: (action: LiveAction) => void;
   createSocket?: (url: string) => LiveSocket;
   setTimer?: (run: () => void, ms: number) => unknown;
@@ -41,6 +41,12 @@ export const LIVE_CLOSE_REASONS: Readonly<Record<number, LiveEndReason>> = {
 
 /** 1013: too many viewers, or this client fell too far behind. */
 const TRY_AGAIN_LATER = 1013;
+
+/**
+ * How long a ticket lasts (`LIVE_TICKET_TTL_MS` in apps/server). It expires
+ * this long after the server made it, which tells the server's clock here.
+ */
+const TICKET_LIFETIME_MS = 30_000;
 
 export const LIVE_BACKOFF = {
   baseMs: 500,
@@ -124,7 +130,8 @@ export function startLiveConnection(
     });
     attempt += 1;
 
-    let ticket: string;
+    const askedAt = Date.now();
+    let ticket: ApiLiveTicket;
     try {
       ticket = await options.getTicket();
     } catch (error) {
@@ -142,9 +149,13 @@ export function startLiveConnection(
     if (stopped) {
       return;
     }
+    const serverTime = Date.parse(ticket.expiresAt) - TICKET_LIFETIME_MS;
+    if (Number.isFinite(serverTime)) {
+      options.dispatch({ type: "server_time", serverTime, askedAt });
+    }
 
     const current = createSocket(
-      `${options.wsUrl}/live?ticket=${encodeURIComponent(ticket)}`,
+      `${options.wsUrl}/live?ticket=${encodeURIComponent(ticket.ticket)}`,
     );
     socket = current;
     current.onopen = () => {

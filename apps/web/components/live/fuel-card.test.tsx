@@ -3,13 +3,16 @@ import { type FuelPlan, type FuelStrategyInput, planFuel } from "@pitcrew/core";
 import type { StrategyMessage } from "@pitcrew/protocol";
 import { act, cleanup, render, screen, within } from "@testing-library/react";
 import { NextIntlClientProvider } from "next-intl";
-import { afterEach, describe, expect, it } from "vitest";
+import { Profiler } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FuelCard } from "@/components/live/fuel-card";
-import { LiveStoreProvider } from "@/lib/live/provider";
+import { type LiveSocket, startLiveConnection } from "@/lib/live/connection";
+import { LiveStoreProvider, useLive } from "@/lib/live/provider";
 import { createLiveStore, type LiveStore } from "@/lib/live/store";
 import { live, SESSION } from "@/lib/live/test-fixtures";
 import { displayFuel } from "@/lib/units";
 import en from "@/messages/en.json";
+import ptBR from "@/messages/pt-BR.json";
 
 afterEach(() => {
   cleanup();
@@ -77,10 +80,17 @@ function recommendation(
   };
 }
 
-function setup(units: "metric" | "imperial" = "metric") {
+function setup(
+  units: "metric" | "imperial" = "metric",
+  locale: "en" | "pt-BR" = "en",
+) {
   const store = createLiveStore(SESSION);
   render(
-    <NextIntlClientProvider locale="en" messages={en} timeZone="UTC">
+    <NextIntlClientProvider
+      locale={locale}
+      messages={locale === "en" ? en : ptBR}
+      timeZone="UTC"
+    >
       <LiveStoreProvider store={store}>
         <FuelCard units={units} />
       </LiveStoreProvider>
@@ -205,4 +215,447 @@ describe("FuelCard", () => {
     setup();
     expect(card().getByText("No fuel plan on this stream yet.")).toBeTruthy();
   });
+});
+
+/** The card on a page that draws again on any change to the live state. */
+function Page({ onPage, onCard }: { onPage: () => void; onCard: () => void }) {
+  useLive((state) => state);
+  onPage();
+  return (
+    <Profiler id="card" onRender={onCard}>
+      <FuelCard units="metric" />
+    </Profiler>
+  );
+}
+
+describe("FuelCard when fuel messages stop", () => {
+  const NOW = Date.parse("2026-12-28T12:00:00.000Z");
+  const SECOND = 1000;
+  const MINUTE = 60 * SECOND;
+  const HOUR = 60 * MINUTE;
+  const OUT_OF_DATE = "The fuel numbers may be out of date.";
+
+  beforeEach(() => {
+    vi.useFakeTimers({ now: NOW });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+  });
+
+  /** A plan that left the server `agoMs` ago. */
+  function sent(seq: number, agoMs = 0, input = lapRace()): StrategyMessage {
+    return {
+      ...recommendation(seq, input),
+      sentAt: new Date(Date.now() - agoMs).toISOString(),
+    };
+  }
+
+  function pass(ms: number) {
+    act(() => {
+      vi.advanceTimersByTime(ms);
+    });
+  }
+
+  function text() {
+    return screen.getByRole("region", { name: "Fuel" }).textContent;
+  }
+
+  /** Whether the numbers have the gray of their labels. */
+  function isDimmed() {
+    return card()
+      .getByText("20 L")
+      .closest("dl")
+      ?.classList.contains("text-muted-foreground");
+  }
+
+  it("says so after 10 seconds, with the age, and keeps the numbers", () => {
+    const store = setup();
+    feed(store, sent(0));
+    pass(9 * SECOND);
+    expect(text()).not.toContain(OUT_OF_DATE);
+    expect(isDimmed()).toBe(false);
+
+    pass(SECOND);
+    expect(text()).toContain(`Last update 10 seconds ago. ${OUT_OF_DATE}`);
+    expect(isDimmed()).toBe(true);
+    expect(card().getByText("73 L")).toBeTruthy();
+    expect(card().getByText("Needs a stop")).toBeTruthy();
+
+    pass(15 * SECOND);
+    expect(text()).toContain(`Last update 25 seconds ago. ${OUT_OF_DATE}`);
+  });
+
+  it("goes back to normal on the next fuel message", () => {
+    const store = setup();
+    feed(store, sent(0));
+    pass(30 * SECOND);
+    expect(isDimmed()).toBe(true);
+
+    feed(store, sent(1));
+    expect(text()).not.toContain("Last update");
+    expect(text()).not.toContain(OUT_OF_DATE);
+    expect(isDimmed()).toBe(false);
+  });
+
+  it("marks an old plan at once when the page opens on one", () => {
+    const store = setup();
+    feed(store, sent(0, 4 * MINUTE));
+    expect(text()).toContain(`Last update 4 minutes ago. ${OUT_OF_DATE}`);
+    expect(isDimmed()).toBe(true);
+  });
+
+  it.each([-5, 5])(
+    "tells old from flowing with a phone clock %i minutes off",
+    (minutes) => {
+      const serverNow = NOW - minutes * MINUTE;
+      const fromServer = (seq: number, agoMs: number) => ({
+        ...recommendation(seq, lapRace()),
+        sentAt: new Date(serverNow - agoMs).toISOString(),
+      });
+
+      const flowing = setup();
+      const time = {
+        type: "server_time",
+        serverTime: serverNow,
+        askedAt: NOW,
+      } as const;
+      act(() => flowing.dispatch(time));
+      feed(flowing, fromServer(0, 0));
+      expect(text()).not.toContain(OUT_OF_DATE);
+      feed(flowing, fromServer(1, 0));
+      expect(text()).not.toContain(OUT_OF_DATE);
+      cleanup();
+
+      const dead = setup();
+      act(() => dead.dispatch(time));
+      feed(dead, fromServer(0, 40 * SECOND));
+      expect(text()).toContain(`Last update 40 seconds ago. ${OUT_OF_DATE}`);
+    },
+  );
+
+  it.each([
+    [59 * SECOND, "59 seconds", "59 segundos"],
+    [MINUTE, "1 minute", "1 minuto"],
+    [2 * MINUTE - 1, "1 minute", "1 minuto"],
+    [2 * MINUTE, "2 minutes", "2 minutos"],
+    [HOUR - 1, "59 minutes", "59 minutos"],
+    [HOUR, "1 hour", "1 hora"],
+    [30 * HOUR, "30 hours", "30 horas"],
+  ])("words an age of %i ms in both languages", (age, english, portuguese) => {
+    feed(setup(), sent(0, age));
+    expect(text()).toContain(`Last update ${english} ago. ${OUT_OF_DATE}`);
+    cleanup();
+
+    const store = setup("metric", "pt-BR");
+    feed(store, sent(0, age));
+    expect(
+      screen.getByRole("region", { name: "Combustível" }).textContent,
+    ).toContain(
+      `Última atualização há ${portuguese}. Os números de combustível podem estar desatualizados.`,
+    );
+  });
+
+  it("tells a screen reader once, without the age", async () => {
+    const store = setup();
+    const region = document.querySelector("[aria-live=polite]");
+    if (region === null) {
+      throw new Error("the card has no live region before the plan is old");
+    }
+    const heard: (string | null)[] = [];
+    const observer = new MutationObserver(() => {
+      heard.push(region.textContent);
+    });
+    observer.observe(region, {
+      childList: true,
+      characterData: true,
+      subtree: true,
+    });
+    feed(store, sent(0));
+    for (let second = 0; second < 90; second += 1) {
+      pass(SECOND);
+      await Promise.resolve();
+    }
+    observer.disconnect();
+    expect(text()).toContain("Last update 1 minute ago.");
+    expect(heard).toEqual([OUT_OF_DATE]);
+  });
+
+  it("covers fuel on board before there are enough laps", () => {
+    const store = setup();
+    feed(store, sent(0, 0, lapRace({ fuelPerLap: null })));
+    pass(12 * SECOND);
+    expect(text()).toContain("Not enough laps yet for a fuel plan.");
+    expect(text()).toContain(`Last update 12 seconds ago. ${OUT_OF_DATE}`);
+    expect(isDimmed()).toBe(true);
+  });
+
+  it("says nothing about age when there is no plan to be old", () => {
+    const store = setup();
+    act(() => store.dispatch({ type: "opened" }));
+    pass(MINUTE);
+    expect(text()).toBe("FuelNo fuel plan on this stream yet.");
+    expect(vi.getTimerCount()).toBe(0);
+
+    // The wait before the first plan doesn't count towards its age.
+    feed(store, sent(0));
+    pass(9 * SECOND);
+    expect(text()).not.toContain(OUT_OF_DATE);
+    pass(SECOND);
+    expect(text()).toContain("Last update 10 seconds ago.");
+  });
+
+  it.each(["session_ended", "share_revoked", "share_expired"] as const)(
+    "leaves the card as it was after %s",
+    (reason) => {
+      const store = setup();
+      feed(store, sent(0));
+      pass(20 * SECOND);
+      expect(isDimmed()).toBe(true);
+      act(() => store.dispatch({ type: "ended", reason }));
+      expect(text()).not.toContain(OUT_OF_DATE);
+      expect(isDimmed()).toBe(false);
+      expect(card().getByText("73 L")).toBeTruthy();
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+
+  it("re-renders alone, once a second, and stops with the card", () => {
+    const onPage = vi.fn();
+    const onCard = vi.fn();
+    const store = createLiveStore(SESSION);
+    const view = render(
+      <NextIntlClientProvider locale="en" messages={en} timeZone="UTC">
+        <LiveStoreProvider store={store}>
+          <Page onPage={onPage} onCard={onCard} />
+        </LiveStoreProvider>
+      </NextIntlClientProvider>,
+    );
+    feed(store, sent(0));
+    onPage.mockClear();
+    onCard.mockClear();
+
+    // Fresh: one timer, for the moment it goes old, and nothing to draw.
+    expect(vi.getTimerCount()).toBe(1);
+    const setTimer = vi.spyOn(globalThis, "setTimeout");
+    pass(9 * SECOND);
+    expect(setTimer).not.toHaveBeenCalled();
+    setTimer.mockRestore();
+    expect(onCard).not.toHaveBeenCalled();
+
+    // From 10 to 15 seconds old, one draw each.
+    for (let second = 0; second < 6; second += 1) {
+      pass(SECOND);
+    }
+    expect(onCard).toHaveBeenCalledTimes(6);
+    expect(onPage).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(1);
+
+    view.unmount();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("looks again when the page is seen again, until the card is gone", () => {
+    const store = setup();
+    feed(store, sent(0));
+    // The device sleeps: the clock moves on and the timers don't.
+    vi.setSystemTime(NOW + 25 * SECOND);
+    expect(text()).not.toContain(OUT_OF_DATE);
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(text()).toContain(`Last update 25 seconds ago. ${OUT_OF_DATE}`);
+    expect(vi.getTimerCount()).toBe(1);
+
+    cleanup();
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  /**
+   * The card on a real connection. The server's clock is `serverAhead` ahead
+   * of the viewer's, which is the fake one. A ticket takes `up` to reach the
+   * server and `down` to come back.
+   */
+  async function watch(serverAhead: number, up: number, down: number) {
+    const ticket = { up, down };
+    let socket: LiveSocket | null = null;
+    let seq = 0;
+    const store = setup();
+    const pause = async (ms: number) => {
+      if (ms > 0) {
+        await new Promise<void>((resolve) => setTimeout(resolve, ms));
+      }
+    };
+    startLiveConnection({
+      wsUrl: "wss://api.pit.example",
+      dispatch: store.dispatch,
+      random: () => 1,
+      getTicket: async () => {
+        await pause(ticket.up);
+        const made = Date.now() + serverAhead;
+        await pause(ticket.down);
+        return {
+          ticket: "plt_ticket",
+          expiresAt: new Date(made + 30 * SECOND).toISOString(),
+        };
+      },
+      createSocket: () => {
+        seq = 0;
+        socket = {
+          onopen: null,
+          onmessage: null,
+          onclose: null,
+          onerror: null,
+          close: () => {},
+        };
+        return socket;
+      },
+    });
+    const wait = (ms: number) =>
+      act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+      });
+    await wait(up + down);
+    return {
+      ticket,
+      wait,
+      open: () => act(() => socket?.onopen?.()),
+      drop: () => act(() => socket?.onclose?.({ code: 1006, reason: "" })),
+      /** Delivers now the plan that left the server when the viewer's clock said `at`. */
+      plan: (at = Date.now()) =>
+        act(() => {
+          const sentAt = new Date(at + serverAhead).toISOString();
+          const message = { ...recommendation(seq, lapRace()), sentAt };
+          seq += 1;
+          socket?.onmessage?.({ data: JSON.stringify(message) });
+        }),
+    };
+  }
+
+  /** The age on the card in seconds, or null while the plan isn't marked. */
+  function shownAge() {
+    const age = /Last update (\d+) (second|minute)s? ago/.exec(text() ?? "");
+    return age === null
+      ? null
+      : Number(age[1]) * (age[2] === "minute" ? 60 : 1);
+  }
+
+  const CLOCKS = [
+    ["right", 0],
+    ["5 minutes fast", -5 * MINUTE],
+    ["5 minutes slow", 5 * MINUTE],
+    ["3 hours fast", -3 * HOUR],
+    ["3 hours slow", 3 * HOUR],
+  ] as const;
+
+  it.each([
+    [0, 8],
+    [4, 4],
+    [7, 1],
+  ])(
+    "marks a dead plan at once after a ticket of %i + %i seconds",
+    async (up, down) => {
+      const viewer = await watch(HOUR, up * SECOND, down * SECOND);
+      viewer.open();
+      viewer.plan(Date.now() - 15 * SECOND);
+      expect(text()).toContain(OUT_OF_DATE);
+      expect(shownAge()).toBeGreaterThanOrEqual(15);
+      expect(shownAge()).toBeLessThanOrEqual(15 + up + down);
+    },
+  );
+
+  it("never makes a dead plan newer when the viewer reconnects", async () => {
+    // The first ticket is slow on its way out, so the age starts 9 too high.
+    const viewer = await watch(HOUR, 9 * SECOND, 0);
+    const at = Date.now() - 3 * SECOND;
+    viewer.open();
+    viewer.plan(at);
+    let last = shownAge() ?? 0;
+    expect(last).toBe(12);
+    const check = () => {
+      const age = shownAge();
+      expect(age).toBeGreaterThanOrEqual(last);
+      expect(age).toBeGreaterThanOrEqual(
+        Math.floor((Date.now() - at) / SECOND),
+      );
+      last = age ?? 0;
+    };
+    for (const [up, down] of [
+      [0, 0],
+      [0, 20],
+      [5, 15],
+    ] as const) {
+      viewer.ticket.up = up * SECOND;
+      viewer.ticket.down = down * SECOND;
+      viewer.drop();
+      for (let second = 0; second <= up + down; second += 1) {
+        await viewer.wait(SECOND);
+        check();
+      }
+      viewer.open();
+      viewer.plan(at);
+      check();
+    }
+    expect(last).toBeLessThan(60);
+  });
+
+  it.each(CLOCKS)(
+    "clears the notice while plans flow, with a clock that is %s",
+    async (_, serverAhead) => {
+      const viewer = await watch(serverAhead, 0, 12 * SECOND);
+      viewer.open();
+      viewer.plan(Date.now() - 15 * SECOND);
+      expect(shownAge()).toBe(15);
+
+      const flow = async () => {
+        for (let second = 0; second < 30; second += 1) {
+          viewer.plan();
+          expect(text()).not.toContain(OUT_OF_DATE);
+          await viewer.wait(SECOND);
+          expect(text()).not.toContain(OUT_OF_DATE);
+        }
+      };
+      await flow();
+
+      // A ticket this slow on its way out makes even a new plan look old, but
+      // only the first.
+      viewer.drop();
+      viewer.ticket.up = 12 * SECOND;
+      await viewer.wait(25 * SECOND);
+      viewer.open();
+      viewer.plan();
+      await flow();
+    },
+  );
+
+  it.each(CLOCKS)(
+    "dates plans that waited in a frozen page, with a clock that is %s",
+    async (_, serverAhead) => {
+      const viewer = await watch(serverAhead, 0, 8 * SECOND);
+      viewer.open();
+      viewer.plan();
+      viewer.plan();
+
+      // The page freezes for a minute, and the relay dies 27 seconds before
+      // the end. Everything it sent till then arrives at once.
+      const frozenAt = Date.now();
+      vi.setSystemTime(frozenAt + MINUTE);
+      for (let second = 1; second <= 33; second += 1) {
+        viewer.plan(frozenAt + second * SECOND);
+      }
+      expect(shownAge()).toBe(27);
+      viewer.plan();
+      expect(shownAge()).toBeNull();
+
+      // This time the relay streams on.
+      const againAt = Date.now();
+      vi.setSystemTime(againAt + MINUTE);
+      for (let second = 1; second <= 60; second += 1) {
+        viewer.plan(againAt + second * SECOND);
+      }
+      expect(shownAge()).toBeNull();
+    },
+  );
 });

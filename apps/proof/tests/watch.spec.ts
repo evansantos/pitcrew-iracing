@@ -33,6 +33,22 @@ async function expectPlan(
   }
 }
 
+/** Whether the fuel numbers have the gray of their labels. */
+async function isDimmed(page: Page): Promise<boolean> {
+  const [label, number] = (await page.evaluate(
+    "['dl dt', 'dl dd'].map((part) => getComputedStyle(document.querySelector(part)).color)",
+  )) as string[];
+  return label === number;
+}
+
+const OLD_PLAN =
+  /Last update (\d+) seconds ago\. The fuel numbers may be out of date\./;
+
+/** The age the fuel card gives an old plan, in seconds. */
+async function shownAge(page: Page): Promise<number> {
+  return Number(OLD_PLAN.exec((await fuelCard(page).textContent()) ?? "")?.[1]);
+}
+
 async function openShared(page: Page, owner: Owner) {
   const relay = await FakeRelay.start(await owner.pairingCode());
   await relay.connect();
@@ -127,6 +143,65 @@ test("the plan survives the relay dropping out mid-lap", {
     "Can finish": "Needs a stop",
   });
   await capture("relay-back");
+  await relay.disconnect();
+});
+
+test("a plan is marked old when no newer one comes, until one does", {
+  tag: "@watch-stale-plan",
+}, async ({ page, owner, capture }) => {
+  const relay = await FakeRelay.start(await owner.pairingCode());
+  await relay.connect();
+  const link = `/en/view#${await owner.shareCode(relay.sessionId)}`;
+  await page.goto(link);
+  await relay.driveTo(4.4);
+  // 3.4 laps at 2.5 L leave 31.5 L of 40. 16.6 laps to go need 41.5 L.
+  const plan = {
+    "On board": "31.5 L",
+    "Per lap": "2.5 L",
+    "Total fuel to add": "10 L",
+    "Laps of fuel": "12.6",
+    "Can finish": "Needs a stop",
+  };
+  await expectPlan(page, plan);
+  await expect(fuelCard(page)).not.toContainText("Last update");
+  expect(await isDimmed(page)).toBe(false);
+
+  await relay.disconnect();
+  // Nothing tells the page that the relay left. It marks the plan 10 seconds
+  // after the last one came, and the numbers stay.
+  await expect(fuelCard(page)).toContainText(OLD_PLAN);
+  await expectPlan(page, plan);
+  expect(await isDimmed(page)).toBe(true);
+  await capture("old");
+
+  // Someone who opens the link now is told at once, not 10 seconds from now.
+  const late = await page.context().newPage();
+  await late.goto(link);
+  await expect(fuelCard(late)).toContainText(OLD_PLAN, { timeout: 5_000 });
+  await expectPlan(late, plan);
+  expect(await isDimmed(late)).toBe(true);
+  // Both pages give the same plan the same age, give or take the time between
+  // the two looks.
+  const age = await shownAge(page);
+  const lateAge = await shownAge(late);
+  expect(age).toBeGreaterThanOrEqual(10);
+  expect(Math.abs(lateAge - age)).toBeLessThanOrEqual(2);
+
+  await relay.connect();
+  await relay.driveTo(4.6);
+  for (const open of [page, late]) {
+    await expect(fuelCard(open)).not.toContainText("Last update");
+    // 3.6 laps leave 31 L, and 16.4 laps need 41 L.
+    await expectPlan(open, {
+      "On board": "31 L",
+      "Per lap": "2.5 L",
+      "Total fuel to add": "10 L",
+      "Laps of fuel": "12.4",
+      "Can finish": "Needs a stop",
+    });
+    expect(await isDimmed(open)).toBe(false);
+  }
+  await capture("cleared");
   await relay.disconnect();
 });
 
