@@ -91,7 +91,7 @@ export interface TrackerFrame {
   CarIdxPosition?: readonly number[];
   /**
    * Seconds. Used for the leader's lap time until one is measured here.
-   * Ignored while that last lap is a pace lap or an out lap.
+   * Ignored while that last lap is a pace lap, an out lap, or a caution lap.
    */
   CarIdxLastLapTime?: readonly number[];
   /**
@@ -186,10 +186,10 @@ export const SESSION_STATE = {
 export const UNLIMITED_TIME_CUTOFF_S = 172800;
 
 /**
- * How long a leading player's own crossing still finishes them when the
- * flag arrives and their lap distance is not in the frame. With a distance,
- * a late flag counts for as long as they are still under halfway on the lap
- * that started at that crossing.
+ * Seconds after a crossing during which a late checkered flag still counts.
+ * A leading player past halfway is finished only when the flag arrives
+ * inside this window. Under halfway, a late flag counts for as long as they
+ * stay on the lap that started at that crossing.
  */
 export const LEADER_FLAG_GRACE_S = 5;
 
@@ -366,6 +366,10 @@ interface CarClock {
   startedOnPit: boolean;
   /** True when the last completed lap included pit road. */
   lastLapOnPit: boolean;
+  /** True when the lap in progress has been under a caution flag. */
+  startedOnCaution: boolean;
+  /** True when the last completed lap was under a caution flag. */
+  lastLapOnCaution: boolean;
 }
 
 interface RefuelEpisode {
@@ -428,13 +432,30 @@ export interface LapTrackerState {
   readonly refuel: RefuelEpisode | null;
   readonly cars: readonly (CarClock | null)[];
   /**
-   * True once this session has shown `SessionState` below racing. Until the
-   * leader has a measured racing lap, `CarIdxLastLapTime` may still be the
-   * pace lap.
+   * True once this session has shown `SessionState` below racing, including
+   * on an invalid player frame. Until the leader has a measured racing lap,
+   * `CarIdxLastLapTime` may still be the pace lap.
    */
   readonly sawNonRacing: boolean;
+  /**
+   * `SessionNum` that `sawNonRacing` belongs to. An invalid frame can
+   * observe formation for a new session before the first valid frame of
+   * that session arrives; the later session-change reset keeps the flag
+   * only when this matches the new `SessionNum`.
+   */
+  readonly sawNonRacingSessionNum: number | null;
   /** Null while no checkered flag shows. */
   readonly checkered: CheckeredState | null;
+  /**
+   * Last checkered state from a frame that showed the flag. Kept when the
+   * flag bit drops, for any number of samples, so a returning flag does
+   * not late-finish an inherited P1, and so `lapsLeft` can still plan the
+   * lap in progress when that drop arrives with `SessionLapsRemainEx` 0.
+   * A saved `finished: true` is not fed back into the returning flag:
+   * that flag is first sight for finishing, the same as v2. Cleared on a
+   * session change.
+   */
+  readonly lastCheckered: CheckeredState | null;
   /**
    * Last valid tread remaining per channel. A channel missing on a later
    * frame keeps its previous reading. Null until one channel is known, and
@@ -530,7 +551,9 @@ export function initialTrackerState(
     refuel: null,
     cars: [],
     sawNonRacing: false,
+    sawNonRacingSessionNum: null,
     checkered: null,
+    lastCheckered: null,
     tireWear: null,
     driverSwapPending: false,
     tireWearOnTrack: null,
@@ -684,6 +707,13 @@ function pitStatus(
   return null;
 }
 
+function cautionShows(frame: TrackerFrame): boolean {
+  return (
+    frame.SessionFlags !== undefined &&
+    (frame.SessionFlags & CAUTION_MASK) !== 0
+  );
+}
+
 function checkeredShows(frame: TrackerFrame): boolean {
   return (
     (frame.SessionFlags !== undefined &&
@@ -832,6 +862,7 @@ function nextCheckered(
   cars: readonly (CarClock | null)[],
   crossed: boolean,
   gapReconnect: boolean,
+  suppressLateFinish: boolean,
 ): CheckeredState | null {
   if (!checkeredShows(frame)) {
     return null;
@@ -847,23 +878,28 @@ function nextCheckered(
   const playerClock = player === null ? null : cars[player];
   const playerCrossedRecently =
     player !== null && leaderCrossedRecently(cars, frame, player);
-  const playerDistOk = validLapDist(frame.LapDistPct);
+  // `isValidFrame` already requires `LapDistPct` in 0 to 1, so a -1 sample
+  // never reaches this check.
   const playerPastLine =
     playerClock?.lastCrossS !== null &&
     playerClock?.lastCrossS !== undefined &&
-    playerDistOk &&
     frame.LapDistPct < 0.5;
   const firstSightPastLine =
     (playerClock === null || playerClock === undefined) &&
-    playerDistOk &&
     frame.LapDistPct < 0.5;
   // Leading counts only when this car crossed. Inheriting P1 after the
   // leader has already taken the flag does not end the player's race.
   // A late flag still finishes a leader who is past the line on the lap
   // that crossing started, and only on the frame the flag is first taken.
+  // After a flag drop of any length, `suppressLateFinish` keeps that late
+  // path from firing on the returning flag, so an inherited P1 under
+  // halfway is not marked done. Finish itself is recomputed: a saved
+  // `finished: true` is not carried across the drop.
   const lateLeaderFinish =
-    previous?.leaderTaken !== true && (playerPastLine || firstSightPastLine);
-  const playerCrossed = crossed && playerDistOk;
+    !suppressLateFinish &&
+    previous?.leaderTaken !== true &&
+    (playerPastLine || firstSightPastLine);
+  const playerCrossed = crossed;
   // After a gap the car clocks are still the ones from before the gap, so
   // lateLeaderFinish and playerCrossedRecently cannot prove a finish. A
   // credited gap crossing (`playerCrossed`) still can. Skipping the late
@@ -905,14 +941,26 @@ function carOnPitRoad(
   return false;
 }
 
+/** Mark in-progress car laps as caution without moving a clock. */
+function markCarsOnCaution(
+  cars: readonly (CarClock | null)[],
+): readonly (CarClock | null)[] {
+  return cars.map((clock) =>
+    clock === null || clock.startedOnCaution
+      ? clock
+      : { ...clock, startedOnCaution: true },
+  );
+}
+
 function updateCars(
   cars: readonly (CarClock | null)[],
   frame: TrackerFrame,
   options: ResolvedOptions,
 ): readonly (CarClock | null)[] {
   const dists = frame.CarIdxLapDistPct;
+  const onCaution = cautionShows(frame);
   if (dists === undefined) {
-    return cars;
+    return onCaution ? markCarsOnCaution(cars) : cars;
   }
   const time = frame.SessionTime;
   return dists.map((dist, carIdx): CarClock | null => {
@@ -921,7 +969,11 @@ function updateCars(
     const onPit = carOnPitRoad(frame, options, carIdx);
     if (!validLapDist(dist)) {
       // Ignore the sample. Clearing the clock would lose a finish the flag
-      // has not caught up with yet.
+      // has not caught up with yet. A caution bit still belongs to the lap
+      // in progress, even though this sample cannot move the clock.
+      if (previous !== null && onCaution && !previous.startedOnCaution) {
+        return { ...previous, startedOnCaution: true };
+      }
       return previous;
     }
     const fresh: CarClock = {
@@ -931,6 +983,8 @@ function updateCars(
       lapTimes,
       startedOnPit: onPit,
       lastLapOnPit: previous?.lastLapOnPit ?? false,
+      startedOnCaution: onCaution,
+      lastLapOnCaution: previous?.lastLapOnCaution ?? false,
     };
     // Below racing, do not carry a lap start. Green can arrive before the
     // line, and the next crossing would otherwise record the whole pace lap.
@@ -945,7 +999,15 @@ function updateCars(
     }
     const wrap = acceptedWrap(previous, dist, time, options);
     if (wrap === null) {
-      return fresh;
+      // A gap or jump drops the lap start, but the out lap or caution lap
+      // still in progress must stay marked. Otherwise the next crossing
+      // treats a 120 s out lap or a slow caution lap as a racing lap, and
+      // LastLapTime from that lap is used.
+      return {
+        ...fresh,
+        startedOnPit: previous.startedOnPit || onPit,
+        startedOnCaution: previous.startedOnCaution || onCaution,
+      };
     }
     if (wrap === 0) {
       return {
@@ -953,6 +1015,7 @@ function updateCars(
         lastDist: dist,
         lastTimeS: time,
         startedOnPit: previous.startedOnPit || onPit,
+        startedOnCaution: previous.startedOnCaution || onCaution,
       };
     }
     const crossS = lerp(
@@ -961,12 +1024,13 @@ function updateCars(
       (1 - previous.lastDist) / (dist + 1 - previous.lastDist),
     );
     const outLap = previous.startedOnPit || onPit;
+    const cautionLap = previous.startedOnCaution || onCaution;
     return {
       lastDist: dist,
       lastTimeS: time,
       lastCrossS: crossS,
       lapTimes:
-        previous.lastCrossS === null || outLap
+        previous.lastCrossS === null || outLap || cautionLap
           ? lapTimes
           : pushWindow(
               lapTimes,
@@ -975,6 +1039,8 @@ function updateCars(
             ),
       startedOnPit: onPit,
       lastLapOnPit: outLap,
+      startedOnCaution: onCaution,
+      lastLapOnCaution: cautionLap,
     };
   });
 }
@@ -984,7 +1050,8 @@ function updateCars(
  *
  * A `SessionNum` change (practice to qualifying to race) ends the stint and
  * clears everything measured in the old session: the fuel median, the refuel
- * low, the player's lap times, every car's clock and the checkered flag.
+ * low, the player's lap times, every car's clock, the checkered flag and the
+ * retained checkered plan.
  * Options stay, and stint numbers keep counting up so events stay unique.
  */
 export function stepTracker(
@@ -995,13 +1062,48 @@ export function stepTracker(
   const events: TrackerEvent[] = [];
 
   if (!isValidFrame(frame)) {
-    // Keep `last` so a gap that starts or ends on a bad frame is still a
-    // time gap on the next valid one: the tyre check and a finish under
-    // the flag both need that.
+    // Keep `last` and `sessionNum` so a gap that starts or ends on a bad
+    // frame is still a time gap on the next valid one, and so a session
+    // change on that valid frame still clears the old session. The old
+    // session's tracking clock must not move.
+    // SessionState below racing still counts: if every formation frame is
+    // invalid (LapDistPct -1), sawNonRacing would otherwise stay false and
+    // the pace-lap LastLapTime would be used after green.
+    const frameSession = frame.SessionNum ?? state.sessionNum;
+    const newSession =
+      state.started &&
+      frame.SessionNum !== undefined &&
+      frame.SessionNum !== state.sessionNum;
+    // Invalid frames do not move sessionNum, so every later invalid frame
+    // in the new session still looks new. Keep an observation already
+    // recorded for this frame's SessionNum. A racing join still drops an
+    // old-session observation.
+    const keepForThisSession =
+      state.sawNonRacing && state.sawNonRacingSessionNum === frameSession;
+    let sawNonRacing = keepForThisSession
+      ? true
+      : newSession
+        ? false
+        : state.sawNonRacing;
+    let sawNonRacingSessionNum = keepForThisSession
+      ? state.sawNonRacingSessionNum
+      : newSession
+        ? null
+        : state.sawNonRacingSessionNum;
+    if (
+      frame.SessionState !== undefined &&
+      frame.SessionState < SESSION_STATE.RACING
+    ) {
+      sawNonRacing = true;
+      sawNonRacingSessionNum = frameSession;
+    }
     return {
       state: {
         ...state,
         best: null,
+        sawNonRacing,
+        sawNonRacingSessionNum,
+        cars: cautionShows(frame) ? markCarsOnCaution(state.cars) : state.cars,
         lap: {
           ...withReason(state.lap, "invalid_frame"),
           startTimeS: null,
@@ -1029,7 +1131,16 @@ export function stepTracker(
   let refuel = state.refuel;
   let cars = state.cars;
   let sawNonRacing = state.sawNonRacing;
+  let sawNonRacingSessionNum = state.sawNonRacingSessionNum;
+  // Invalid frames never set `started`, so the first valid frame is not a
+  // session_change even when SessionNum moved. Drop a formation observation
+  // that belongs to another session.
+  if (!state.started && sawNonRacing && sawNonRacingSessionNum !== sessionNum) {
+    sawNonRacing = false;
+    sawNonRacingSessionNum = null;
+  }
   let checkered = state.checkered;
+  let lastCheckered = state.lastCheckered;
   let tireWear = state.tireWear;
   let driverSwapPending = state.driverSwapPending;
   let tireWearOnTrack = state.tireWearOnTrack;
@@ -1098,8 +1209,13 @@ export function stepTracker(
       fuelMin = null;
       refuel = null;
       cars = [];
-      sawNonRacing = false;
+      // Keep a formation observation already recorded for this SessionNum
+      // on invalid frames. An observation from the old session is dropped.
+      sawNonRacing =
+        state.sawNonRacing && state.sawNonRacingSessionNum === sessionNum;
+      sawNonRacingSessionNum = sawNonRacing ? sessionNum : null;
       checkered = null;
+      lastCheckered = null;
       tireWear = null;
       driverSwapPending = false;
       tireWearOnTrack = null;
@@ -1210,10 +1326,7 @@ export function stepTracker(
   }
 
   // 3. Flags, surface and tow.
-  if (
-    frame.SessionFlags !== undefined &&
-    (frame.SessionFlags & CAUTION_MASK) !== 0
-  ) {
+  if (cautionShows(frame)) {
     lap = withReason(lap, "caution");
   }
   if (
@@ -1222,6 +1335,7 @@ export function stepTracker(
   ) {
     lap = withReason(lap, "not_racing");
     sawNonRacing = true;
+    sawNonRacingSessionNum = sessionNum;
   }
   if (frame.PlayerTrackSurface === TRACK_SURFACE.OFF_TRACK) {
     lap = withReason(lap, "off_track");
@@ -1309,6 +1423,12 @@ export function stepTracker(
   }
 
   // 5. Checkered flag.
+  // A returning flag after a drop is first sight for finishing, matching
+  // v2. Feeding `lastCheckered` back would carry `finished: true` and
+  // could plan fewer laps than v2. The saved leader-taken bit only
+  // suppresses the late first-sight finish. The hold lasts for any
+  // number of dropped samples, not just one.
+  const returningAfterDrop = checkered === null && lastCheckered !== null;
   checkered = nextCheckered(
     checkered,
     frame,
@@ -1320,7 +1440,11 @@ export function stepTracker(
     // barred from crediting `crossed`. Skipping the late P1 paths can
     // only add a lap.
     breakReason === "time_gap",
+    returningAfterDrop && lastCheckered?.leaderTaken === true,
   );
+  if (checkered !== null) {
+    lastCheckered = checkered;
+  }
 
   return {
     state: {
@@ -1342,7 +1466,9 @@ export function stepTracker(
       refuel,
       cars: updateCars(cars, frame, options),
       sawNonRacing,
+      sawNonRacingSessionNum,
       checkered,
+      lastCheckered,
       tireWear,
       driverSwapPending,
       tireWearOnTrack,
@@ -1566,7 +1692,7 @@ export type LapsLeft =
       leaderLapTimeS: number;
       /**
        * Measured here from line crossings, or the SDK's last lap until then.
-       * A pace-lap or out-lap `CarIdxLastLapTime` is not used.
+       * A pace-lap, out-lap or caution-lap `CarIdxLastLapTime` is not used.
        */
       leaderLapTimeSource: "measured" | "sdk_last_lap";
       leaderLapFraction: number;
@@ -1583,7 +1709,10 @@ export type LapsLeft =
  * not change the count, except that `SessionLapsRemainEx` 0 is never
  * passed through while the flag shows and the player is not finished:
  * that case plans one more lap so a P1 stall reconnect with no seen
- * crossing cannot under-fuel.
+ * crossing cannot under-fuel. A flag drop of any length keeps the last
+ * checkered plan for that RemainEx 0 frame, so the drop cannot pass 0
+ * through either. A RemainEx above 0 still passes through during the
+ * drop, which cannot shorten a race that still has laps left.
  * Otherwise lap-limited sessions use `SessionLapsRemainEx`. Timed sessions
  * (32767) follow the overall leader's clock: the race ends at the leader's
  * first crossing at or after zero. The leader is the car with
@@ -1599,13 +1728,21 @@ export function lapsLeft(
   state: LapTrackerState,
   frame: TrackerFrame,
 ): LapsLeft {
-  if (state.checkered?.leaderTaken === true) {
-    const lapsRemaining = state.checkered.finished ? 0 : 1;
+  // A dropped flag bit clears `checkered` for that frame. The hold lasts
+  // for any number of dropped samples. When iRacing also reports RemainEx
+  // 0, keep planning from the last flag frame so the drop cannot turn one
+  // lap left into zero. RemainEx above 0 still passes through, which
+  // cannot plan fewer laps than the drop already would.
+  const flagPlan =
+    state.checkered ??
+    (frame.SessionLapsRemainEx === 0 ? state.lastCheckered : null);
+  if (flagPlan?.leaderTaken === true) {
+    const lapsRemaining = flagPlan.finished ? 0 : 1;
     return {
       status: "ok",
       kind: "checkered",
       lapsRemaining,
-      finished: state.checkered.finished,
+      finished: flagPlan.finished,
       distance: { kind: "laps", lapsRemaining },
     };
   }
@@ -1624,7 +1761,7 @@ export function lapsLeft(
     // reports SessionLapsRemainEx 0. Passing 0 through would under-fuel by
     // up to a lap, so plan one more. A RemainEx above 0 still passes
     // through, which keeps an early flag from shortening the race.
-    if (state.checkered !== null && !state.checkered.finished && laps === 0) {
+    if (flagPlan !== null && !flagPlan.finished && laps === 0) {
       return {
         status: "ok",
         kind: "checkered",
@@ -1672,11 +1809,13 @@ export function lapsLeft(
   const measured = median(leaderClock?.lapTimes ?? []);
   const sdkLast = frame.CarIdxLastLapTime?.[leaderCarIdx];
   // Before a measured racing lap, LastLapTime can still be the pace lap
-  // (SessionState was below racing) or an out lap (that lap included pit
-  // road). Using either one stretches the laps-remaining estimate.
+  // (SessionState was below racing), an out lap (that lap included pit
+  // road), or a caution lap. Using any of those stretches the estimate.
   const sdkLastIsPaceOrOut =
     measured === null &&
-    (state.sawNonRacing || leaderClock?.lastLapOnPit === true);
+    (state.sawNonRacing ||
+      leaderClock?.lastLapOnPit === true ||
+      leaderClock?.lastLapOnCaution === true);
   let leaderLapTimeS: number | null = null;
   let leaderLapTimeSource: "measured" | "sdk_last_lap" = "measured";
   if (measured !== null && measured > 0) {
