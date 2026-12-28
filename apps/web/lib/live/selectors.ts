@@ -12,7 +12,12 @@ import type { LiveState } from "./store";
 
 export const selectStatus = (s: LiveState) => s.status;
 export const selectEndReason = (s: LiveState) => s.endReason;
-export const selectHasData = (s: LiveState) => s.snapshot !== null;
+/**
+ * Whether anything about the car has arrived. Session info doesn't count: it
+ * comes when the relay connects, before the first frame.
+ */
+export const selectHasData = (s: LiveState) =>
+  s.snapshot !== null || s.strategy !== null;
 
 export const selectSpeedMps = (s: LiveState) =>
   s.snapshot?.player.speedMps ?? null;

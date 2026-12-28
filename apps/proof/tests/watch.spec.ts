@@ -58,6 +58,32 @@ test("a share link opens the driver's session without an account", {
   await relay.disconnect();
 });
 
+test("the status line stops waiting once the car sends data", {
+  tag: "@watch-status-line",
+}, async ({ page, owner, capture }) => {
+  const relay = await openShared(page, owner);
+  const view = page.getByRole("region", { name: "Glance" });
+  // The driver's name comes from session info, so that has arrived. No frame
+  // has been sent, so there is nothing about the car to show yet.
+  await expect(view.getByRole("heading", { level: 2 }).first()).toHaveText(
+    "PitCrew Dev",
+  );
+  await expect(view.getByRole("status")).toHaveText(
+    "Connected. Waiting for data from the relay…",
+  );
+  await capture("waiting");
+
+  await relay.driveTo(1.2);
+  // 0.2 laps at 2.5 L leave 39.5 L of 40. Too early for a plan, but it is data.
+  await expect(fuelCard(page)).toContainText("39.5 L");
+  await expect(fuelCard(page)).toContainText(
+    "Not enough laps yet for a fuel plan.",
+  );
+  await expect(view.getByRole("status")).toBeEmpty();
+  await capture("receiving");
+  await relay.disconnect();
+});
+
 test("the fuel card gives the right plan after three clean laps", {
   tag: "@watch-fuel-plan",
 }, async ({ page, owner, capture }) => {
