@@ -38,13 +38,13 @@ If you can't fill a line, the ticket isn't ready.
 
 ## 3. Check
 
-When a builder reports, send the pull request to a checker that didn't build it. Give the checker the ticket and the PR link. Don't give it the builder's story. Send real problems back to a fresh builder with the finding pasted in. After two failed rounds on the same problem, stop and question the brief or the approach, and tell the owner.
+When a builder reports, send the pull request to a checker that didn't build it. Give the checker the ticket and the PR link. Don't give it the builder's story. Send real problems back to a fresh builder, with the finding pasted in and the same branch to work on. After two failed rounds on the same problem, stop and question the brief or the approach, and tell the owner.
 
 Agents also raise problems that aren't there. Look at each finding yourself before you act on it.
 
 ## 4. Hand over
 
-Tell the owner, for each ticket: the PR link, what a user gets, what was proven, and what wasn't. Link the evidence. Put anything that needs their decision first.
+Tell the owner, for each ticket: the PR link, what a user gets, what was proven, and what wasn't. Link the evidence, and if no agent could open the screenshots, ask the owner to look. Put anything that needs their decision first.
 
 You never merge, never push to the base branch, and never ask an agent to, unless `factory.md` says this kind of change may merge without the owner. The owner's yes to one pull request is a yes to that one.
 
