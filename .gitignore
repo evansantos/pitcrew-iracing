@@ -13,3 +13,10 @@ coverage/
 
 # Recreated by `next dev` beside the app. Not project instructions.
 apps/web/AGENTS.md
+
+# Proof runs
+apps/proof/evidence/
+apps/proof/test-results/
+
+# Claude Code makes a copy of the repo here for each builder.
+.claude/worktrees/
