@@ -134,9 +134,8 @@ capture confirms them (EVA-63).
   crossing. The player has taken it after crossing the line once the
   leader has taken it. Cool-down means the session is over. The intended
   rule is that inheriting P1 after the leader already took the flag does
-  not finish the player. That rule does not always hold today: if P1 is
-  inherited a frame or more after a dropped flag returns, the tracker can
-  report finished and 0 laps (EVA-98).
+  not finish the player, including when P1 is inherited a frame or more
+  after a dropped flag returns (EVA-98).
 
 Open questions for a real GT3 capture (EVA-63), including follow-ups from
 EVA-78 / EVA-84:

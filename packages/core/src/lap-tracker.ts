@@ -451,9 +451,12 @@ export interface LapTrackerState {
    * flag bit drops, for any number of samples, so a returning flag does
    * not late-finish an inherited P1, and so `lapsLeft` can still plan the
    * lap in progress when that drop arrives with `SessionLapsRemainEx` 0.
-   * A saved `finished: true` is not fed back into the returning flag:
-   * that flag is first sight for finishing, the same as v2. Cleared on a
-   * session change.
+   * A saved `leaderTaken: true` stays set across the drop so a later
+   * frame can still suppress the late finish. Live `checkered.leaderTaken`
+   * is recomputed, matching v2, so a non-leader crossing is not credited
+   * from the saved bit. A saved `finished: true` is not fed back into the
+   * returning flag: that flag is first sight for finishing, the same as
+   * v2. Cleared on a session change.
    */
   readonly lastCheckered: CheckeredState | null;
   /**
@@ -1427,8 +1430,11 @@ export function stepTracker(
   // v2. Feeding `lastCheckered` back would carry `finished: true` and
   // could plan fewer laps than v2. The saved leader-taken bit only
   // suppresses the late first-sight finish. The hold lasts for any
-  // number of dropped samples, not just one.
-  const returningAfterDrop = checkered === null && lastCheckered !== null;
+  // number of dropped samples, not just one. The returning frame can
+  // recompute `leaderTaken` false, so the saved bit keeps suppressing
+  // the late finish on later frames too. Live `leaderTaken` stays
+  // recomputed: feeding the saved bit into `checkered` would credit a
+  // non-leader crossing that v2 does not.
   checkered = nextCheckered(
     checkered,
     frame,
@@ -1440,10 +1446,13 @@ export function stepTracker(
     // barred from crediting `crossed`. Skipping the late P1 paths can
     // only add a lap.
     breakReason === "time_gap",
-    returningAfterDrop && lastCheckered?.leaderTaken === true,
+    lastCheckered?.leaderTaken === true,
   );
   if (checkered !== null) {
-    lastCheckered = checkered;
+    lastCheckered = {
+      finished: checkered.finished,
+      leaderTaken: checkered.leaderTaken || lastCheckered?.leaderTaken === true,
+    };
   }
 
   return {
