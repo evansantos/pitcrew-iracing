@@ -9,10 +9,11 @@
  * Known open bugs are excluded from the passing properties. Each pin first
  * checks setup in a passing test, then asserts the specific broken state
  * observed on this head and names the desired state:
- *   EVA-98 late-finish hold misses P1 inherited after the flag returns
  *   EVA-99 dt 0 clock reset. Local yellow is pinned as current behavior;
  *   whether only a full-course caution should count is still EVA-63.
  *   EVA-100 dropped-frame gaps in lap analysis
+ * EVA-98 is covered as correct behavior: P1 inherited after the flag
+ * returns stays unfinished with 1 lap left.
  *
  * Generated races keep the player behind the leader so the flag can be
  * out while the player still has to cross. Before the flag, the
@@ -620,9 +621,7 @@ describe("known open bugs pinned for later fixes", () => {
     expect(() => stepTracker(state, last)).not.toThrow();
   });
 
-  it("EVA-98: observed finish after P1 is inherited on the frame after the flag returns", () => {
-    // Observed on this head: finished true, 0 laps. Desired: finished false,
-    // 1 lap. The #61 note's sticky leaderTaken hold is the suggested fix.
+  it("EVA-98: P1 inherited on the frame after the flag returns stays unfinished", () => {
     const frames = eva98ProbeFrames();
     let state = initialTrackerState({ playerCarIdx: PLAYER_CAR_IDX });
     for (const frame of frames) {
@@ -630,10 +629,10 @@ describe("known open bugs pinned for later fixes", () => {
     }
     const last = frames[frames.length - 1] as TrackerFrame;
     const left = lapsLeft(state, last);
-    expect(state.checkered?.finished).toBe(true);
+    expect(state.checkered?.finished).toBe(false);
     expect(left).toMatchObject({
-      lapsRemaining: 0,
-      finished: true,
+      lapsRemaining: 1,
+      finished: false,
     });
   });
 
@@ -668,11 +667,7 @@ describe("known open bugs pinned for later fixes", () => {
     );
   });
 
-  it("EVA-98: generated inherit-after-return races currently finish the player", async () => {
-    // Observed: at least one generated race marks the player finished with
-    // 0 laps after P1 is inherited a frame after the flag returns. Desired:
-    // every such frame stays unfinished with 1 lap.
-    let sawBroken = false;
+  it("EVA-98: generated inherit-after-return races stay unfinished", async () => {
     await fc.assert(
       fc.property(eva98RaceArb, (race) => {
         const { left, finished } = walkRace(race);
@@ -682,18 +677,14 @@ describe("known open bugs pinned for later fixes", () => {
           if (truth === undefined || result?.status !== "ok") {
             continue;
           }
-          if (
-            truth.leaderTookFlag &&
-            !truth.playerTookFlag &&
-            (finished[i] === true || result.lapsRemaining === 0)
-          ) {
-            sawBroken = true;
+          if (truth.leaderTookFlag && !truth.playerTookFlag) {
+            expect(finished[i]).toBe(false);
+            expect(result.lapsRemaining).toBeGreaterThanOrEqual(1);
           }
         }
       }),
       { seed, numRuns: Math.min(numRuns, 12) },
     );
-    expect(sawBroken).toBe(true);
   });
 
   it("EVA-99 setup: a crossing is recorded before the dt 0 sample", () => {

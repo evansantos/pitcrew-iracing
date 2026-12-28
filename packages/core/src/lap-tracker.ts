@@ -448,12 +448,12 @@ export interface LapTrackerState {
   readonly checkered: CheckeredState | null;
   /**
    * Last checkered state from a frame that showed the flag. Kept when the
-   * flag bit drops, for any number of samples, so a returning flag does
-   * not late-finish an inherited P1, and so `lapsLeft` can still plan the
-   * lap in progress when that drop arrives with `SessionLapsRemainEx` 0.
-   * A saved `finished: true` is not fed back into the returning flag:
-   * that flag is first sight for finishing, the same as v2. Cleared on a
-   * session change.
+   * flag bit drops, for any number of samples, so a returning flag keeps
+   * `leaderTaken` and does not late-finish an inherited P1, and so
+   * `lapsLeft` can still plan the lap in progress when that drop arrives
+   * with `SessionLapsRemainEx` 0. A saved `finished: true` is not fed
+   * back into the returning flag: that flag is first sight for finishing,
+   * the same as v2. Cleared on a session change.
    */
   readonly lastCheckered: CheckeredState | null;
   /**
@@ -891,10 +891,11 @@ function nextCheckered(
   // leader has already taken the flag does not end the player's race.
   // A late flag still finishes a leader who is past the line on the lap
   // that crossing started, and only on the frame the flag is first taken.
-  // After a flag drop of any length, `suppressLateFinish` keeps that late
-  // path from firing on the returning flag, so an inherited P1 under
-  // halfway is not marked done. Finish itself is recomputed: a saved
-  // `finished: true` is not carried across the drop.
+  // After a flag drop of any length, the saved `leaderTaken` bit is fed
+  // back so that late path cannot fire on the returning flag or on a
+  // later frame that inherits P1 under halfway. `suppressLateFinish`
+  // still covers the returning frame itself. Finish itself is recomputed:
+  // a saved `finished: true` is not carried across the drop.
   const lateLeaderFinish =
     !suppressLateFinish &&
     previous?.leaderTaken !== true &&
@@ -1424,13 +1425,19 @@ export function stepTracker(
 
   // 5. Checkered flag.
   // A returning flag after a drop is first sight for finishing, matching
-  // v2. Feeding `lastCheckered` back would carry `finished: true` and
-  // could plan fewer laps than v2. The saved leader-taken bit only
-  // suppresses the late first-sight finish. The hold lasts for any
-  // number of dropped samples, not just one.
+  // v2. Feeding a saved `finished: true` back would carry that finish and
+  // could plan fewer laps than v2. The saved leader-taken bit is kept:
+  // dropping it lets a later inherit of P1 look like first sight and
+  // late-finish with a lap still to run. The hold lasts for any number
+  // of dropped samples, not just one.
   const returningAfterDrop = checkered === null && lastCheckered !== null;
+  const previousCheckered =
+    checkered ??
+    (lastCheckered === null
+      ? null
+      : { finished: false, leaderTaken: lastCheckered.leaderTaken });
   checkered = nextCheckered(
-    checkered,
+    previousCheckered,
     frame,
     options,
     cars,
