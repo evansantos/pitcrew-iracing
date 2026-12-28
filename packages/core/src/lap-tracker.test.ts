@@ -2517,6 +2517,154 @@ describe("checkered flag (EVA-67)", () => {
     ).toMatchObject({ lapsRemaining: 0, finished: true });
   });
 
+  it("inheriting P1 after a returning flag does not finish the player", () => {
+    // EVA-98: the flag stays out more than 5 s, the old leader is past
+    // halfway, the bit drops, the flag returns with the player still P2,
+    // then P1 is inherited under halfway. The late-finish hold must keep
+    // the player unfinished with 1 lap. Same when the leader slot reads
+    // -1 on the returning frame.
+    const at = (
+      timeS: number,
+      player: number,
+      leader: number,
+      position: readonly number[],
+      flag: boolean,
+      extra: Partial<TrackerFrame> = {},
+    ): TrackerFrame => ({
+      SessionTime: timeS,
+      Lap: player < 0.5 && timeS > 1 ? 10 : 9,
+      LapDistPct: player,
+      FuelLevel: 20,
+      SessionNum: 2,
+      SessionState: SDK_STATE_RACING,
+      SessionFlags: flag ? GREEN_FLAGS | SDK_CHECKERED : GREEN_FLAGS,
+      SessionLapsRemainEx: 1,
+      OnPitRoad: false,
+      CarIdxLapDistPct: [player, leader],
+      CarIdxPosition: position,
+      ...extra,
+    });
+    const run = (leaderOnReturn: number) => {
+      const frames: TrackerFrame[] = [
+        at(0, 0.96, 0.42, [2, 1], false),
+        at(0.1, 0.99, 0.46, [2, 1], false),
+        at(0.2, 0.02, 0.5, [2, 1], false),
+      ];
+      let t = 0.3;
+      let player = 0.02;
+      let leader = 0.5;
+      while (leader < 0.98) {
+        player += 0.004;
+        leader = Math.min(0.98, leader + 0.006);
+        frames.push(at(t, player, leader, [2, 1], false));
+        t += 0.1;
+      }
+      player += 0.004;
+      frames.push(at(t, player, 0.02, [2, 1], true));
+      t += 0.1;
+      leader = 0.02;
+      const flagAt = t;
+      while (t < flagAt + 6.2 || leader < 0.56) {
+        player = Math.min(0.42, player + 0.002);
+        leader = Math.min(0.62, leader + 0.004);
+        frames.push(at(t, player, leader, [2, 1], true));
+        t += 0.1;
+      }
+      leader = Math.min(0.62, leader + 0.004);
+      frames.push(at(t, player, leader, [2, 1], false));
+      t += 0.1;
+      player += 0.002;
+      leader = Math.min(0.66, leader + 0.004);
+      frames.push(
+        at(t, player, leaderOnReturn, [2, 1], true, {
+          CarIdxLapDistPct: [player, leaderOnReturn],
+        }),
+      );
+      t += 0.1;
+      player += 0.002;
+      leader = Math.min(0.7, leader + 0.004);
+      frames.push(
+        at(t, player, leader, [1, 2], true, { SessionLapsRemainEx: 0 }),
+      );
+      expect(player).toBeLessThan(0.5);
+      const { state } = trackLaps(frames, { playerCarIdx: PLAYER });
+      const last = frames[frames.length - 1] as TrackerFrame;
+      expect(state.checkered).toEqual({ finished: false, leaderTaken: true });
+      expect(lapsLeft(state, last)).toMatchObject({
+        kind: "checkered",
+        lapsRemaining: 1,
+        finished: false,
+      });
+    };
+    run(0.66);
+    run(-1);
+  });
+
+  it("a P2 crossing after a returning flag stays unfinished", () => {
+    // Same drop as EVA-98, but the player stays P2 and crosses on the
+    // next flag frame. v2 does not credit that crossing once the
+    // returning frame recomputes leaderTaken false. Crediting it would
+    // plan fewer laps than v2.
+    const at = (
+      timeS: number,
+      player: number,
+      leader: number,
+      flag: boolean,
+      extra: Partial<TrackerFrame> = {},
+    ): TrackerFrame => ({
+      SessionTime: timeS,
+      Lap: player < 0.5 && timeS > 1 ? 10 : 9,
+      LapDistPct: player,
+      FuelLevel: 20,
+      SessionNum: 2,
+      SessionState: SDK_STATE_RACING,
+      SessionFlags: flag ? GREEN_FLAGS | SDK_CHECKERED : GREEN_FLAGS,
+      SessionLapsRemainEx: 1,
+      OnPitRoad: false,
+      CarIdxLapDistPct: [player, leader],
+      CarIdxPosition: [2, 1],
+      ...extra,
+    });
+    const frames: TrackerFrame[] = [
+      at(0, 0.96, 0.42, false),
+      at(0.1, 0.99, 0.46, false),
+      at(0.2, 0.02, 0.5, false),
+    ];
+    let t = 0.3;
+    let player = 0.02;
+    let leader = 0.5;
+    while (leader < 0.98) {
+      player += 0.004;
+      leader = Math.min(0.98, leader + 0.006);
+      frames.push(at(t, player, leader, false));
+      t += 0.1;
+    }
+    player += 0.004;
+    frames.push(at(t, player, 0.02, true));
+    t += 0.1;
+    leader = 0.02;
+    const flagAt = t;
+    while (t < flagAt + 6.2 || leader < 0.56) {
+      player = Math.min(0.42, player + 0.002);
+      leader = Math.min(0.62, leader + 0.004);
+      frames.push(at(t, player, leader, true));
+      t += 0.1;
+    }
+    leader = Math.min(0.62, leader + 0.004);
+    frames.push(at(t, player, leader, false));
+    t += 0.1;
+    frames.push(at(t, 0.99, 0.66, true));
+    t += 0.1;
+    frames.push(at(t, 0.02, 0.7, true, { Lap: 10, SessionLapsRemainEx: 0 }));
+    const { state } = trackLaps(frames, { playerCarIdx: PLAYER });
+    const last = frames[frames.length - 1] as TrackerFrame;
+    expect(state.checkered?.finished).toBe(false);
+    expect(lapsLeft(state, last)).toMatchObject({
+      lapsRemaining: 1,
+      finished: false,
+    });
+  });
+
   it("a session change clears the retained checkered plan", () => {
     // P1 finishes under the flag, the bit drops, then the session changes
     // and the flag shows again with the player under halfway. Clearing
@@ -4040,6 +4188,141 @@ describe("reconnect gaps (EVA-82)", () => {
     expect(lapsLeft(state, last)).toMatchObject({
       lapsRemaining: 1,
       finished: false,
+    });
+  });
+
+  it("a P1 car at 0.9 under the flag with RemainEx 0 still plans one more lap", () => {
+    // The RemainEx 0 clamp is wider than the stall reconnect. P1 has been
+    // seen, has not crossed, and is at 0.9 with the flag showing and
+    // RemainEx 0. Passing 0 through would drop the lap still to run.
+    const p1 = { CarIdxPosition: [1, 2] };
+    const frames = [
+      flagged(0, 0.86, { ...p1, CarIdxLapDistPct: [0.86, 0.4] }),
+      flagged(0.5, 0.9, {
+        ...p1,
+        ...checkered,
+        SessionLapsRemainEx: 0,
+        CarIdxLapDistPct: [0.9, 0.42],
+      }),
+    ];
+    const { state } = trackLaps(frames, { playerCarIdx: PLAYER });
+    const last = frames[frames.length - 1] as TrackerFrame;
+    expect(state.checkered).toEqual({ finished: false, leaderTaken: false });
+    expect(lapsLeft(state, last)).toEqual({
+      status: "ok",
+      kind: "checkered",
+      lapsRemaining: 1,
+      finished: false,
+      distance: { kind: "laps", lapsRemaining: 1 },
+    });
+  });
+
+  it("an early flag with RemainEx 0 while the leader is short of the line still plans one more lap", () => {
+    // Leader is car 1 at 0.95, still short of the line. RemainEx 0 with
+    // the flag showing is the same clamp: plan the lap in progress.
+    const frames = [
+      flagged(0, 0.86, { CarIdxLapDistPct: [0.86, 0.9] }),
+      flagged(0.5, 0.9, {
+        ...checkered,
+        SessionLapsRemainEx: 0,
+        CarIdxLapDistPct: [0.9, 0.95],
+      }),
+    ];
+    const { state } = trackLaps(frames, { playerCarIdx: PLAYER });
+    const last = frames[frames.length - 1] as TrackerFrame;
+    expect(state.checkered).toEqual({ finished: false, leaderTaken: false });
+    expect(lapsLeft(state, last)).toEqual({
+      status: "ok",
+      kind: "checkered",
+      lapsRemaining: 1,
+      finished: false,
+      distance: { kind: "laps", lapsRemaining: 1 },
+    });
+  });
+
+  it("a timed P1 stall reconnect with no lap-time samples stays unknown", () => {
+    // RemainEx 32767 is a timed session. The RemainEx 0 clamp does not
+    // apply, and with no measured lap and no SDK last lap the result
+    // stays unknown until a real capture (EVA-63). The planner then
+    // reports insufficient data rather than a guessed lap count.
+    const p1 = { CarIdxPosition: [1, 2] };
+    const frames = [
+      flagged(0, 0.68, {
+        ...p1,
+        Lap: 5,
+        SessionLapsRemainEx: 32767,
+        SessionTimeRemain: 120,
+        CarIdxLapDistPct: [0.68, 0.4],
+      }),
+      flagged(0.5, 0.7, {
+        ...p1,
+        Lap: 5,
+        SessionLapsRemainEx: 32767,
+        SessionTimeRemain: 119.5,
+        CarIdxLapDistPct: [0.7, 0.42],
+      }),
+      flagged(50.5, 0.05, {
+        ...p1,
+        ...checkered,
+        SessionLapsRemainEx: 32767,
+        SessionTimeRemain: 0,
+        Lap: 6,
+        OnPitRoad: true,
+        PlayerCarInPitStall: true,
+        CarIdxLapDistPct: [0.05, 0.1],
+      }),
+    ];
+    const { state } = trackLaps(frames, { playerCarIdx: PLAYER });
+    const last = frames[frames.length - 1] as TrackerFrame;
+    expect(state.checkered).toEqual({ finished: false, leaderTaken: false });
+    expect(lapsLeft(state, last)).toEqual({
+      status: "unknown",
+      reasons: ["unknown_leader_lap_time", "unknown_player_lap_time"],
+    });
+  });
+
+  it("a P1 stall reconnect with missing SessionLapsRemainEx stays unknown", () => {
+    // No RemainEx to lean on. Keep no_session_laps until a real capture
+    // (EVA-63) rather than inventing a lap count from the flag.
+    const p1 = { CarIdxPosition: [1, 2] };
+    const withoutRemain = (
+      timeS: number,
+      dist: number,
+      extra: Partial<TrackerFrame> = {},
+    ): TrackerFrame => {
+      const { SessionLapsRemainEx: _remain, ...rest } = flagged(
+        timeS,
+        dist,
+        extra,
+      );
+      return rest;
+    };
+    const frames = [
+      withoutRemain(0, 0.68, {
+        ...p1,
+        Lap: 5,
+        CarIdxLapDistPct: [0.68, 0.4],
+      }),
+      withoutRemain(0.5, 0.7, {
+        ...p1,
+        Lap: 5,
+        CarIdxLapDistPct: [0.7, 0.42],
+      }),
+      withoutRemain(50.5, 0.05, {
+        ...p1,
+        ...checkered,
+        Lap: 6,
+        OnPitRoad: true,
+        PlayerCarInPitStall: true,
+        CarIdxLapDistPct: [0.05, 0.1],
+      }),
+    ];
+    const { state } = trackLaps(frames, { playerCarIdx: PLAYER });
+    const last = frames[frames.length - 1] as TrackerFrame;
+    expect(state.checkered).toEqual({ finished: false, leaderTaken: false });
+    expect(lapsLeft(state, last)).toEqual({
+      status: "unknown",
+      reasons: ["no_session_laps"],
     });
   });
 

@@ -32,6 +32,12 @@ export interface ReplayPlayerProps {
   units: UnitSystem;
   /** Reads one lap's frames. Keep it stable; a new function reloads. */
   loadLap: (lap: number) => Promise<LoadedLap>;
+  /**
+   * Identifies the recording. A new id clears remembered bridged marks and
+   * the lap picks, so a reused player cannot keep the previous session's
+   * labels (EVA-94).
+   */
+  recordingId: string;
 }
 
 type LapLoad =
@@ -47,8 +53,15 @@ const LOADING: LapLoad = { status: "loading" };
  * Replays one recorded lap of the player's own car: pick a lap, scrub or
  * play it, and read speed, gear and pedals at that point. Other cars'
  * CarIdx data is never shown.
+ *
+ * The session is keyed by recording id so a reused player cannot keep the
+ * previous recording's bridged marks or lap picks (EVA-94).
  */
-export function ReplayPlayer({ laps, units, loadLap }: ReplayPlayerProps) {
+export function ReplayPlayer(props: ReplayPlayerProps) {
+  return <ReplaySession key={props.recordingId} {...props} />;
+}
+
+function ReplaySession({ laps, units, loadLap }: ReplayPlayerProps) {
   const t = useTranslations("replay");
   const locale = useLocale();
   const [selectedLap, setSelectedLap] = useState<number | null>(
@@ -63,6 +76,14 @@ export function ReplayPlayer({ laps, units, loadLap }: ReplayPlayerProps) {
   const compare = useLapFrames(compareLap, loadLap);
   const emptyDefault =
     !lapPicked && primary.status === "ready" && primary.frames.length === 0;
+  const primaryAnalysis = useMemo(
+    () => loadedAnalysis(selectedLap, primary),
+    [primary, selectedLap],
+  );
+  const compareAnalysis = useMemo(
+    () => loadedAnalysis(compareLap, compare),
+    [compare, compareLap],
+  );
 
   // Older recordings may list a first lap with no frames (EVA-77). Until the
   // user picks a lap, open the next one instead.
@@ -76,14 +97,15 @@ export function ReplayPlayer({ laps, units, loadLap }: ReplayPlayerProps) {
     }
   }, [emptyDefault, laps, selectedLap]);
 
-  // Learn bridged status from the loads the player already makes. Laps stay
-  // unmarked until they have been opened as the selected or comparison lap.
+  // Learn bridged status from the analyses of the loads the player already
+  // makes. Laps stay unmarked until they have been opened as the selected
+  // or comparison lap. The same analysis is passed into the lap view.
   useEffect(() => {
-    rememberBridged(selectedLap, primary, setBridgedLaps);
-  }, [primary, selectedLap]);
+    rememberBridged(selectedLap, primaryAnalysis, setBridgedLaps);
+  }, [primaryAnalysis, selectedLap]);
   useEffect(() => {
-    rememberBridged(compareLap, compare, setBridgedLaps);
-  }, [compare, compareLap]);
+    rememberBridged(compareLap, compareAnalysis, setBridgedLaps);
+  }, [compareAnalysis, compareLap]);
 
   if (laps.length === 0 || selectedLap === null) {
     return <p>{t("noLaps")}</p>;
@@ -156,16 +178,20 @@ export function ReplayPlayer({ laps, units, loadLap }: ReplayPlayerProps) {
       {primary.status === "ready" && primary.frames.length === 0 && (
         <p>{t("lapEmpty")}</p>
       )}
-      {primary.status === "ready" && primary.frames.length > 0 && (
-        <LapReplay
-          key={selectedLap}
-          lap={selectedLap}
-          loaded={primary}
-          compareLap={compareLap}
-          compare={compare}
-          units={units}
-        />
-      )}
+      {primary.status === "ready" &&
+        primary.frames.length > 0 &&
+        primaryAnalysis !== null && (
+          <LapReplay
+            key={selectedLap}
+            lap={selectedLap}
+            loaded={primary}
+            compareLap={compareLap}
+            compare={compare}
+            primaryAnalysis={primaryAnalysis}
+            compareAnalysis={compareAnalysis}
+            units={units}
+          />
+        )}
     </div>
   );
 }
@@ -175,12 +201,16 @@ function LapReplay({
   loaded,
   compareLap,
   compare,
+  primaryAnalysis,
+  compareAnalysis,
   units,
 }: {
   lap: number;
   loaded: LoadedLap;
   compareLap: number | null;
   compare: LapLoad;
+  primaryAnalysis: LoadedLapAnalysis;
+  compareAnalysis: LoadedLapAnalysis | null;
   units: UnitSystem;
 }) {
   const t = useTranslations("replay");
@@ -203,19 +233,6 @@ function LapReplay({
     [compare, units],
   );
 
-  const primaryAnalysis = useMemo(
-    () => analyzeLoadedLap(loaded, lap),
-    [loaded, lap],
-  );
-  const compareAnalysis = useMemo<LoadedLapAnalysis | null>(
-    () =>
-      compareLap !== null &&
-      compare.status === "ready" &&
-      compare.frames.length > 0
-        ? analyzeLoadedLap(compare, compareLap)
-        : null,
-    [compare, compareLap],
-  );
   const comparison = useMemo(
     () =>
       primaryAnalysis.status === "ok" && compareAnalysis?.status === "ok"
@@ -382,18 +399,28 @@ function ComparisonPanel({
   );
 }
 
-/** Records a bridged lap once its existing load has been analysed. */
-function rememberBridged(
+/** Analyses a ready load once. Empty or unfinished loads stay unanalysed. */
+function loadedAnalysis(
   lap: number | null,
   load: LapLoad,
+): LoadedLapAnalysis | null {
+  if (lap === null || load.status !== "ready" || load.frames.length === 0) {
+    return null;
+  }
+  return analyzeLoadedLap(load, lap);
+}
+
+/** Records a bridged lap from the analysis the lap view already uses. */
+function rememberBridged(
+  lap: number | null,
+  analysis: LoadedLapAnalysis | null,
   setBridgedLaps: (
     update: (current: ReadonlySet<number>) => ReadonlySet<number>,
   ) => void,
 ) {
-  if (lap === null || load.status !== "ready" || load.frames.length === 0) {
+  if (lap === null || analysis === null) {
     return;
   }
-  const analysis = analyzeLoadedLap(load, lap);
   if (analysis.status !== "ok" || !analysis.lap.bridged) {
     return;
   }
