@@ -449,8 +449,9 @@ export interface LapTrackerState {
   /**
    * Last checkered state from a frame that showed the flag. Kept when the
    * flag bit drops, for any number of samples, so a returning flag does
-   * not late-finish an inherited P1, and so `lapsLeft` can still plan the
-   * lap in progress when that drop arrives with `SessionLapsRemainEx` 0.
+   * not late-finish an inherited P1 on the return frame or a later one,
+   * and so `lapsLeft` can still plan the lap in progress when that drop
+   * arrives with `SessionLapsRemainEx` 0.
    * A saved `finished: true` is not fed back into the returning flag:
    * that flag is first sight for finishing, the same as v2. Cleared on a
    * session change.
@@ -892,9 +893,9 @@ function nextCheckered(
   // A late flag still finishes a leader who is past the line on the lap
   // that crossing started, and only on the frame the flag is first taken.
   // After a flag drop of any length, `suppressLateFinish` keeps that late
-  // path from firing on the returning flag, so an inherited P1 under
-  // halfway is not marked done. Finish itself is recomputed: a saved
-  // `finished: true` is not carried across the drop.
+  // path from firing, including on frames after the flag returns, so an
+  // inherited P1 under halfway is not marked done. Finish itself is
+  // recomputed: a saved `finished: true` is not carried across the drop.
   const lateLeaderFinish =
     !suppressLateFinish &&
     previous?.leaderTaken !== true &&
@@ -1427,8 +1428,8 @@ export function stepTracker(
   // v2. Feeding `lastCheckered` back would carry `finished: true` and
   // could plan fewer laps than v2. The saved leader-taken bit only
   // suppresses the late first-sight finish. The hold lasts for any
-  // number of dropped samples, not just one.
-  const returningAfterDrop = checkered === null && lastCheckered !== null;
+  // number of dropped samples, not just one, and stays on after the
+  // flag returns so P1 inherited on a later frame is not late-finished.
   checkered = nextCheckered(
     checkered,
     frame,
@@ -1440,10 +1441,13 @@ export function stepTracker(
     // barred from crediting `crossed`. Skipping the late P1 paths can
     // only add a lap.
     breakReason === "time_gap",
-    returningAfterDrop && lastCheckered?.leaderTaken === true,
+    lastCheckered?.leaderTaken === true,
   );
   if (checkered !== null) {
-    lastCheckered = checkered;
+    lastCheckered = {
+      ...checkered,
+      leaderTaken: checkered.leaderTaken || lastCheckered?.leaderTaken === true,
+    };
   }
 
   return {
