@@ -1,3 +1,5 @@
+import { type RecordedLap, splitLaps } from "@pitcrew/core";
+import type { RawSdkFrame } from "@pitcrew/protocol";
 import { describe, expect, it } from "vitest";
 import { createApiClient } from "./api";
 import {
@@ -151,26 +153,39 @@ describe("analyzeLoadedLap with a bad frame", () => {
 
 describe("a recorded lap read from the server (EVA-100)", () => {
   /**
-   * Lap 3 the way the replay page gets it: a JSON page of frames, each one
-   * checked by the API client. `missing` are positions in the lap's own
-   * frames that never reached the recording.
+   * A lap the way the replay page gets it: a JSON page of the recorded
+   * frames, each one checked by the API client, then cut down to the lap and
+   * 40 frames of each neighbour.
    */
-  async function readLap3(missing: readonly number[]) {
-    const recorded = [
-      ...LAP_3.before,
-      ...LAP_3.frames.filter((_, index) => !missing.includes(index)),
-      ...LAP_3.after,
-    ].map((payload, seq) => ({ ...live("relay.raw_frame", seq), payload }));
+  async function readLap(recording: readonly RawSdkFrame[], lap: number) {
+    const frames = recording.map((payload, seq) => ({
+      ...live("relay.raw_frame", seq),
+      payload,
+    }));
     const api = createApiClient({
       baseUrl: "https://api.pit.example",
       getToken: async () => "t",
       fetch: (async () =>
-        new Response(JSON.stringify({ frames: recorded, nextCursor: null }), {
+        new Response(JSON.stringify({ frames, nextCursor: null }), {
           status: 200,
           headers: { "content-type": "application/json" },
         })) as typeof fetch,
     });
-    return okLap(analyzeLoadedLap(await loadLapFrames(api, "session-1", 3), 3));
+    return okLap(
+      analyzeLoadedLap(await loadLapFrames(api, "session-1", lap), lap),
+    );
+  }
+
+  /** `missing` are positions in lap 3's own frames that were never recorded. */
+  function readLap3(missing: readonly number[]) {
+    return readLap(
+      [
+        ...LAP_3.before,
+        ...LAP_3.frames.filter((_, index) => !missing.includes(index)),
+        ...LAP_3.after,
+      ],
+      3,
+    );
   }
 
   it("marks the lap when frames are missing from a short gap", async () => {
@@ -187,6 +202,68 @@ describe("a recorded lap read from the server (EVA-100)", () => {
     expect(lap.lapTimeS).toBeCloseTo(90, 9);
     expect(lap.bridged).toBe(false);
     expect(lap.bridgedSamples).toBe(0);
+  });
+
+  /**
+   * The missing frames on laps 3 and 4, 20 s each, from a recording with a
+   * frame at each of `ticks` (60 a second). Lap 3 starts at tick 0 and the
+   * line between the two laps is at tick 1200. `core` is the whole recording
+   * split at once, `page` is each lap loaded on its own.
+   */
+  async function missingFrames(ticks: readonly number[]) {
+    const base = live("relay.raw_frame", 0).payload;
+    const recording = ticks.map((tick) => {
+      const progress = 3 + tick / 1200;
+      const whole = Math.floor(progress);
+      return {
+        ...base,
+        SessionTime: 100 + tick / 60,
+        Lap: whole,
+        LapDistPct: progress - whole,
+      };
+    });
+    const split = splitLaps(recording);
+    if (split.status !== "ok") {
+      throw new Error("expected laps");
+    }
+    const laps = [await readLap(recording, 3), await readLap(recording, 4)];
+    const count = (lap: RecordedLap) => {
+      expect(lap.bridged).toBe(lap.bridgedSamples > 0);
+      return lap.bridgedSamples;
+    };
+    return { core: split.laps.map(count), page: laps.map(count) };
+  }
+
+  /** Ticks `from` to `to`, `step` apart. */
+  function ticks(from: number, to: number, step: number): number[] {
+    return Array.from(
+      { length: Math.floor((to - from) / step) + 1 },
+      (_, i) => from + i * step,
+    );
+  }
+
+  it("marks both laps for a gap across the line, loaded alone or together", async () => {
+    // 20 Hz throughout. 1194 to 1206 are missing (5 frames), so the step over
+    // the line is 1191 to 1209: 18 ticks, six intervals.
+    expect(
+      await missingFrames([...ticks(-240, 1191, 3), ...ticks(1209, 2640, 3)]),
+    ).toEqual({ core: [5, 5], page: [5, 5] });
+  });
+
+  it("gives the same answer where the frame rate changes at the line", async () => {
+    // 60 Hz up to the line, 20 Hz after it. The step over the line has 20
+    // steps of 1 tick before it and 20 of 3 after it, and is longer than
+    // both, so the middle one of the 41 is a 3: the 20 Hz interval.
+    // 1197 to 1203 is 6 ticks (0.1 s), two intervals: one frame missing, so
+    // neither lap is marked.
+    expect(
+      await missingFrames([...ticks(-240, 1197, 1), ...ticks(1203, 2640, 3)]),
+    ).toEqual({ core: [0, 0], page: [0, 0] });
+    // 1194 to 1206 is 12 ticks (0.2 s), four intervals: three frames missing,
+    // so both are.
+    expect(
+      await missingFrames([...ticks(-240, 1194, 1), ...ticks(1206, 2640, 3)]),
+    ).toEqual({ core: [3, 3], page: [3, 3] });
   });
 });
 

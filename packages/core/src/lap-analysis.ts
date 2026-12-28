@@ -29,8 +29,9 @@
  * Frames that never reached the recording leave the same kind of hole with no
  * bad sample in it. A stored recording only has this kind, because ingest
  * rejects invalid frames. It is found from the time step: two or more frames
- * missing at the run's own frame rate is a hole (EVA-100), one is not (see
- * `MIN_MISSING_FRAMES`).
+ * missing at the frame rate around it is a hole (EVA-100), one is not (see
+ * `MIN_MISSING_FRAMES` and `RATE_WINDOW_STEPS`). The count is an estimate
+ * until a real capture shows how even the frames are (EVA-63).
  *
  * A bridged hole is recorded on the lap (`bridged`, `bridgedSamples`) so a
  * lap with an interpolated stretch cannot silently become the best lap or a
@@ -293,6 +294,14 @@ const DEFAULT_MAX_DISTANCE_STEP = 0.05;
  * bridged one.
  */
 const MIN_MISSING_FRAMES = 2;
+/**
+ * Steps looked at on each side of a step to find the frame rate around it.
+ * The replay page loads one lap with 40 frames of each neighbour
+ * (`NEIGHBOUR_FRAMES` in apps/web/lib/replay.ts). 20 is well inside that, so
+ * every step of the lap, the ones over its lines included, sees the same
+ * steps there as in the whole recording, and gets the same mark.
+ */
+const RATE_WINDOW_STEPS = 20;
 
 interface ResolvedSplitOptions {
   minSamplesPerLap: number;
@@ -451,37 +460,48 @@ function splitRuns(
   return runs;
 }
 
-/**
- * The run's normal time between frames: the median step, so a few holes
- * don't move it. Steps of 0 (a repeated `SessionTime`) are left out. Null
- * when time never moves.
- */
-function frameInterval(steps: readonly Step[]): number | null {
-  const times = steps
-    .map((step) => step.beforeS - step.afterS)
-    .filter((dt) => dt > 0)
-    .sort((a, b) => a - b);
-  return times[Math.floor(times.length / 2)] ?? null;
+/** Frames that would fit in a step of `dt` seconds, at one per `interval`. */
+function missingFrames(dt: number, interval: number): number {
+  return Math.round(dt / interval) - 1;
 }
 
 /**
- * The steps that were bridged over a hole. Worked out per run, because the
- * frame rate can be different after a break.
+ * The steps of one run that were bridged over a hole.
+ *
+ * The normal time between frames around a step is the median of the steps up
+ * to `RATE_WINDOW_STEPS` either side and the step itself. A few holes don't
+ * move it, and when the frame rate changes, each part is judged by its own
+ * rate. A stretch where more than half of those steps are long reads as a
+ * slower frame rate, not as holes. Steps of 0 (a repeated `SessionTime`) say
+ * nothing about the rate and are left out.
  */
 function bridgedHoles(steps: readonly Step[]): BridgedHole[] {
-  const interval = frameInterval(steps);
+  const times = steps.map((step) => step.beforeS - step.afterS);
   const holes: BridgedHole[] = [];
-  for (const step of steps) {
+  for (const [index, step] of steps.entries()) {
     if (step.skipped > 0) {
       holes.push(step);
       continue;
     }
-    if (interval === null) {
+    const dt = step.beforeS - step.afterS;
+    const nearby = times
+      .slice(
+        Math.max(0, index - RATE_WINDOW_STEPS),
+        index + RATE_WINDOW_STEPS + 1,
+      )
+      .filter((time) => time > 0);
+    // A step is a hole against the median only if it is one against more than
+    // half of the steps. Counting those first saves sorting for every step.
+    const muchShorter = nearby.filter(
+      (time) => missingFrames(dt, time) >= MIN_MISSING_FRAMES,
+    ).length;
+    if (muchShorter <= nearby.length / 2) {
       continue;
     }
-    const missing = Math.round((step.beforeS - step.afterS) / interval) - 1;
-    if (missing >= MIN_MISSING_FRAMES) {
-      holes.push({ ...step, skipped: missing });
+    nearby.sort((a, b) => a - b);
+    const interval = nearby[Math.floor(nearby.length / 2)];
+    if (interval !== undefined) {
+      holes.push({ ...step, skipped: missingFrames(dt, interval) });
     }
   }
   return holes;

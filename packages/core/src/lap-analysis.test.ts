@@ -1129,14 +1129,41 @@ describe("splitLaps, dropped frames (EVA-100)", () => {
     expect(bridgedSamples(holes)).toEqual([2, 2]);
   });
 
+  it("a frame rate that drops with no break marks no lap", () => {
+    // 60 Hz until t = 150, then 20 Hz until t = 330, so lap 3 (210.225 to
+    // 310.225) is all at 20 Hz. 9000 of the 12600 steps are 1 tick; against
+    // that, every 20 Hz step (3 ticks) is two frames short.
+    // The first 3-tick step has 20 steps of 1 tick before it and 20 of 3
+    // after it. With itself that is 41, and the middle one is a 3.
+    const fast = Array.from({ length: 9001 }, (_, i) => i);
+    const slow = Array.from({ length: 3600 }, (_, i) => 9003 + i * 3);
+    const split = ok(splitLaps(samplesAtTicks([...fast, ...slow])));
+    expect(bridged(split)).toEqual([false, false, false]);
+  });
+
+  it("dropped frames after the frame rate rises with no break are marked", () => {
+    // 20 Hz until t = 250, then 60 Hz until t = 330: 5000 steps of 3 ticks,
+    // then 4800 of 1. Ticks 16201 to 16205 (t = 270, lap 3) are missing, so
+    // one step is 6 ticks, 0.1 s: five frames short at 60 Hz, but only one
+    // at the 20 Hz most of the recording has.
+    const slow = Array.from({ length: 5001 }, (_, i) => i * 3);
+    const fast = Array.from({ length: 4800 }, (_, i) => 15001 + i).filter(
+      (tick) => tick < 16201 || tick > 16205,
+    );
+    const split = ok(splitLaps(samplesAtTicks([...slow, ...fast])));
+    expect(bridged(split)).toEqual([false, false, true]);
+    expect(bridgedSamples(split)).toEqual([0, 0, 5]);
+  });
+
   it("samples with a repeated time do not shrink the interval", () => {
-    // Every sample is there twice, so half the steps are 0 s. The interval is
-    // still 0.05 s. 150.00 and 150.05 are missing in the second recording.
-    const twice = (samples: LapSample[]) =>
-      samples.flatMap((sample) => [sample, { ...sample }]);
-    const clean = ok(splitLaps(twice(twentyHz())));
+    // Every sample is there three times, so two of every three steps are 0 s.
+    // The interval is still 0.05 s. 150.00 and 150.05 are missing in the
+    // second recording.
+    const repeated = (samples: LapSample[]) =>
+      samples.flatMap((sample) => [sample, { ...sample }, { ...sample }]);
+    const clean = ok(splitLaps(repeated(twentyHz())));
     expect(bridged(clean)).toEqual([false, false, false]);
-    const hole = ok(splitLaps(twice(without(twentyHz(), 3000, 3001))));
+    const hole = ok(splitLaps(repeated(without(twentyHz(), 3000, 3001))));
     expect(bridgedSamples(hole)).toEqual([0, 2, 0]);
   });
 
