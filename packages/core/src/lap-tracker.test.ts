@@ -2599,6 +2599,53 @@ describe("checkered flag (EVA-67)", () => {
     run(-1);
   });
 
+  it("a non-leader crossing on the returning flag frame stays unfinished", () => {
+    // Returning flag is first sight for finishing, matching v2. A P2 who
+    // crosses on that frame still has the extra lap: order against the
+    // leader's finish is treated as unknown on first sight.
+    const at = (
+      timeS: number,
+      player: number,
+      leader: number,
+      flag: boolean,
+    ): TrackerFrame => ({
+      SessionTime: timeS,
+      Lap: player < 0.5 && timeS > 2 ? 10 : 9,
+      LapDistPct: player,
+      FuelLevel: 20,
+      SessionState: SDK_STATE_RACING,
+      SessionFlags: flag ? GREEN_FLAGS | SDK_CHECKERED : GREEN_FLAGS,
+      SessionLapsRemainEx: 0,
+      OnPitRoad: false,
+      CarIdxLapDistPct: [player, leader],
+      CarIdxPosition: [2, 1],
+    });
+    const frames = [
+      at(0, 0.9, 0.96, false),
+      at(0.5, 0.94, 0.99, false),
+      at(1, 0.97, 0.02, true),
+      at(1.5, 0.99, 0.04, false),
+      at(2, 0.02, 0.06, true),
+    ];
+    const returned = trackLaps(frames, { playerCarIdx: PLAYER });
+    const flagFrame = frames[frames.length - 1] as TrackerFrame;
+    expect(returned.state.checkered).toEqual({
+      finished: false,
+      leaderTaken: true,
+    });
+    expect(lapsLeft(returned.state, flagFrame)).toMatchObject({
+      lapsRemaining: 1,
+      finished: false,
+    });
+    frames.push(
+      at(2.5, 0.06, 0.08, true),
+      at(3, 0.99, 0.1, true),
+      at(3.5, 0.02, 0.12, true),
+    );
+    const done = trackLaps(frames, { playerCarIdx: PLAYER });
+    expect(done.state.checkered).toEqual({ finished: true, leaderTaken: true });
+  });
+
   it("a session change clears the retained checkered plan", () => {
     // P1 finishes under the flag, the bit drops, then the session changes
     // and the flag shows again with the player under halfway. Clearing

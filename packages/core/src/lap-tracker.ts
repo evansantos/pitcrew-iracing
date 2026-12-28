@@ -908,13 +908,17 @@ function nextCheckered(
   // under halfway. A non-leader whose flag is first seen after the gap
   // stays unfinished until the next crossing: order during the gap is
   // unknown, and one more lap is the safe plan.
+  // A returning flag is first sight for finishing. `suppressLateFinish`
+  // marks that frame, so a non-leader crossing then is not credited from
+  // the restored `leaderTaken` bit. Later frames can still finish that
+  // crossing once the flag has been showing again.
   const finished =
     previous?.finished === true ||
     (leads &&
       leaderTaken &&
       (playerCrossed ||
         (!gapReconnect && (playerCrossedRecently || lateLeaderFinish)))) ||
-    (previous?.leaderTaken === true && playerCrossed);
+    (!suppressLateFinish && previous?.leaderTaken === true && playerCrossed);
   return { finished, leaderTaken };
 }
 
@@ -1426,9 +1430,10 @@ export function stepTracker(
   // 5. Checkered flag.
   // A returning flag after a drop is first sight for finishing, matching
   // v2. Feeding a saved `finished: true` back would carry that finish and
-  // could plan fewer laps than v2. The saved leader-taken bit is kept:
-  // dropping it lets a later inherit of P1 look like first sight and
-  // late-finish with a lap still to run. The hold lasts for any number
+  // could plan fewer laps than v2. The saved leader-taken bit is kept so
+  // a later inherit of P1 is not treated as first sight. Finish credit
+  // from that restored bit waits until after the returning frame: that
+  // frame stays first sight, matching v2. The hold lasts for any number
   // of dropped samples, not just one.
   const returningAfterDrop = checkered === null && lastCheckered !== null;
   const previousCheckered =
