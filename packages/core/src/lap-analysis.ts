@@ -298,8 +298,10 @@ const MIN_MISSING_FRAMES = 2;
  * Steps looked at on each side of a step to find the frame rate around it.
  * The replay page loads one lap with 40 frames of each neighbour
  * (`NEIGHBOUR_FRAMES` in apps/web/lib/replay.ts). 20 is well inside that, so
- * every step of the lap, the ones over its lines included, sees the same
- * steps there as in the whole recording, and gets the same mark.
+ * a step of the lap, the ones over its lines included, sees the same steps
+ * there as in the whole recording, and gets the same mark. The exception is a
+ * car that stands still at the line for longer than those 40 frames: the page
+ * then doesn't load all of the step's surroundings, or of the lap.
  */
 const RATE_WINDOW_STEPS = 20;
 
@@ -470,10 +472,11 @@ function missingFrames(dt: number, interval: number): number {
  *
  * The normal time between frames around a step is the median of the steps up
  * to `RATE_WINDOW_STEPS` either side and the step itself. A few holes don't
- * move it, and when the frame rate changes, each part is judged by its own
- * rate. A stretch where more than half of those steps are long reads as a
- * slower frame rate, not as holes. Steps of 0 (a repeated `SessionTime`) say
- * nothing about the rate and are left out.
+ * move it, and when the frame rate changes, each part longer than
+ * `RATE_WINDOW_STEPS` is judged by its own rate. A shorter slow part looks the
+ * same as a few holes in a row and is marked. A stretch where more than half
+ * of those steps are long reads as a slower frame rate, not as holes. Steps of
+ * 0 (a repeated `SessionTime`) say nothing about the rate and are left out.
  */
 function bridgedHoles(steps: readonly Step[]): BridgedHole[] {
   const times = steps.map((step) => step.beforeS - step.afterS);
