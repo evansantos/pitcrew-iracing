@@ -98,12 +98,36 @@ function runFrame(now: number) {
   });
 }
 
+function playerTree(options: {
+  laps?: ReplayLap[];
+  units?: UnitSystem;
+  loadLap: (lap: number) => Promise<LoadedLap>;
+  locale?: "en" | "pt-BR";
+  recordingId?: string;
+}) {
+  return (
+    <NextIntlClientProvider
+      locale={options.locale ?? "en"}
+      messages={options.locale === "pt-BR" ? ptBR : en}
+      timeZone="UTC"
+    >
+      <ReplayPlayer
+        laps={options.laps ?? LAPS}
+        units={options.units ?? "metric"}
+        loadLap={options.loadLap}
+        recordingId={options.recordingId ?? "recording"}
+      />
+    </NextIntlClientProvider>
+  );
+}
+
 function renderPlayer(
   options: {
     laps?: ReplayLap[];
     units?: UnitSystem;
     loadLap?: (lap: number) => Promise<LoadedLap>;
     locale?: "en" | "pt-BR";
+    recordingId?: string;
   } = {},
 ) {
   const loadLap =
@@ -114,20 +138,23 @@ function renderPlayer(
       after: [],
       truncated: false,
     }));
-  const view = render(
-    <NextIntlClientProvider
-      locale={options.locale ?? "en"}
-      messages={options.locale === "pt-BR" ? ptBR : en}
-      timeZone="UTC"
-    >
-      <ReplayPlayer
-        laps={options.laps ?? LAPS}
-        units={options.units ?? "metric"}
-        loadLap={loadLap}
-      />
-    </NextIntlClientProvider>,
-  );
+  const view = render(playerTree({ ...options, loadLap }));
   return { ...view, loadLap };
+}
+
+function withBridgedGap(load: LoadedLap): LoadedLap {
+  return {
+    ...load,
+    frames: load.frames.map((frame, index) =>
+      index === 40 ? { ...frame, Speed: Number.NaN } : frame,
+    ),
+  };
+}
+
+function optionLabels(name: string): (string | null)[] {
+  return within(screen.getByRole("combobox", { name }))
+    .getAllByRole("option")
+    .map((option) => option.textContent);
 }
 
 function readout(label: string): string {
@@ -530,6 +557,162 @@ describe("ReplayPlayer", () => {
       "Lap 3 · 1:30.000 · bridged",
       "Lap 5 · 1:31.000",
       "Lap 6 · 1:32.000",
+    ]);
+  });
+
+  it("marks a bridged lap learned only as the comparison lap", async () => {
+    // EVA-94: a bridged lap opened only as the comparison lap still has to
+    // mark both dropdowns, including "invalid · bridged", and keep the marks
+    // after the selected lap changes. Loads stay lazy: [3, 5, 4, 6].
+    const many: ReplayLap[] = [
+      { lap: 3, lapTimeSeconds: 90, isValid: true },
+      { lap: 4, lapTimeSeconds: 89.5, isValid: false },
+      { lap: 5, lapTimeSeconds: 91, isValid: true },
+      { lap: 6, lapTimeSeconds: 92, isValid: true },
+    ];
+    const loads: Record<number, LoadedLap> = {
+      3: lapLoad(3, [30, 30, 30]),
+      4: withBridgedGap(lapLoad(4, [30, 29.5, 30], 300)),
+      5: withBridgedGap(lapLoad(5, [30, 30, 30], 500)),
+      6: lapLoad(6, [30, 30, 30], 700),
+    };
+    const loadLap = vi.fn(async (lap: number) => {
+      const load = loads[lap];
+      if (load === undefined) {
+        throw new Error(`no lap ${lap}`);
+      }
+      return load;
+    });
+    renderPlayer({ laps: many, loadLap });
+    await screen.findByRole("slider");
+    expect(loadLap.mock.calls.map(([lap]) => lap)).toEqual([3]);
+    expect(optionLabels("Lap")).toEqual([
+      "Lap 3 · 1:30.000",
+      "Lap 4 · 1:29.500 · invalid",
+      "Lap 5 · 1:31.000",
+      "Lap 6 · 1:32.000",
+    ]);
+
+    fireEvent.change(screen.getByRole("combobox", { name: "Compare with" }), {
+      target: { value: "5" },
+    });
+    await waitFor(() => {
+      expect(loadLap.mock.calls.map(([lap]) => lap)).toEqual([3, 5]);
+    });
+    await waitFor(() => {
+      expect(optionLabels("Lap")).toEqual([
+        "Lap 3 · 1:30.000",
+        "Lap 4 · 1:29.500 · invalid",
+        "Lap 5 · 1:31.000 · bridged",
+        "Lap 6 · 1:32.000",
+      ]);
+    });
+    expect(optionLabels("Compare with")).toEqual([
+      "No comparison",
+      "Lap 4 · 1:29.500 · invalid",
+      "Lap 5 · 1:31.000 · bridged",
+      "Lap 6 · 1:32.000",
+    ]);
+
+    fireEvent.change(screen.getByRole("combobox", { name: "Compare with" }), {
+      target: { value: "4" },
+    });
+    await waitFor(() => {
+      expect(loadLap.mock.calls.map(([lap]) => lap)).toEqual([3, 5, 4]);
+    });
+    await waitFor(() => {
+      expect(optionLabels("Lap")).toEqual([
+        "Lap 3 · 1:30.000",
+        "Lap 4 · 1:29.500 · invalid · bridged",
+        "Lap 5 · 1:31.000 · bridged",
+        "Lap 6 · 1:32.000",
+      ]);
+    });
+    expect(optionLabels("Compare with")).toEqual([
+      "No comparison",
+      "Lap 4 · 1:29.500 · invalid · bridged",
+      "Lap 5 · 1:31.000 · bridged",
+      "Lap 6 · 1:32.000",
+    ]);
+
+    fireEvent.change(screen.getByRole("combobox", { name: "Lap" }), {
+      target: { value: "6" },
+    });
+    await screen.findByRole("slider");
+    await waitFor(() => {
+      expect(loadLap.mock.calls.map(([lap]) => lap)).toEqual([3, 5, 4, 6]);
+    });
+    expect(optionLabels("Lap")).toEqual([
+      "Lap 3 · 1:30.000",
+      "Lap 4 · 1:29.500 · invalid · bridged",
+      "Lap 5 · 1:31.000 · bridged",
+      "Lap 6 · 1:32.000",
+    ]);
+    expect(optionLabels("Compare with")).toEqual([
+      "No comparison",
+      "Lap 3 · 1:30.000",
+      "Lap 4 · 1:29.500 · invalid · bridged",
+      "Lap 5 · 1:31.000 · bridged",
+    ]);
+  });
+
+  it("clears remembered bridged marks when the recording changes", async () => {
+    const firstLoads: Record<number, LoadedLap> = {
+      3: withBridgedGap(lapLoad(3, [30, 30, 30])),
+      4: lapLoad(4, [30, 29.5, 30], 300),
+    };
+    const secondLaps: ReplayLap[] = [
+      { lap: 3, lapTimeSeconds: 88, isValid: true },
+      { lap: 4, lapTimeSeconds: 88.5, isValid: true },
+    ];
+    const secondLoads: Record<number, LoadedLap> = {
+      3: lapLoad(3, [29, 29, 30]),
+      4: lapLoad(4, [29, 29.5, 30], 300),
+    };
+    const loadFirst = vi.fn(async (lap: number) => {
+      const load = firstLoads[lap];
+      if (load === undefined) {
+        throw new Error(`no lap ${lap}`);
+      }
+      return load;
+    });
+    const loadSecond = vi.fn(async (lap: number) => {
+      const load = secondLoads[lap];
+      if (load === undefined) {
+        throw new Error(`no lap ${lap}`);
+      }
+      return load;
+    });
+    const view = renderPlayer({
+      recordingId: "session-a",
+      loadLap: loadFirst,
+    });
+    await screen.findByRole("slider");
+    await waitFor(() => {
+      expect(optionLabels("Lap")).toEqual([
+        "Lap 3 · 1:32.500 · bridged",
+        "Lap 4 · 1:33.250 · invalid",
+      ]);
+    });
+
+    view.rerender(
+      playerTree({
+        recordingId: "session-b",
+        laps: secondLaps,
+        loadLap: loadSecond,
+      }),
+    );
+    await screen.findByRole("slider");
+    await waitFor(() => {
+      expect(loadSecond).toHaveBeenCalledWith(3);
+    });
+    expect(optionLabels("Lap")).toEqual([
+      "Lap 3 · 1:28.000",
+      "Lap 4 · 1:28.500",
+    ]);
+    expect(optionLabels("Compare with")).toEqual([
+      "No comparison",
+      "Lap 4 · 1:28.500",
     ]);
   });
 

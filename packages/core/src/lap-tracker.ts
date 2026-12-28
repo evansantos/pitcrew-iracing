@@ -451,9 +451,12 @@ export interface LapTrackerState {
    * flag bit drops, for any number of samples, so a returning flag does
    * not late-finish an inherited P1, and so `lapsLeft` can still plan the
    * lap in progress when that drop arrives with `SessionLapsRemainEx` 0.
-   * A saved `finished: true` is not fed back into the returning flag:
-   * that flag is first sight for finishing, the same as v2. Cleared on a
-   * session change.
+   * A saved `leaderTaken: true` stays set across the drop so a later
+   * frame can still suppress the late finish. Live `checkered.leaderTaken`
+   * is recomputed, matching v2, so a non-leader crossing is not credited
+   * from the saved bit. A saved `finished: true` is not fed back into the
+   * returning flag: that flag is first sight for finishing, the same as
+   * v2. Cleared on a session change.
    */
   readonly lastCheckered: CheckeredState | null;
   /**
@@ -1427,8 +1430,11 @@ export function stepTracker(
   // v2. Feeding `lastCheckered` back would carry `finished: true` and
   // could plan fewer laps than v2. The saved leader-taken bit only
   // suppresses the late first-sight finish. The hold lasts for any
-  // number of dropped samples, not just one.
-  const returningAfterDrop = checkered === null && lastCheckered !== null;
+  // number of dropped samples, not just one. The returning frame can
+  // recompute `leaderTaken` false, so the saved bit keeps suppressing
+  // the late finish on later frames too. Live `leaderTaken` stays
+  // recomputed: feeding the saved bit into `checkered` would credit a
+  // non-leader crossing that v2 does not.
   checkered = nextCheckered(
     checkered,
     frame,
@@ -1440,10 +1446,13 @@ export function stepTracker(
     // barred from crediting `crossed`. Skipping the late P1 paths can
     // only add a lap.
     breakReason === "time_gap",
-    returningAfterDrop && lastCheckered?.leaderTaken === true,
+    lastCheckered?.leaderTaken === true,
   );
   if (checkered !== null) {
-    lastCheckered = checkered;
+    lastCheckered = {
+      finished: checkered.finished,
+      leaderTaken: checkered.leaderTaken || lastCheckered?.leaderTaken === true,
+    };
   }
 
   return {
@@ -1708,8 +1717,11 @@ export type LapsLeft =
  * player has crossed under it. A flag bit before the leader crosses does
  * not change the count, except that `SessionLapsRemainEx` 0 is never
  * passed through while the flag shows and the player is not finished:
- * that case plans one more lap so a P1 stall reconnect with no seen
- * crossing cannot under-fuel. A flag drop of any length keeps the last
+ * that case plans one more lap. The clamp is wider than a P1 stall
+ * reconnect: it also covers a P1 car on its final lap before its own
+ * crossing, and an early flag while the leader is still short of the
+ * line. It only adds a lap. `kind` becomes `checkered` in those windows;
+ * `planFuel` reads `distance`. A flag drop of any length keeps the last
  * checkered plan for that RemainEx 0 frame, so the drop cannot pass 0
  * through either. A RemainEx above 0 still passes through during the
  * drop, which cannot shorten a race that still has laps left.
@@ -1717,7 +1729,11 @@ export type LapsLeft =
  * (32767) follow the overall leader's clock: the race ends at the leader's
  * first crossing at or after zero. The leader is the car with
  * `CarIdxPosition` 1; when its data is not in the frame the result is
- * unknown, never the player as a stand-in. A session with neither a lap nor
+ * unknown, never the player as a stand-in. A P1 stall reconnect in a
+ * timed session with no lap-time samples stays unknown until a real
+ * capture (EVA-63); the RemainEx 0 clamp does not invent a lap count
+ * there. Missing `SessionLapsRemainEx` on that reconnect stays
+ * `no_session_laps`. A session with neither a lap nor
  * a time limit (`UNLIMITED_TIME_CUTOFF_S`) is unknown. A negative
  * `SessionTimeRemain` is read as the clock not started yet
  * (`clock_not_started`); what iRacing really sends before the start and
@@ -1748,6 +1764,9 @@ export function lapsLeft(
   }
   const raw = frame.SessionLapsRemainEx;
   if (raw === undefined) {
+    // A P1 stall reconnect with no RemainEx stays unknown. Guessing one
+    // lap here would invent a count the capture has not confirmed
+    // (EVA-63). The planner then reports insufficient data.
     return { status: "unknown", reasons: ["no_session_laps"] };
   }
   if (!(Number.isInteger(raw) && raw >= 0)) {
@@ -1755,12 +1774,14 @@ export function lapsLeft(
   }
   const laps = sessionLapsRemaining(raw);
   if (laps !== null) {
-    // The flag is showing and the player has not finished, but the leader's
-    // crossing was not seen (P1 with no line crossing since tracking began
-    // or since the last gap, reconnecting in the stall). iRacing then
-    // reports SessionLapsRemainEx 0. Passing 0 through would under-fuel by
-    // up to a lap, so plan one more. A RemainEx above 0 still passes
-    // through, which keeps an early flag from shortening the race.
+    // The flag is showing and the player has not finished, but the leader
+    // has not taken it. That includes a P1 stall reconnect with no seen
+    // crossing, a P1 car still short of its own final crossing, and an
+    // early flag while the leader is short of the line. iRacing can
+    // report SessionLapsRemainEx 0 in those windows. Passing 0 through
+    // would under-fuel by up to a lap, so plan one more. A RemainEx
+    // above 0 still passes through, which keeps an early flag from
+    // shortening the race.
     if (flagPlan !== null && !flagPlan.finished && laps === 0) {
       return {
         status: "ok",
@@ -1836,6 +1857,9 @@ export function lapsLeft(
     reasons.push("unknown_player_lap_time");
   }
   if (leaderLapTimeS === null || playerLap === null) {
+    // A timed P1 stall reconnect with no lap-time samples lands here.
+    // Keep that unknown until a real capture (EVA-63); do not invent a
+    // lap count from the flag alone.
     return { status: "unknown", reasons };
   }
 

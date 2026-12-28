@@ -29,5 +29,13 @@ export function OwnerReplay({
     });
     return cachedLapLoader((lap) => loadLapFrames(api, sessionId, lap));
   }, [getToken, sessionId]);
-  return <ReplayPlayer laps={laps} units={units} loadLap={loadLap} />;
+  return (
+    <ReplayPlayer
+      key={sessionId}
+      recordingId={sessionId}
+      laps={laps}
+      units={units}
+      loadLap={loadLap}
+    />
+  );
 }
