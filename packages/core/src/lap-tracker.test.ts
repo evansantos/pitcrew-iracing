@@ -2517,6 +2517,89 @@ describe("checkered flag (EVA-67)", () => {
     ).toMatchObject({ lapsRemaining: 0, finished: true });
   });
 
+  it("inheriting P1 after a returning flag does not finish the player", () => {
+    // EVA-98: the flag stays out more than 5 s, the old leader is past
+    // halfway, the bit drops, the flag returns with the player still P2,
+    // then P1 is inherited under halfway. The late-finish hold must keep
+    // the player unfinished with 1 lap. Same when the leader slot reads
+    // -1 on the returning frame.
+    const at = (
+      timeS: number,
+      player: number,
+      leader: number,
+      position: readonly number[],
+      flag: boolean,
+      extra: Partial<TrackerFrame> = {},
+    ): TrackerFrame => ({
+      SessionTime: timeS,
+      Lap: player < 0.5 && timeS > 1 ? 10 : 9,
+      LapDistPct: player,
+      FuelLevel: 20,
+      SessionNum: 2,
+      SessionState: SDK_STATE_RACING,
+      SessionFlags: flag ? GREEN_FLAGS | SDK_CHECKERED : GREEN_FLAGS,
+      SessionLapsRemainEx: 1,
+      OnPitRoad: false,
+      CarIdxLapDistPct: [player, leader],
+      CarIdxPosition: position,
+      ...extra,
+    });
+    const run = (leaderOnReturn: number) => {
+      const frames: TrackerFrame[] = [
+        at(0, 0.96, 0.42, [2, 1], false),
+        at(0.1, 0.99, 0.46, [2, 1], false),
+        at(0.2, 0.02, 0.5, [2, 1], false),
+      ];
+      let t = 0.3;
+      let player = 0.02;
+      let leader = 0.5;
+      while (leader < 0.98) {
+        player += 0.004;
+        leader = Math.min(0.98, leader + 0.006);
+        frames.push(at(t, player, leader, [2, 1], false));
+        t += 0.1;
+      }
+      player += 0.004;
+      frames.push(at(t, player, 0.02, [2, 1], true));
+      t += 0.1;
+      leader = 0.02;
+      const flagAt = t;
+      while (t < flagAt + 6.2 || leader < 0.56) {
+        player = Math.min(0.42, player + 0.002);
+        leader = Math.min(0.62, leader + 0.004);
+        frames.push(at(t, player, leader, [2, 1], true));
+        t += 0.1;
+      }
+      leader = Math.min(0.62, leader + 0.004);
+      frames.push(at(t, player, leader, [2, 1], false));
+      t += 0.1;
+      player += 0.002;
+      leader = Math.min(0.66, leader + 0.004);
+      frames.push(
+        at(t, player, leaderOnReturn, [2, 1], true, {
+          CarIdxLapDistPct: [player, leaderOnReturn],
+        }),
+      );
+      t += 0.1;
+      player += 0.002;
+      leader = Math.min(0.7, leader + 0.004);
+      frames.push(
+        at(t, player, leader, [1, 2], true, { SessionLapsRemainEx: 0 }),
+      );
+      expect(player).toBeLessThan(0.5);
+      const { state } = trackLaps(frames, { playerCarIdx: PLAYER });
+      const last = frames[frames.length - 1] as TrackerFrame;
+      expect(state.checkered).toEqual({ finished: false, leaderTaken: true });
+      expect(lapsLeft(state, last)).toMatchObject({
+        kind: "checkered",
+        lapsRemaining: 1,
+        finished: false,
+      });
+    };
+    run(0.66);
+    run(-1);
+  });
+
   it("a session change clears the retained checkered plan", () => {
     // P1 finishes under the flag, the bit drops, then the session changes
     // and the flag shows again with the player under halfway. Clearing
