@@ -86,6 +86,8 @@ describe("readFeatureMap", () => {
     }
   });
 
+  const header = "| ID | What | Proof |\n| --- | --- | --- |\n";
+
   function mapWith(files: Record<string, string>): string {
     const directory = mkdtempSync(join(tmpdir(), "pitcrew-map-"));
     directories.push(directory);
@@ -96,21 +98,20 @@ describe("readFeatureMap", () => {
   }
 
   it("reads proven rows and gaps, and leaves the template and README out", () => {
-    const row = "| `x`    | Do x  | Proven              |\n";
+    const row = `${header}| \`x\`    | Do x  | Proven              |\n`;
     expect(
       readFeatureMap(
         mapWith({
           "README.md": row,
           "_template.md": row,
-          "area.md":
-            "| ID | What | Proof |\n| --- | --- | --- |\n| `fuel` | See fuel | Proven |\n| `replay` | Replay a lap | Not proven: needs Clerk keys |\n",
+          "area.md": `# Area\n\n${header}| \`fuel\` | See fuel | Proven |\n| \`replay\` | Replay a lap | Not proven: needs Clerk keys |\n\nA line about \`fuel\`.\n`,
         }),
       ),
     ).toEqual([proven, gap]);
   });
 
   it("refuses a repeated ID", () => {
-    const row = "| `x` | Do x | Proven |\n";
+    const row = `${header}| \`x\` | Do x | Proven |\n`;
     expect(() => readFeatureMap(mapWith({ "a.md": row, "b.md": row }))).toThrow(
       "twice",
     );
@@ -118,8 +119,22 @@ describe("readFeatureMap", () => {
 
   it("refuses a row with no answer", () => {
     expect(() =>
-      readFeatureMap(mapWith({ "a.md": "| `x` | Do x | Later |\n" })),
+      readFeatureMap(
+        mapWith({ "a.md": `${header}| \`x\` | Do x | Later |\n` }),
+      ),
     ).toThrow("must be");
+  });
+
+  it.each([
+    "| x | Do x | Not proven: no backticks |",
+    "| `X` | Do x | Not proven: capital ID |",
+    "| `x` | Not proven: no description |",
+    "`x` | Do x | Not proven: no first bar |",
+    "| `x` | Do x | Not proven: no last bar",
+  ])("refuses a row it can't read instead of losing it: %s", (row) => {
+    expect(() =>
+      readFeatureMap(mapWith({ "a.md": `${header}${row}\n` })),
+    ).toThrow("can't read this row");
   });
 
   it("reads PitCrew's own map", () => {

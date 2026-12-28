@@ -111,11 +111,13 @@ export class FakeRelay {
   /** Streams frames up to and including `progress` laps. */
   async driveTo(progress: number): Promise<void> {
     const last = Math.round((progress - 1) * FRAMES_PER_LAP);
-    const startedAt = performance.now();
-    for (let sent = 0; this.frame <= last; sent += 1, this.frame += 1) {
-      const due = startedAt + (sent * 1000) / FRAMES_PER_SECOND;
+    let due = performance.now();
+    for (; this.frame <= last; this.frame += 1) {
       await sleep(Math.max(0, due - performance.now()));
       this.send(this.rawFrame(1 + this.frame / FRAMES_PER_LAP));
+      // After a stall, carry on at the same pace. Catching up in a burst would
+      // go over the server's limit, and it drops frames without saying so.
+      due = Math.max(due + 1000 / FRAMES_PER_SECOND, performance.now());
     }
   }
 
@@ -173,6 +175,11 @@ function post(path: string, body: unknown, token?: string): Promise<Response> {
 }
 
 async function expectCreated(response: Response): Promise<unknown> {
+  if (response.status === 429) {
+    throw new Error(
+      `${response.url} is out of tries: the server allows 10 a minute per address, and every proof shares one. See the gotchas in docs/factory/features/watch.md.`,
+    );
+  }
   if (response.status !== 201) {
     throw new Error(`${response.url} answered ${response.status}`);
   }

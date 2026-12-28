@@ -1,5 +1,5 @@
-import { mkdirSync, writeFileSync } from "node:fs";
-import { basename, join, relative } from "node:path";
+import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { join, relative } from "node:path";
 import type {
   FullResult,
   Reporter,
@@ -88,16 +88,24 @@ export default class EvidenceReporter implements Reporter {
         : result.status === "passed"
           ? "Passed"
           : `**${result.status}**`;
-    const shots = (result?.attachments ?? [])
-      .filter((item) => item.contentType === "image/png" && item.path)
-      .map((item) => `${id}/${basename(item.path ?? "")}`);
-    return `| \`${id}\` | ${description} | ${outcome} | ${shots.join("<br>")} |`;
+    return `| \`${id}\` | ${description} | ${outcome} | ${screenshots(id).join("<br>")} |`;
   }
 
   private resultFor(id: string): TestResult | undefined {
     const proof = this.proofs.find((test) => tagsOf(test).includes(id));
     return proof === undefined ? undefined : this.results.get(proof);
   }
+}
+
+/** The screenshots `capture` saved, as paths a reader can open from the summary. */
+function screenshots(id: string): string[] {
+  const directory = join(EVIDENCE_DIR, id);
+  return existsSync(directory)
+    ? readdirSync(directory)
+        .filter((file) => file.endsWith(".png"))
+        .sort()
+        .map((file) => `${id}/${file}`)
+    : [];
 }
 
 function tagsOf(test: TestCase): string[] {

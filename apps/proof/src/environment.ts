@@ -14,10 +14,23 @@ import {
   WEB_PORT,
   WEB_URL,
 } from "./addresses.js";
+import { readFeatureMap } from "./feature-map.js";
 import { EVIDENCE_DIR, REPO_ROOT } from "./paths.js";
 
 const READY_TIMEOUT_MS = 60_000;
 const TURN_TIMEOUT_MS = 5 * 60_000;
+
+/**
+ * What the web app is built and started with. Next.js also reads a developer's
+ * own `apps/web/.env.local`, but never over a value that is already set, and an
+ * empty one counts. So every key that file may hold is named here.
+ */
+const WEB_ENV = {
+  NEXT_PUBLIC_API_URL: API_URL,
+  NEXT_PUBLIC_WS_URL: "",
+  NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: "",
+  CLERK_SECRET_KEY: "",
+};
 
 /**
  * Builds, then starts a throwaway database, the built server and the built web app, and
@@ -25,6 +38,8 @@ const TURN_TIMEOUT_MS = 5 * 60_000;
  * and leaves the evidence in place.
  */
 export default async function startEnvironment(): Promise<() => Promise<void>> {
+  // A mistake in the map stops the run here, before the build and the wait.
+  readFeatureMap();
   const turn = await takeTurn();
   rmSync(EVIDENCE_DIR, { recursive: true, force: true });
   mkdirSync(EVIDENCE_DIR, { recursive: true });
@@ -57,9 +72,16 @@ export default async function startEnvironment(): Promise<() => Promise<void>> {
       }),
       run(
         "web",
-        ["node_modules/next/dist/bin/next", "start", "--port", `${WEB_PORT}`],
+        [
+          "node_modules/next/dist/bin/next",
+          "start",
+          "--hostname",
+          "localhost",
+          "--port",
+          `${WEB_PORT}`,
+        ],
         join(REPO_ROOT, "apps/web"),
-        { NODE_ENV: "production", NEXT_TELEMETRY_DISABLED: "1" },
+        { ...WEB_ENV, NODE_ENV: "production", NEXT_TELEMETRY_DISABLED: "1" },
       ),
     );
     await Promise.all([
@@ -115,7 +137,7 @@ function build(): void {
     "pnpm exec turbo run build --filter=@pitcrew/server --filter=@pitcrew/web --output-logs=errors-only",
     {
       cwd: REPO_ROOT,
-      env: { ...process.env, NEXT_PUBLIC_API_URL: API_URL },
+      env: { ...process.env, ...WEB_ENV },
       stdio: "inherit",
     },
   );

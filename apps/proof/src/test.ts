@@ -70,8 +70,10 @@ export const test = base.extend<Fixtures, { database: AppDatabase }>({
       count += 1;
       const directory = join(EVIDENCE_DIR, featureIdOf(testInfo.tags));
       mkdirSync(directory, { recursive: true });
-      const path = join(directory, `${count}-${name}.png`);
-      await page.screenshot({ path, fullPage: true });
+      await page.screenshot({
+        path: join(directory, `${count}-${name}.png`),
+        fullPage: true,
+      });
       writeFileSync(
         join(directory, `${count}-${name}.txt`),
         `${await page.locator("body").ariaSnapshot()}\n`,
@@ -80,7 +82,6 @@ export const test = base.extend<Fixtures, { database: AppDatabase }>({
         "document.documentElement.scrollWidth - window.innerWidth",
       );
       expect(overflow, "page is wider than the screen").toBeLessThanOrEqual(0);
-      await testInfo.attach(name, { path, contentType: "image/png" });
     });
   },
 });

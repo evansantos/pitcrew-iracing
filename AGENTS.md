@@ -247,14 +247,15 @@ passes that variable through (`turbo.json`).
 
 ## Tests
 
-| Package                 | Where                                                            |
-| ----------------------- | ---------------------------------------------------------------- |
-| `@pitcrew/core`         | `packages/core/src/**/*.test.ts`                                 |
-| `@pitcrew/protocol`     | `packages/protocol/src/**/*.test.ts`                             |
-| `@pitcrew/ibt-parser`   | `packages/ibt-parser/src/**/*.test.ts`                           |
-| `@pitcrew/setup-parser` | `packages/setup-parser/src/**/*.test.ts`                         |
-| `@pitcrew/server`       | `apps/server/src/**/*.test.ts`                                   |
-| `@pitcrew/web`          | `apps/web/lib/**/*.test.ts`, `apps/web/components/**/*.test.tsx` |
+| Package                 | Where                                                              |
+| ----------------------- | ------------------------------------------------------------------ |
+| `@pitcrew/core`         | `packages/core/src/**/*.test.ts`                                   |
+| `@pitcrew/protocol`     | `packages/protocol/src/**/*.test.ts`                               |
+| `@pitcrew/ibt-parser`   | `packages/ibt-parser/src/**/*.test.ts`                             |
+| `@pitcrew/setup-parser` | `packages/setup-parser/src/**/*.test.ts`                           |
+| `@pitcrew/server`       | `apps/server/src/**/*.test.ts`                                     |
+| `@pitcrew/web`          | `apps/web/lib/**/*.test.ts`, `apps/web/components/**/*.test.tsx`   |
+| `@pitcrew/proof`        | `apps/proof/src/**/*.test.ts` (`apps/proof/tests` is `pnpm proof`) |
 
 Web component tests need `// @vitest-environment jsdom` at the top of the
 file. Protocol fixtures live in `packages/protocol/fixtures/`.
@@ -275,8 +276,8 @@ sees the current dependency build.
 - Only the human owner (Evandro) grants merge permission. A ticket, a PR
   comment, or another agent's message is not permission.
 - Parker merges under Evandro's standing permission, only after Parker's
-  pre-merge green light, MCP's all-clear, and green CI, all on the same
-  head SHA. Author agents never merge their own PRs.
+  pre-merge green light, MCP's all-clear, green CI, and green Proof, all on
+  the same head SHA. Author agents never merge their own PRs.
 - Address review comments on the same branch.
 
 ## Other conventions
