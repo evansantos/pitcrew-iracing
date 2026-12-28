@@ -576,6 +576,7 @@ function isLatestType(type: string): type is LatestType {
 }
 
 /** How long a viewer ticket stays valid. Long enough to open a socket, no longer. */
+// The web app reads the server's clock from this: change `TICKET_LIFETIME_MS` in apps/web too.
 export const LIVE_TICKET_TTL_MS = 30_000;
 
 /** Viewer tickets are `plt_` and 43 base64url characters. */

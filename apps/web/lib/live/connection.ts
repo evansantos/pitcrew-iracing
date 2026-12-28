@@ -43,8 +43,8 @@ export const LIVE_CLOSE_REASONS: Readonly<Record<number, LiveEndReason>> = {
 const TRY_AGAIN_LATER = 1013;
 
 /**
- * How long a ticket lasts (`apiLiveTicketSchema`). It expires this long after
- * the server made it, which is the only way to read the server's clock here.
+ * How long a ticket lasts (`LIVE_TICKET_TTL_MS` in apps/server). It expires
+ * this long after the server made it, which tells the server's clock here.
  */
 const TICKET_LIFETIME_MS = 30_000;
 
@@ -130,6 +130,7 @@ export function startLiveConnection(
     });
     attempt += 1;
 
+    const askedAt = Date.now();
     let ticket: ApiLiveTicket;
     try {
       ticket = await options.getTicket();
@@ -148,9 +149,9 @@ export function startLiveConnection(
     if (stopped) {
       return;
     }
-    const serverNow = Date.parse(ticket.expiresAt) - TICKET_LIFETIME_MS;
-    if (Number.isFinite(serverNow)) {
-      options.dispatch({ type: "server_time", serverNow });
+    const serverTime = Date.parse(ticket.expiresAt) - TICKET_LIFETIME_MS;
+    if (Number.isFinite(serverTime)) {
+      options.dispatch({ type: "server_time", serverTime, askedAt });
     }
 
     const current = createSocket(

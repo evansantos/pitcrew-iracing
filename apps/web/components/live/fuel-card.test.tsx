@@ -6,6 +6,7 @@ import { NextIntlClientProvider } from "next-intl";
 import { Profiler } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FuelCard } from "@/components/live/fuel-card";
+import { type LiveSocket, startLiveConnection } from "@/lib/live/connection";
 import { LiveStoreProvider, useLive } from "@/lib/live/provider";
 import { createLiveStore, type LiveStore } from "@/lib/live/store";
 import { live, SESSION } from "@/lib/live/test-fixtures";
@@ -315,7 +316,12 @@ describe("FuelCard when fuel messages stop", () => {
       });
 
       const flowing = setup();
-      act(() => flowing.dispatch({ type: "server_time", serverNow }));
+      const time = {
+        type: "server_time",
+        serverTime: serverNow,
+        askedAt: NOW,
+      } as const;
+      act(() => flowing.dispatch(time));
       feed(flowing, fromServer(0, 0));
       expect(text()).not.toContain(OUT_OF_DATE);
       feed(flowing, fromServer(1, 0));
@@ -323,7 +329,7 @@ describe("FuelCard when fuel messages stop", () => {
       cleanup();
 
       const dead = setup();
-      act(() => dead.dispatch({ type: "server_time", serverNow }));
+      act(() => dead.dispatch(time));
       feed(dead, fromServer(0, 40 * SECOND));
       expect(text()).toContain(`Last update 40 seconds ago. ${OUT_OF_DATE}`);
     },
@@ -449,4 +455,207 @@ describe("FuelCard when fuel messages stop", () => {
     view.unmount();
     expect(vi.getTimerCount()).toBe(0);
   });
+
+  it("looks again when the page is seen again, until the card is gone", () => {
+    const store = setup();
+    feed(store, sent(0));
+    // The device sleeps: the clock moves on and the timers don't.
+    vi.setSystemTime(NOW + 25 * SECOND);
+    expect(text()).not.toContain(OUT_OF_DATE);
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(text()).toContain(`Last update 25 seconds ago. ${OUT_OF_DATE}`);
+    expect(vi.getTimerCount()).toBe(1);
+
+    cleanup();
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  /**
+   * The card on a real connection. The server's clock is `serverAhead` ahead
+   * of the viewer's, which is the fake one. A ticket takes `up` to reach the
+   * server and `down` to come back.
+   */
+  async function watch(serverAhead: number, up: number, down: number) {
+    const ticket = { up, down };
+    let socket: LiveSocket | null = null;
+    let seq = 0;
+    const store = setup();
+    const pause = async (ms: number) => {
+      if (ms > 0) {
+        await new Promise<void>((resolve) => setTimeout(resolve, ms));
+      }
+    };
+    startLiveConnection({
+      wsUrl: "wss://api.pit.example",
+      dispatch: store.dispatch,
+      random: () => 1,
+      getTicket: async () => {
+        await pause(ticket.up);
+        const made = Date.now() + serverAhead;
+        await pause(ticket.down);
+        return {
+          ticket: "plt_ticket",
+          expiresAt: new Date(made + 30 * SECOND).toISOString(),
+        };
+      },
+      createSocket: () => {
+        seq = 0;
+        socket = {
+          onopen: null,
+          onmessage: null,
+          onclose: null,
+          onerror: null,
+          close: () => {},
+        };
+        return socket;
+      },
+    });
+    const wait = (ms: number) =>
+      act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+      });
+    await wait(up + down);
+    return {
+      ticket,
+      wait,
+      open: () => act(() => socket?.onopen?.()),
+      drop: () => act(() => socket?.onclose?.({ code: 1006, reason: "" })),
+      /** Delivers now the plan that left the server when the viewer's clock said `at`. */
+      plan: (at = Date.now()) =>
+        act(() => {
+          const sentAt = new Date(at + serverAhead).toISOString();
+          const message = { ...recommendation(seq, lapRace()), sentAt };
+          seq += 1;
+          socket?.onmessage?.({ data: JSON.stringify(message) });
+        }),
+    };
+  }
+
+  /** The age on the card in seconds, or null while the plan isn't marked. */
+  function shownAge() {
+    const age = /Last update (\d+) (second|minute)s? ago/.exec(text() ?? "");
+    return age === null
+      ? null
+      : Number(age[1]) * (age[2] === "minute" ? 60 : 1);
+  }
+
+  const CLOCKS = [
+    ["right", 0],
+    ["5 minutes fast", -5 * MINUTE],
+    ["5 minutes slow", 5 * MINUTE],
+    ["3 hours fast", -3 * HOUR],
+    ["3 hours slow", 3 * HOUR],
+  ] as const;
+
+  it.each([
+    [0, 8],
+    [4, 4],
+    [7, 1],
+  ])(
+    "marks a dead plan at once after a ticket of %i + %i seconds",
+    async (up, down) => {
+      const viewer = await watch(HOUR, up * SECOND, down * SECOND);
+      viewer.open();
+      viewer.plan(Date.now() - 15 * SECOND);
+      expect(text()).toContain(OUT_OF_DATE);
+      expect(shownAge()).toBeGreaterThanOrEqual(15);
+      expect(shownAge()).toBeLessThanOrEqual(15 + up + down);
+    },
+  );
+
+  it("never makes a dead plan newer when the viewer reconnects", async () => {
+    // The first ticket is slow on its way out, so the age starts 9 too high.
+    const viewer = await watch(HOUR, 9 * SECOND, 0);
+    const at = Date.now() - 3 * SECOND;
+    viewer.open();
+    viewer.plan(at);
+    let last = shownAge() ?? 0;
+    expect(last).toBe(12);
+    const check = () => {
+      const age = shownAge();
+      expect(age).toBeGreaterThanOrEqual(last);
+      expect(age).toBeGreaterThanOrEqual(
+        Math.floor((Date.now() - at) / SECOND),
+      );
+      last = age ?? 0;
+    };
+    for (const [up, down] of [
+      [0, 0],
+      [0, 20],
+      [5, 15],
+    ] as const) {
+      viewer.ticket.up = up * SECOND;
+      viewer.ticket.down = down * SECOND;
+      viewer.drop();
+      for (let second = 0; second <= up + down; second += 1) {
+        await viewer.wait(SECOND);
+        check();
+      }
+      viewer.open();
+      viewer.plan(at);
+      check();
+    }
+    expect(last).toBeLessThan(60);
+  });
+
+  it.each(CLOCKS)(
+    "clears the notice while plans flow, with a clock that is %s",
+    async (_, serverAhead) => {
+      const viewer = await watch(serverAhead, 0, 12 * SECOND);
+      viewer.open();
+      viewer.plan(Date.now() - 15 * SECOND);
+      expect(shownAge()).toBe(15);
+
+      const flow = async () => {
+        for (let second = 0; second < 30; second += 1) {
+          viewer.plan();
+          expect(text()).not.toContain(OUT_OF_DATE);
+          await viewer.wait(SECOND);
+          expect(text()).not.toContain(OUT_OF_DATE);
+        }
+      };
+      await flow();
+
+      // A ticket this slow on its way out makes even a new plan look old, but
+      // only the first.
+      viewer.drop();
+      viewer.ticket.up = 12 * SECOND;
+      await viewer.wait(25 * SECOND);
+      viewer.open();
+      viewer.plan();
+      await flow();
+    },
+  );
+
+  it.each(CLOCKS)(
+    "dates plans that waited in a frozen page, with a clock that is %s",
+    async (_, serverAhead) => {
+      const viewer = await watch(serverAhead, 0, 8 * SECOND);
+      viewer.open();
+      viewer.plan();
+      viewer.plan();
+
+      // The page freezes for a minute, and the relay dies 27 seconds before
+      // the end. Everything it sent till then arrives at once.
+      const frozenAt = Date.now();
+      vi.setSystemTime(frozenAt + MINUTE);
+      for (let second = 1; second <= 33; second += 1) {
+        viewer.plan(frozenAt + second * SECOND);
+      }
+      expect(shownAge()).toBe(27);
+      viewer.plan();
+      expect(shownAge()).toBeNull();
+
+      // This time the relay streams on.
+      const againAt = Date.now();
+      vi.setSystemTime(againAt + MINUTE);
+      for (let second = 1; second <= 60; second += 1) {
+        viewer.plan(againAt + second * SECOND);
+      }
+      expect(shownAge()).toBeNull();
+    },
+  );
 });

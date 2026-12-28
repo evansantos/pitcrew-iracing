@@ -21,19 +21,27 @@ export function useOldPlanAge(sentAt: number | null): number | null {
         return () => {};
       }
       let timer: ReturnType<typeof setTimeout>;
+      const look = () => {
+        clearTimeout(timer);
+        wait();
+        onChange();
+      };
       const wait = () => {
         const age = Date.now() - sentAt;
         timer = setTimeout(
-          () => {
-            onChange();
-            wait();
-          },
+          look,
           // Nothing to do until it goes old, then once each second of age.
           age < OLD_PLAN_MS ? OLD_PLAN_MS - age : SECOND_MS - (age % SECOND_MS),
         );
       };
       wait();
-      return () => clearTimeout(timer);
+      // Timers stand still while a page is frozen or its device sleeps, so
+      // don't wait for this one when somebody looks at the page again.
+      document.addEventListener("visibilitychange", look);
+      return () => {
+        clearTimeout(timer);
+        document.removeEventListener("visibilitychange", look);
+      };
     },
     [sentAt],
   );

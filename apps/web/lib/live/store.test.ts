@@ -168,7 +168,7 @@ describe("when the plan was sent, on the viewer's clock", () => {
     const viewerNow = NOW + wrongBy;
     let state = reduceLive(
       initialLiveState(SESSION),
-      { type: "server_time", serverNow: NOW },
+      { type: "server_time", serverTime: NOW, askedAt: viewerNow },
       viewerNow,
     );
     state = reduceLive(state, { type: "opened" }, viewerNow);
@@ -176,18 +176,28 @@ describe("when the plan was sent, on the viewer's clock", () => {
     expect(state.strategySentAt).toBe(viewerNow - 3 * MINUTE);
   });
 
-  it("dates only the first fuel message of a connection by the server", () => {
-    // No server time, so the two clocks disagree by 5 minutes.
-    const viewerNow = NOW + 5 * MINUTE;
-    let state = reduceLive(opened(), fuelSent(0, 0), viewerNow);
+  it("dates the first message of a connection as old as it can be", () => {
+    // The ticket took 8 seconds, and the server made it 3 seconds in.
+    const ticket: LiveAction = {
+      type: "server_time",
+      serverTime: NOW - 5_000,
+      askedAt: NOW - 8_000,
+    };
+    let state = reduceLive(opened(), ticket);
+    state = reduceLive(state, fuelSent(0, MINUTE));
+    expect(state.strategySentAt).toBe(NOW - MINUTE - 3_000);
+    // Later ones as new as they can be: here, just sent.
+    state = reduceLive(state, fuelSent(1, 0));
     expect(state.strategySentAt).toBe(NOW);
-    state = reduceLive(state, fuelSent(1, 0), viewerNow);
-    expect(state.strategySentAt).toBe(viewerNow);
+    // That one showed that the clocks agree, so an older one is dated exactly.
+    state = reduceLive(state, fuelSent(2, 2_000));
+    expect(state.strategySentAt).toBe(NOW - 2_000);
 
     // A new connection may start with a replay again.
-    state = reduceLive(state, { type: "opened" }, viewerNow);
-    state = reduceLive(state, fuelSent(0, MINUTE), viewerNow);
-    expect(state.strategySentAt).toBe(NOW - MINUTE);
+    state = reduceLive(state, ticket);
+    state = reduceLive(state, { type: "opened" });
+    state = reduceLive(state, fuelSent(0, MINUTE));
+    expect(state.strategySentAt).toBe(NOW - MINUTE - 3_000);
   });
 
   it("never dates a plan later than its arrival", () => {

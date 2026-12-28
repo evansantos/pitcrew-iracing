@@ -48,13 +48,18 @@ export interface LiveState {
    * server's own time can't be compared with a phone whose clock is wrong.
    */
   strategySentAt: number | null;
+  /** The same moment as the server wrote it, which tells a plan seen before. */
+  strategyStamp: string | null;
   /**
    * Whether a fuel message has already come over the current connection. The
-   * first one may be the server's replay of an old one. The rest are live.
+   * first one may be the server's replay of an old one. The rest are new.
    */
   strategyIsLive: boolean;
-  /** How far the server's clock is ahead of this viewer's, in milliseconds. */
-  serverAheadMs: number;
+  /**
+   * How far the server's clock is ahead of this viewer's, in milliseconds. The
+   * network's delay hides the exact figure, so this is the range it lies in.
+   */
+  serverAhead: { readonly atLeast: number; readonly atMost: number };
   /** Newest last, at most `MAX_LIVE_EVENTS`. */
   events: readonly LiveEvent[];
   /** Owners only. Spectators never receive viewer counts. */
@@ -67,8 +72,11 @@ export type LiveAction =
   | { type: "connecting"; reconnect: boolean }
   /** A socket opened. The server restarts `seq` at 0 on every connection. */
   | { type: "opened" }
-  /** What the server's clock says now, in milliseconds since the epoch. */
-  | { type: "server_time"; serverNow: number }
+  /**
+   * The server's clock said `serverTime` at some moment between `askedAt`, on
+   * this viewer's clock, and now. Both in milliseconds since the epoch.
+   */
+  | { type: "server_time"; serverTime: number; askedAt: number }
   | { type: "message"; message: WireMessage }
   | { type: "ended"; reason: LiveEndReason }
   | { type: "reset" };
@@ -84,8 +92,9 @@ export function initialLiveState(sessionId: string | null = null): LiveState {
     snapshot: null,
     strategy: null,
     strategySentAt: null,
+    strategyStamp: null,
     strategyIsLive: false,
-    serverAheadMs: 0,
+    serverAhead: { atLeast: 0, atMost: 0 },
     events: [],
     viewers: null,
     lastSeq: -1,
@@ -123,7 +132,13 @@ export function reduceLive(
       }
       return { ...state, status: "open", lastSeq: -1, strategyIsLive: false };
     case "server_time":
-      return { ...state, serverAheadMs: action.serverNow - now };
+      return {
+        ...state,
+        serverAhead: {
+          atLeast: action.serverTime - now,
+          atMost: action.serverTime - action.askedAt,
+        },
+      };
     case "ended":
       return { ...state, status: "ended", endReason: action.reason };
     case "reset":
@@ -158,10 +173,7 @@ function applyMessage(
       return {
         ...base,
         strategy: message.payload,
-        strategySentAt: state.strategyIsLive
-          ? now
-          : Math.min(now, Date.parse(message.sentAt) - state.serverAheadMs),
-        strategyIsLive: true,
+        ...dateStrategy(state, message.sentAt, now),
       };
     case "session.viewers":
       return { ...base, viewers: message.payload };
@@ -176,6 +188,43 @@ function applyMessage(
       // Raw relay frames and protocol errors are not for dashboards.
       return state;
   }
+}
+
+/**
+ * Puts a fuel message's `sentAt` on this viewer's clock. Its arrival says
+ * little: it may be a replay, or have waited in a frozen page.
+ *
+ * - The first of a connection may be a replay, so it gets the oldest date the
+ *   range allows and never looks newer than it is. If this viewer already had
+ *   that plan, its date doesn't get newer either.
+ * - The rest get the newest, so a slow ticket can't make a running stream look
+ *   old. No message arrives before it was sent, so each can narrow the range,
+ *   and a running stream soon makes it as exact as its own delay.
+ */
+function dateStrategy(
+  state: LiveState,
+  stamp: string,
+  now: number,
+): Pick<
+  LiveState,
+  "strategySentAt" | "strategyStamp" | "strategyIsLive" | "serverAhead"
+> {
+  const sentAt = Date.parse(stamp);
+  const atLeast = Math.max(state.serverAhead.atLeast, sentAt - now);
+  const atMost = Math.max(state.serverAhead.atMost, atLeast);
+  let date = sentAt - atLeast;
+  if (!state.strategyIsLive) {
+    date = sentAt - atMost;
+    if (state.strategySentAt !== null && state.strategyStamp === stamp) {
+      date = Math.min(date, state.strategySentAt);
+    }
+  }
+  return {
+    strategySentAt: date,
+    strategyStamp: stamp,
+    strategyIsLive: true,
+    serverAhead: { atLeast, atMost },
+  };
 }
 
 export interface LiveStore extends StoreApi<LiveState> {
