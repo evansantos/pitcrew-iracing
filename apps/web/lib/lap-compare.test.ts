@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { createApiClient } from "./api";
 import {
   analyzeLoadedLap,
   compareLaps,
@@ -6,6 +7,8 @@ import {
   deltaRange,
   type LoadedLapAnalysis,
 } from "./lap-compare";
+import { live } from "./live/test-fixtures";
+import { loadLapFrames } from "./replay";
 import { lapLoad } from "./replay-test-fixtures";
 
 /**
@@ -143,6 +146,47 @@ describe("analyzeLoadedLap with a bad frame", () => {
       status: "unavailable",
       reason: "invalid_sample",
     });
+  });
+});
+
+describe("a recorded lap read from the server (EVA-100)", () => {
+  /**
+   * Lap 3 the way the replay page gets it: a JSON page of frames, each one
+   * checked by the API client. `missing` are positions in the lap's own
+   * frames that never reached the recording.
+   */
+  async function readLap3(missing: readonly number[]) {
+    const recorded = [
+      ...LAP_3.before,
+      ...LAP_3.frames.filter((_, index) => !missing.includes(index)),
+      ...LAP_3.after,
+    ].map((payload, seq) => ({ ...live("relay.raw_frame", seq), payload }));
+    const api = createApiClient({
+      baseUrl: "https://api.pit.example",
+      getToken: async () => "t",
+      fetch: (async () =>
+        new Response(JSON.stringify({ frames: recorded, nextCursor: null }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        })) as typeof fetch,
+    });
+    return okLap(analyzeLoadedLap(await loadLapFrames(api, "session-1", 3), 3));
+  }
+
+  it("marks the lap when frames are missing from a short gap", async () => {
+    // Frames are 0.25 s apart, so two missing leave a step of 0.75 s: three
+    // intervals, inside core's 1 s limit.
+    const lap = await readLap3([100, 101]);
+    expect(lap.lapTimeS).toBeCloseTo(90, 9);
+    expect(lap.bridged).toBe(true);
+    expect(lap.bridgedSamples).toBe(2);
+  });
+
+  it("does not mark the same lap with every frame there", async () => {
+    const lap = await readLap3([]);
+    expect(lap.lapTimeS).toBeCloseTo(90, 9);
+    expect(lap.bridged).toBe(false);
+    expect(lap.bridgedSamples).toBe(0);
   });
 });
 

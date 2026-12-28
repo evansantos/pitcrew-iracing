@@ -11,9 +11,9 @@
  * observed on this head and names the desired state:
  *   EVA-99 dt 0 clock reset. Local yellow is pinned as current behavior;
  *   whether only a full-course caution should count is still EVA-63.
- *   EVA-100 dropped-frame gaps in lap analysis
  * EVA-98 is fixed: inheriting P1 after a dropped flag returns stays
  * unfinished with 1 lap.
+ * EVA-100 is fixed: a lap with a dropped-frame gap is marked bridged.
  *
  * Generated races keep the player behind the leader so the flag can be
  * out while the player still has to cross. Before the flag, the
@@ -792,16 +792,17 @@ describe("known open bugs pinned for later fixes", () => {
     expect(gap).toBe(true);
   });
 
-  it("EVA-100: observed dropped-frame gap is interpolated with no bridged mark", () => {
-    // Observed: every lap has bridged false. Desired: the lap that covers
-    // the 0.9 s hole is marked bridged.
+  it("EVA-100: the lap with a dropped-frame gap is marked bridged", () => {
+    // Progress is 0.1 + t / 100, so the lines are at 90, 190 and 290 and the
+    // hole after t = 150 is in the first of the two laps. At 20 Hz the 0.9 s
+    // from 150.00 to 150.90 is 18 intervals: 17 frames missing.
     const split = splitLaps(droppedFrameSamples(), { minSamplesPerLap: 10 });
     expect(split.status).toBe("ok");
     if (split.status !== "ok") {
       return;
     }
-    expect(split.laps.every((lap) => lap.bridged === false)).toBe(true);
-    expect(split.laps.every((lap) => lap.bridgedSamples === 0)).toBe(true);
+    expect(split.laps.map((lap) => lap.bridged)).toEqual([true, false]);
+    expect(split.laps.map((lap) => lap.bridgedSamples)).toEqual([17, 0]);
   });
 });
 
