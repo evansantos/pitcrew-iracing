@@ -48,6 +48,12 @@ export const selectDriverName = (s: LiveState) =>
 
 export const selectSessionInfo = (s: LiveState) => s.sessionInfo;
 export const selectStrategy = (s: LiveState) => s.strategy;
+/**
+ * When the plan on screen was sent, on this viewer's clock. Null once the view
+ * has ended: the status line says so, and no newer plan is due.
+ */
+export const selectStrategySentAt = (s: LiveState) =>
+  s.status === "ended" ? null : s.strategySentAt;
 export const selectEvents = (s: LiveState) => s.events;
 export const selectSpectatorCount = (s: LiveState) =>
   s.viewers?.spectators ?? 0;

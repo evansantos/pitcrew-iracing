@@ -3,13 +3,15 @@ import { type FuelPlan, type FuelStrategyInput, planFuel } from "@pitcrew/core";
 import type { StrategyMessage } from "@pitcrew/protocol";
 import { act, cleanup, render, screen, within } from "@testing-library/react";
 import { NextIntlClientProvider } from "next-intl";
-import { afterEach, describe, expect, it } from "vitest";
+import { Profiler } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FuelCard } from "@/components/live/fuel-card";
-import { LiveStoreProvider } from "@/lib/live/provider";
+import { LiveStoreProvider, useLive } from "@/lib/live/provider";
 import { createLiveStore, type LiveStore } from "@/lib/live/store";
 import { live, SESSION } from "@/lib/live/test-fixtures";
 import { displayFuel } from "@/lib/units";
 import en from "@/messages/en.json";
+import ptBR from "@/messages/pt-BR.json";
 
 afterEach(() => {
   cleanup();
@@ -77,10 +79,17 @@ function recommendation(
   };
 }
 
-function setup(units: "metric" | "imperial" = "metric") {
+function setup(
+  units: "metric" | "imperial" = "metric",
+  locale: "en" | "pt-BR" = "en",
+) {
   const store = createLiveStore(SESSION);
   render(
-    <NextIntlClientProvider locale="en" messages={en} timeZone="UTC">
+    <NextIntlClientProvider
+      locale={locale}
+      messages={locale === "en" ? en : ptBR}
+      timeZone="UTC"
+    >
       <LiveStoreProvider store={store}>
         <FuelCard units={units} />
       </LiveStoreProvider>
@@ -204,5 +213,240 @@ describe("FuelCard", () => {
   it("says there is no plan before a strategy message arrives", () => {
     setup();
     expect(card().getByText("No fuel plan on this stream yet.")).toBeTruthy();
+  });
+});
+
+/** The card on a page that draws again on any change to the live state. */
+function Page({ onPage, onCard }: { onPage: () => void; onCard: () => void }) {
+  useLive((state) => state);
+  onPage();
+  return (
+    <Profiler id="card" onRender={onCard}>
+      <FuelCard units="metric" />
+    </Profiler>
+  );
+}
+
+describe("FuelCard when fuel messages stop", () => {
+  const NOW = Date.parse("2026-12-28T12:00:00.000Z");
+  const SECOND = 1000;
+  const MINUTE = 60 * SECOND;
+  const HOUR = 60 * MINUTE;
+  const OUT_OF_DATE = "The fuel numbers may be out of date.";
+
+  beforeEach(() => {
+    vi.useFakeTimers({ now: NOW });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+  });
+
+  /** A plan that left the server `agoMs` ago. */
+  function sent(seq: number, agoMs = 0, input = lapRace()): StrategyMessage {
+    return {
+      ...recommendation(seq, input),
+      sentAt: new Date(Date.now() - agoMs).toISOString(),
+    };
+  }
+
+  function pass(ms: number) {
+    act(() => {
+      vi.advanceTimersByTime(ms);
+    });
+  }
+
+  function text() {
+    return screen.getByRole("region", { name: "Fuel" }).textContent;
+  }
+
+  /** Whether the numbers have the gray of their labels. */
+  function isDimmed() {
+    return card()
+      .getByText("20 L")
+      .closest("dl")
+      ?.classList.contains("text-muted-foreground");
+  }
+
+  it("says so after 10 seconds, with the age, and keeps the numbers", () => {
+    const store = setup();
+    feed(store, sent(0));
+    pass(9 * SECOND);
+    expect(text()).not.toContain(OUT_OF_DATE);
+    expect(isDimmed()).toBe(false);
+
+    pass(SECOND);
+    expect(text()).toContain(`Last update 10 seconds ago. ${OUT_OF_DATE}`);
+    expect(isDimmed()).toBe(true);
+    expect(card().getByText("73 L")).toBeTruthy();
+    expect(card().getByText("Needs a stop")).toBeTruthy();
+
+    pass(15 * SECOND);
+    expect(text()).toContain(`Last update 25 seconds ago. ${OUT_OF_DATE}`);
+  });
+
+  it("goes back to normal on the next fuel message", () => {
+    const store = setup();
+    feed(store, sent(0));
+    pass(30 * SECOND);
+    expect(isDimmed()).toBe(true);
+
+    feed(store, sent(1));
+    expect(text()).not.toContain("Last update");
+    expect(text()).not.toContain(OUT_OF_DATE);
+    expect(isDimmed()).toBe(false);
+  });
+
+  it("marks an old plan at once when the page opens on one", () => {
+    const store = setup();
+    feed(store, sent(0, 4 * MINUTE));
+    expect(text()).toContain(`Last update 4 minutes ago. ${OUT_OF_DATE}`);
+    expect(isDimmed()).toBe(true);
+  });
+
+  it.each([-5, 5])(
+    "tells old from flowing with a phone clock %i minutes off",
+    (minutes) => {
+      const serverNow = NOW - minutes * MINUTE;
+      const fromServer = (seq: number, agoMs: number) => ({
+        ...recommendation(seq, lapRace()),
+        sentAt: new Date(serverNow - agoMs).toISOString(),
+      });
+
+      const flowing = setup();
+      act(() => flowing.dispatch({ type: "server_time", serverNow }));
+      feed(flowing, fromServer(0, 0));
+      expect(text()).not.toContain(OUT_OF_DATE);
+      feed(flowing, fromServer(1, 0));
+      expect(text()).not.toContain(OUT_OF_DATE);
+      cleanup();
+
+      const dead = setup();
+      act(() => dead.dispatch({ type: "server_time", serverNow }));
+      feed(dead, fromServer(0, 40 * SECOND));
+      expect(text()).toContain(`Last update 40 seconds ago. ${OUT_OF_DATE}`);
+    },
+  );
+
+  it.each([
+    [59 * SECOND, "59 seconds", "59 segundos"],
+    [MINUTE, "1 minute", "1 minuto"],
+    [2 * MINUTE - 1, "1 minute", "1 minuto"],
+    [2 * MINUTE, "2 minutes", "2 minutos"],
+    [HOUR - 1, "59 minutes", "59 minutos"],
+    [HOUR, "1 hour", "1 hora"],
+    [30 * HOUR, "30 hours", "30 horas"],
+  ])("words an age of %i ms in both languages", (age, english, portuguese) => {
+    feed(setup(), sent(0, age));
+    expect(text()).toContain(`Last update ${english} ago. ${OUT_OF_DATE}`);
+    cleanup();
+
+    const store = setup("metric", "pt-BR");
+    feed(store, sent(0, age));
+    expect(
+      screen.getByRole("region", { name: "Combustível" }).textContent,
+    ).toContain(
+      `Última atualização há ${portuguese}. Os números de combustível podem estar desatualizados.`,
+    );
+  });
+
+  it("tells a screen reader once, without the age", async () => {
+    const store = setup();
+    const region = document.querySelector("[aria-live=polite]");
+    if (region === null) {
+      throw new Error("the card has no live region before the plan is old");
+    }
+    const heard: (string | null)[] = [];
+    const observer = new MutationObserver(() => {
+      heard.push(region.textContent);
+    });
+    observer.observe(region, {
+      childList: true,
+      characterData: true,
+      subtree: true,
+    });
+    feed(store, sent(0));
+    for (let second = 0; second < 90; second += 1) {
+      pass(SECOND);
+      await Promise.resolve();
+    }
+    observer.disconnect();
+    expect(text()).toContain("Last update 1 minute ago.");
+    expect(heard).toEqual([OUT_OF_DATE]);
+  });
+
+  it("covers fuel on board before there are enough laps", () => {
+    const store = setup();
+    feed(store, sent(0, 0, lapRace({ fuelPerLap: null })));
+    pass(12 * SECOND);
+    expect(text()).toContain("Not enough laps yet for a fuel plan.");
+    expect(text()).toContain(`Last update 12 seconds ago. ${OUT_OF_DATE}`);
+    expect(isDimmed()).toBe(true);
+  });
+
+  it("says nothing about age when there is no plan to be old", () => {
+    const store = setup();
+    act(() => store.dispatch({ type: "opened" }));
+    pass(MINUTE);
+    expect(text()).toBe("FuelNo fuel plan on this stream yet.");
+    expect(vi.getTimerCount()).toBe(0);
+
+    // The wait before the first plan doesn't count towards its age.
+    feed(store, sent(0));
+    pass(9 * SECOND);
+    expect(text()).not.toContain(OUT_OF_DATE);
+    pass(SECOND);
+    expect(text()).toContain("Last update 10 seconds ago.");
+  });
+
+  it.each(["session_ended", "share_revoked", "share_expired"] as const)(
+    "leaves the card as it was after %s",
+    (reason) => {
+      const store = setup();
+      feed(store, sent(0));
+      pass(20 * SECOND);
+      expect(isDimmed()).toBe(true);
+      act(() => store.dispatch({ type: "ended", reason }));
+      expect(text()).not.toContain(OUT_OF_DATE);
+      expect(isDimmed()).toBe(false);
+      expect(card().getByText("73 L")).toBeTruthy();
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+
+  it("re-renders alone, once a second, and stops with the card", () => {
+    const onPage = vi.fn();
+    const onCard = vi.fn();
+    const store = createLiveStore(SESSION);
+    const view = render(
+      <NextIntlClientProvider locale="en" messages={en} timeZone="UTC">
+        <LiveStoreProvider store={store}>
+          <Page onPage={onPage} onCard={onCard} />
+        </LiveStoreProvider>
+      </NextIntlClientProvider>,
+    );
+    feed(store, sent(0));
+    onPage.mockClear();
+    onCard.mockClear();
+
+    // Fresh: one timer, for the moment it goes old, and nothing to draw.
+    expect(vi.getTimerCount()).toBe(1);
+    const setTimer = vi.spyOn(globalThis, "setTimeout");
+    pass(9 * SECOND);
+    expect(setTimer).not.toHaveBeenCalled();
+    setTimer.mockRestore();
+    expect(onCard).not.toHaveBeenCalled();
+
+    // From 10 to 15 seconds old, one draw each.
+    for (let second = 0; second < 6; second += 1) {
+      pass(SECOND);
+    }
+    expect(onCard).toHaveBeenCalledTimes(6);
+    expect(onPage).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(1);
+
+    view.unmount();
+    expect(vi.getTimerCount()).toBe(0);
   });
 });

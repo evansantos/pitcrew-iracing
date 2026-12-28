@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import type { ApiLiveTicket } from "@pitcrew/protocol";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "../api";
 import {
   backoffDelay,
@@ -32,9 +33,18 @@ class FakeSocket implements LiveSocket {
   }
 }
 
+/** A ticket as the server makes one: it lasts 30 seconds by the server's clock. */
+function ticketOf(ticket: string, serverNow = Date.now()): ApiLiveTicket {
+  return { ticket, expiresAt: new Date(serverNow + 30_000).toISOString() };
+}
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
 /** Runs a connection against fake sockets, timers and tickets. */
 function harness(
-  getTicket: () => Promise<string> = async () => "plt_ticket",
+  getTicket: () => Promise<ApiLiveTicket> = async () => ticketOf("plt_ticket"),
   wsUrl: string | null = "wss://api.pit.example",
 ) {
   const store = createLiveStore(SESSION);
@@ -82,7 +92,7 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 describe("startLiveConnection", () => {
   it("opens the socket on the configured URL with a fresh ticket", async () => {
-    const h = harness(async () => "plt_a+b");
+    const h = harness(async () => ticketOf("plt_a+b"));
     expect(h.store.getState().status).toBe("connecting");
     await settle();
     expect(h.latest().url).toBe("wss://api.pit.example/live?ticket=plt_a%2Bb");
@@ -91,6 +101,22 @@ describe("startLiveConnection", () => {
     expect(h.store.getState().status).toBe("open");
     expect(h.store.getState().snapshot?.player.rpm).toBe(6400);
   });
+
+  it.each([-5, 0, 5])(
+    "tells how old a replayed plan is when the viewer's clock is %i minutes off",
+    async (minutes) => {
+      vi.useFakeTimers({ toFake: ["Date"], now: 1_800_000_000_000 });
+      const serverNow = Date.now() - minutes * 60_000;
+      const h = harness(async () => ticketOf("plt_ticket", serverNow));
+      await settle();
+      h.latest().open();
+      h.latest().send({
+        ...live("strategy.recommendation", 0),
+        sentAt: new Date(serverNow - 180_000).toISOString(),
+      });
+      expect(h.store.getState().strategySentAt).toBe(Date.now() - 180_000);
+    },
+  );
 
   it("ignores messages that break the wire contract", async () => {
     const h = harness();
@@ -164,7 +190,7 @@ describe("startLiveConnection", () => {
     let status = 0;
     const h = harness(async () => {
       if (status !== 0) throw new ApiError(status, null);
-      return "plt_ticket";
+      return ticketOf("plt_ticket");
     });
     await settle();
     h.latest().serverClose(1008, "unauthorized");
@@ -180,7 +206,7 @@ describe("startLiveConnection", () => {
     let fail = true;
     const h = harness(async () => {
       if (fail) throw new ApiError(429, null);
-      return "plt_ticket";
+      return ticketOf("plt_ticket");
     });
     await settle();
     expect(h.sockets).toHaveLength(0);

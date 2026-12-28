@@ -9,11 +9,27 @@ import {
 import {
   createLiveStore,
   initialLiveState,
+  type LiveAction,
   type LiveState,
   MAX_LIVE_EVENTS,
-  reduceLive,
+  reduceLive as reduceLiveAt,
 } from "./store";
 import { live, SESSION, snapshotWith } from "./test-fixtures";
+
+const NOW = Date.parse("2026-12-28T12:00:00.000Z");
+
+function reduceLive(state: LiveState, action: LiveAction, now = NOW) {
+  return reduceLiveAt(state, action, now);
+}
+
+/** A fuel message the server sent `agoMs` before `NOW`, by its own clock. */
+function fuelSent(seq: number, agoMs: number): LiveAction {
+  const sentAt = new Date(NOW - agoMs).toISOString();
+  return {
+    type: "message",
+    message: { ...live("strategy.recommendation", seq), sentAt },
+  };
+}
 
 function opened(sessionId: string | null = SESSION): LiveState {
   return reduceLive(initialLiveState(sessionId), { type: "opened" });
@@ -138,6 +154,45 @@ describe("reduceLive", () => {
     expect(state.status).toBe("ended");
     expect(state.endReason).toBe("session_ended");
     expect(state.snapshot).toBeNull();
+  });
+});
+
+describe("when the plan was sent, on the viewer's clock", () => {
+  const MINUTE = 60_000;
+
+  it.each([
+    ["right", 0],
+    ["5 minutes fast", 5 * MINUTE],
+    ["5 minutes slow", -5 * MINUTE],
+  ])("dates a replayed plan with a viewer clock that is %s", (_, wrongBy) => {
+    const viewerNow = NOW + wrongBy;
+    let state = reduceLive(
+      initialLiveState(SESSION),
+      { type: "server_time", serverNow: NOW },
+      viewerNow,
+    );
+    state = reduceLive(state, { type: "opened" }, viewerNow);
+    state = reduceLive(state, fuelSent(0, 3 * MINUTE), viewerNow);
+    expect(state.strategySentAt).toBe(viewerNow - 3 * MINUTE);
+  });
+
+  it("dates only the first fuel message of a connection by the server", () => {
+    // No server time, so the two clocks disagree by 5 minutes.
+    const viewerNow = NOW + 5 * MINUTE;
+    let state = reduceLive(opened(), fuelSent(0, 0), viewerNow);
+    expect(state.strategySentAt).toBe(NOW);
+    state = reduceLive(state, fuelSent(1, 0), viewerNow);
+    expect(state.strategySentAt).toBe(viewerNow);
+
+    // A new connection may start with a replay again.
+    state = reduceLive(state, { type: "opened" }, viewerNow);
+    state = reduceLive(state, fuelSent(0, MINUTE), viewerNow);
+    expect(state.strategySentAt).toBe(NOW - MINUTE);
+  });
+
+  it("never dates a plan later than its arrival", () => {
+    const state = reduceLive(opened(), fuelSent(0, -MINUTE));
+    expect(state.strategySentAt).toBe(NOW);
   });
 });
 

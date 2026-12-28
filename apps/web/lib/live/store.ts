@@ -43,6 +43,18 @@ export interface LiveState {
   sessionInfo: SessionInfoPayload | null;
   snapshot: DomainSnapshotPayload | null;
   strategy: StrategyPayload | null;
+  /**
+   * When `strategy` was sent, on this viewer's clock. Null before any. The
+   * server's own time can't be compared with a phone whose clock is wrong.
+   */
+  strategySentAt: number | null;
+  /**
+   * Whether a fuel message has already come over the current connection. The
+   * first one may be the server's replay of an old one. The rest are live.
+   */
+  strategyIsLive: boolean;
+  /** How far the server's clock is ahead of this viewer's, in milliseconds. */
+  serverAheadMs: number;
   /** Newest last, at most `MAX_LIVE_EVENTS`. */
   events: readonly LiveEvent[];
   /** Owners only. Spectators never receive viewer counts. */
@@ -55,6 +67,8 @@ export type LiveAction =
   | { type: "connecting"; reconnect: boolean }
   /** A socket opened. The server restarts `seq` at 0 on every connection. */
   | { type: "opened" }
+  /** What the server's clock says now, in milliseconds since the epoch. */
+  | { type: "server_time"; serverNow: number }
   | { type: "message"; message: WireMessage }
   | { type: "ended"; reason: LiveEndReason }
   | { type: "reset" };
@@ -69,6 +83,9 @@ export function initialLiveState(sessionId: string | null = null): LiveState {
     sessionInfo: null,
     snapshot: null,
     strategy: null,
+    strategySentAt: null,
+    strategyIsLive: false,
+    serverAheadMs: 0,
     events: [],
     viewers: null,
     lastSeq: -1,
@@ -84,8 +101,14 @@ export function initialLiveState(sessionId: string | null = null): LiveState {
  *   wrong racer.
  * - Session info, snapshots and strategy are full replacements (the server
  *   replays the latest of each on connect). Events append.
+ *
+ * `now` is this viewer's clock when the action happened.
  */
-export function reduceLive(state: LiveState, action: LiveAction): LiveState {
+export function reduceLive(
+  state: LiveState,
+  action: LiveAction,
+  now: number,
+): LiveState {
   switch (action.type) {
     case "connecting": {
       if (state.status === "ended") {
@@ -98,17 +121,23 @@ export function reduceLive(state: LiveState, action: LiveAction): LiveState {
       if (state.status === "ended") {
         return state;
       }
-      return { ...state, status: "open", lastSeq: -1 };
+      return { ...state, status: "open", lastSeq: -1, strategyIsLive: false };
+    case "server_time":
+      return { ...state, serverAheadMs: action.serverNow - now };
     case "ended":
       return { ...state, status: "ended", endReason: action.reason };
     case "reset":
       return initialLiveState(state.sessionId);
     case "message":
-      return applyMessage(state, action.message);
+      return applyMessage(state, action.message, now);
   }
 }
 
-function applyMessage(state: LiveState, message: WireMessage): LiveState {
+function applyMessage(
+  state: LiveState,
+  message: WireMessage,
+  now: number,
+): LiveState {
   if (state.status === "ended" || message.seq <= state.lastSeq) {
     return state;
   }
@@ -126,7 +155,14 @@ function applyMessage(state: LiveState, message: WireMessage): LiveState {
     case "domain.snapshot":
       return { ...base, snapshot: message.payload };
     case "strategy.recommendation":
-      return { ...base, strategy: message.payload };
+      return {
+        ...base,
+        strategy: message.payload,
+        strategySentAt: state.strategyIsLive
+          ? now
+          : Math.min(now, Date.parse(message.sentAt) - state.serverAheadMs),
+        strategyIsLive: true,
+      };
     case "session.viewers":
       return { ...base, viewers: message.payload };
     case "event.pit":
@@ -152,7 +188,7 @@ export function createLiveStore(sessionId: string | null = null): LiveStore {
     ...store,
     dispatch: (action) => {
       const current = store.getState();
-      const next = reduceLive(current, action);
+      const next = reduceLive(current, action, Date.now());
       if (next !== current) {
         store.setState(next, true);
       }

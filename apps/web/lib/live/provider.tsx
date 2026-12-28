@@ -71,11 +71,11 @@ function LiveSession({
     const connection = startLiveConnection({
       wsUrl,
       dispatch: store.dispatch,
-      getTicket: async () => {
+      getTicket: () => {
         const current = sourceRef.current;
         return current.kind === "owner"
-          ? (await apiRef.current.liveTicket(current.sessionId)).ticket
-          : (await apiRef.current.shareLiveTicket(current.code)).ticket;
+          ? apiRef.current.liveTicket(current.sessionId)
+          : apiRef.current.shareLiveTicket(current.code);
       },
     });
     return () => connection.stop();
