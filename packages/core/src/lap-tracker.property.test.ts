@@ -65,8 +65,11 @@ function fcParams(): fc.Parameters<unknown> {
   return { seed, numRuns, verbose: false };
 }
 
-/** 400 walks need more than the default 5 s. CI's 48 runs keep 5 s. */
-const walkTimeoutMs = Math.max(5_000, numRuns * 25);
+/**
+ * Room for the walks on a busy GitHub runner, where the same 48 took from 2.2
+ * to more than 5 s. The limit is there to stop a hang, not to measure speed.
+ */
+const walkTimeoutMs = Math.max(5_000, numRuns * 400);
 
 function isFiniteNumber(value: number): boolean {
   return Number.isFinite(value);
