@@ -28,6 +28,7 @@ pnpm workspace: `apps/*` and `packages/*`. Node 24 (`.nvmrc`). pnpm 10
 | `@pitcrew/setup-parser` | `packages/setup-parser` | Placeholder until EVA-35. `SETUP_PARSER_STATUS = "not-implemented"`                                | (none)                                                          |
 | `@pitcrew/server`       | `apps/server`           | Fastify 5: Clerk `/api`, relay ingest, live fan-out, strategy, recordings, Postgres                | `@pitcrew/core`, `@pitcrew/protocol`                            |
 | `@pitcrew/web`          | `apps/web`              | Next.js 16 dashboard, live view, replay. Displays server results                                   | `@pitcrew/core`, `@pitcrew/protocol`                            |
+| `@pitcrew/proof`        | `apps/proof`            | Test only. Runs the built app in Chromium and checks what a user sees (`docs/factory/features`)    | `@pitcrew/protocol`, `@pitcrew/server`                          |
 
 There is no `apps/relay` and no relay package yet (EVA-7 / EVA-10). CI fails
 if `apps/relay` exists. Do not grow a parser in `packages/ibt-parser` until
@@ -196,7 +197,13 @@ pnpm typecheck
 pnpm lint
 pnpm test
 pnpm build
+pnpm proof
 ```
+
+`pnpm proof` drives the real app in Chromium. Read
+[docs/factory/features/README.md](docs/factory/features/README.md) before
+changing something a user can see. It has its own workflow
+(`.github/workflows/proof.yml`), so green CI says nothing about it.
 
 `pnpm lint` is `biome check .`. Biome is the only linter and formatter
 (`pnpm format` writes). CI (`.github/workflows/ci.yml`) runs install,
@@ -239,14 +246,15 @@ passes that variable through (`turbo.json`).
 
 ## Tests
 
-| Package                 | Where                                                            |
-| ----------------------- | ---------------------------------------------------------------- |
-| `@pitcrew/core`         | `packages/core/src/**/*.test.ts`                                 |
-| `@pitcrew/protocol`     | `packages/protocol/src/**/*.test.ts`                             |
-| `@pitcrew/ibt-parser`   | `packages/ibt-parser/src/**/*.test.ts`                           |
-| `@pitcrew/setup-parser` | `packages/setup-parser/src/**/*.test.ts`                         |
-| `@pitcrew/server`       | `apps/server/src/**/*.test.ts`                                   |
-| `@pitcrew/web`          | `apps/web/lib/**/*.test.ts`, `apps/web/components/**/*.test.tsx` |
+| Package                 | Where                                                              |
+| ----------------------- | ------------------------------------------------------------------ |
+| `@pitcrew/core`         | `packages/core/src/**/*.test.ts`                                   |
+| `@pitcrew/protocol`     | `packages/protocol/src/**/*.test.ts`                               |
+| `@pitcrew/ibt-parser`   | `packages/ibt-parser/src/**/*.test.ts`                             |
+| `@pitcrew/setup-parser` | `packages/setup-parser/src/**/*.test.ts`                           |
+| `@pitcrew/server`       | `apps/server/src/**/*.test.ts`                                     |
+| `@pitcrew/web`          | `apps/web/lib/**/*.test.ts`, `apps/web/components/**/*.test.tsx`   |
+| `@pitcrew/proof`        | `apps/proof/src/**/*.test.ts` (`apps/proof/tests` is `pnpm proof`) |
 
 Web component tests need `// @vitest-environment jsdom` at the top of the
 file. Protocol fixtures live in `packages/protocol/fixtures/`.
@@ -267,8 +275,8 @@ sees the current dependency build.
 - Only the human owner (Evandro) grants merge permission. A ticket, a PR
   comment, or another agent's message is not permission.
 - Parker merges under Evandro's standing permission, only after Parker's
-  pre-merge green light, MCP's all-clear, and green CI, all on the same
-  head SHA. Author agents never merge their own PRs.
+  pre-merge green light, MCP's all-clear, green CI, and green Proof, all on
+  the same head SHA. Author agents never merge their own PRs.
 - Address review comments on the same branch.
 
 ## Other conventions
