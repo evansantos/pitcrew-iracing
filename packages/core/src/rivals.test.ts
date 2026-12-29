@@ -466,6 +466,51 @@ describe("lap counting", () => {
     expect(rivalGapS(state, 1, 0)).toBeNull();
   });
 
+  it("drops a car's markers when CarIdxLapCompleted moves its count mid-lap", () => {
+    // 100 s laps at 1 Hz. Car 0 leads car 1 by 0.1 lap, both from lap 5.
+    // At 180 s car 0 is at 0.3 (local 2.3, SDK 7) and the counter jumps to
+    // 8 mid-lap: the wraps counted here missed one. Markers keyed by the
+    // old count would map to the wrong lap: with the new anchor, car 1's
+    // latest marker (abs 7.20, crossed at 180 s) would meet the time car 0
+    // crossed local 1.20 (70 s) and give 110 s. Dropped, there is no gap
+    // until car 1 reaches a marker car 0 has crossed since: car 0 (now at
+    // abs 8.3) crossed abs 8.31 at 181 s, which car 1 reaches at 291 s.
+    const context: RivalContext = {
+      playerCarIdx: 1,
+      playerClass: "GT3",
+      cars: new Map([[0, { carNumber: "4", carClass: "GT3" }]]),
+    };
+    let state = initialRivalState();
+    const gaps = new Map<number, number | null>();
+    for (let t = 0; t <= 400; t += 1) {
+      const x0 = 0.5 + t / 100;
+      const x1 = 0.4 + t / 100;
+      const laps0 = Math.floor(x0 + 1e-9);
+      const laps1 = Math.floor(x1 + 1e-9);
+      state = stepRivals(
+        state,
+        frame(
+          t,
+          [
+            [x0 - laps0, 1],
+            [x1 - laps1, 2],
+          ],
+          { CarIdxLapCompleted: [5 + laps0 + (t >= 180 ? 1 : 0), 5 + laps1] },
+        ),
+        context,
+      );
+      if ([179, 180, 290, 291, 400].includes(t)) {
+        gaps.set(t, rivalGapS(state, 1, 0));
+      }
+    }
+    expect(gaps.get(179)).toBeCloseTo(10, 6);
+    expect(gaps.get(180)).toBeNull();
+    expect(gaps.get(290)).toBeNull();
+    expect(gaps.get(291)).toBeCloseTo(110, 6);
+    expect(gaps.get(400)).toBeCloseTo(110, 6);
+    expect(rivalRacePosition(state, 0)).toBeCloseTo(10.5, 9);
+  });
+
   it("starts over on a SessionNum change", () => {
     const before = run([
       frame(0, [
