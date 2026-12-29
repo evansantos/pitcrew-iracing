@@ -978,16 +978,210 @@ describe("splitLaps, bridged holes and the gap limit (EVA-87)", () => {
     expect(split.laps[1]?.bridged).toBe(true);
     expect(split.laps[1]?.bridgedSamples).toBe(1);
   });
+});
 
-  it("missing frames are interpolated without marking the lap bridged", () => {
-    // bridged counts skipped invalid samples, not ordinary missing frames.
-    const samples = constantSamples({ endS: 330 }).filter(
-      (sample) => sample.SessionTime !== 150,
+describe("splitLaps, dropped frames (EVA-100)", () => {
+  // Every recording here goes 1/100 of a lap a second from 0.89775, so the
+  // lines are at t = 10.225, 110.225, 210.225 and 310.225. At 20 Hz sample i
+  // is at t = i * 0.05: 150.00 is index 3000.
+  const PACE = { startProgress: 0.89775, lapTimeS: 100 };
+
+  function twentyHz(): LapSample[] {
+    return constantSamples({ ...PACE, dt: 0.05, endS: 330 });
+  }
+
+  /** The recording with samples `from` to `to` never received. */
+  function without(
+    samples: readonly LapSample[],
+    from: number,
+    to: number,
+  ): LapSample[] {
+    return samples.filter((_, i) => i < from || i > to);
+  }
+
+  /** The same drive, sampled at times given in 60 Hz ticks. */
+  function samplesAtTicks(ticks: readonly number[]): LapSample[] {
+    return ticks.map((tick) => {
+      const t = tick / 60;
+      const progress = PACE.startProgress + t / PACE.lapTimeS;
+      const whole = Math.floor(progress);
+      return {
+        SessionTime: t,
+        Lap: whole + 1,
+        LapDistPct: progress - whole,
+        Speed: 50,
+        Throttle: 1,
+        Brake: 0,
+      };
+    });
+  }
+
+  function bridged(split: LapSplit): boolean[] {
+    return split.laps.map((lap) => lap.bridged);
+  }
+
+  function bridgedSamples(split: LapSplit): number[] {
+    return split.laps.map((lap) => lap.bridgedSamples);
+  }
+
+  it("a lap shortened by dropped frames is marked and is not the best lap", () => {
+    // 150.00 to 150.80 are missing (17 samples), so 149.95 is followed by
+    // 150.85, 0.9 s later. The car comes back 0.04 of a lap further on, where
+    // 0.9 s of driving is 0.009, so from there it is 0.031 of a lap (3.1 s)
+    // ahead and the next lines come at 207.125 and 307.125.
+    // Laps: 100, 207.125 - 110.225 = 96.9, 100.
+    // The gap runs from 0.39725 to 0.43725 of lap 2, inside sector 2, which
+    // takes 33.333 - 3.1 = 30.233 s instead of 33.333 s.
+    const samples = without(twentyHz(), 3000, 3016).map((sample) => {
+      if (sample.SessionTime < 150) {
+        return sample;
+      }
+      const progress = PACE.startProgress + sample.SessionTime / 100 + 0.031;
+      const whole = Math.floor(progress);
+      return { ...sample, Lap: whole + 1, LapDistPct: progress - whole };
+    });
+    const analysis = analyzeLaps(samples);
+    if (analysis.status !== "ok") {
+      throw new Error("expected analysis");
+    }
+    const { laps, sectors } = analysis;
+    expectAllClose(
+      laps.map((lap) => lap.lapTimeS),
+      [100, 96.9, 100],
     );
-    const split = ok(splitLaps(samples));
-    expect(split.laps).toHaveLength(3);
-    expect(split.laps.every((lap) => !lap.bridged)).toBe(true);
-    expect(split.laps.every((lap) => lap.bridgedSamples === 0)).toBe(true);
+    expect(laps.map((lap) => lap.bridged)).toEqual([false, true, false]);
+    expect(laps.map((lap) => lap.bridgedSamples)).toEqual([0, 17, 0]);
+
+    // The two clean laps tie but for rounding, so either may be picked.
+    expect([0, 2]).toContain(analysis.bestLapIndex);
+    expect([0, 2]).toContain(bestLapIndex(laps));
+
+    // The marked lap still has the fastest sector 2; it just isn't picked.
+    expect(sectors.laps[1]?.splits[1]?.timeS).toBeCloseTo(100 / 3 - 3.1, 9);
+    for (const best of sectors.best) {
+      expect([0, 2]).toContain(best.lapIndex);
+    }
+    expect(sectors.theoreticalBestS).toBeCloseTo(100, 9);
+  });
+
+  it("one missing frame is not marked, two are", () => {
+    // Without 150.00 the step is 149.95 to 150.05, 0.1 s: two intervals, one
+    // frame missing.
+    const one = ok(splitLaps(without(twentyHz(), 3000, 3000)));
+    expect(bridged(one)).toEqual([false, false, false]);
+    expect(bridgedSamples(one)).toEqual([0, 0, 0]);
+    // Without 150.05 too it is 0.15 s: three intervals, two frames missing.
+    const two = ok(splitLaps(without(twentyHz(), 3000, 3001)));
+    expect(bridged(two)).toEqual([false, true, false]);
+    expect(bridgedSamples(two)).toEqual([0, 2, 0]);
+    expect(two.laps[1]?.lapTimeS).toBeCloseTo(100, 9);
+  });
+
+  it("uneven timing is not marked", () => {
+    // 20 Hz is every third 60 Hz tick. Here the steps wander from 1 to 7
+    // ticks and the median stays 3. The longest is 7 / 3 = 2.33 intervals,
+    // which rounds to 2: one frame missing at most. The steps add up to 27
+    // ticks (0.45 s), and 240 s / 0.45 s is 533.3 rounds.
+    const steps = [3, 2, 4, 3, 5, 1, 3, 3, 3];
+    const late = [3, 2, 4, 3, 7, 1, 2, 2, 3];
+    const ticks = [0];
+    for (let i = 0; i < 534 * steps.length; i += 1) {
+      const pattern = Math.floor(i / steps.length) % 2 === 0 ? steps : late;
+      ticks.push((ticks[i] ?? 0) + (pattern[i % steps.length] ?? 0));
+    }
+    const split = ok(splitLaps(samplesAtTicks(ticks)));
+    expect(split.laps).toHaveLength(2);
+    expect(bridged(split)).toEqual([false, false]);
+  });
+
+  it("dropped frames across the finish line mark both laps", () => {
+    // 110.10 to 110.35 are missing (6 samples) and the line is at 110.225.
+    const split = ok(splitLaps(without(twentyHz(), 2202, 2207)));
+    expectAllClose(
+      split.laps.map((lap) => lap.lapTimeS),
+      [100, 100, 100],
+    );
+    expect(bridged(split)).toEqual([true, true, false]);
+    expect(bridgedSamples(split)).toEqual([6, 6, 0]);
+  });
+
+  it("each side of a break is measured against its own frame rate", () => {
+    // 60 Hz until t = 120, nothing for 2 s, then 20 Hz until t = 330. One
+    // whole lap on each side: 10.225 to 110.225 and 210.225 to 310.225. The
+    // 60 Hz side has more samples, so its interval is also the median of the
+    // whole recording; against that, every 20 Hz step is two frames short.
+    const fast = Array.from({ length: 7201 }, (_, i) => i);
+    const slow = Array.from({ length: 4161 }, (_, i) => 7320 + i * 3);
+    const clean = ok(splitLaps(samplesAtTicks([...fast, ...slow])));
+    expect(reasons(clean.dropped)).toContain("time_gap");
+    expect(clean.laps).toHaveLength(2);
+    expect(bridged(clean)).toEqual([false, false]);
+
+    // Two frames missing on each side: 50.000 and 50.017 at 60 Hz (a step of
+    // 0.05 s, the normal step at 20 Hz), 250.00 and 250.05 at 20 Hz.
+    const dropped = new Set([3000, 3001, 15000, 15003]);
+    const holes = ok(
+      splitLaps(
+        samplesAtTicks([...fast, ...slow].filter((tick) => !dropped.has(tick))),
+      ),
+    );
+    expect(bridged(holes)).toEqual([true, true]);
+    expect(bridgedSamples(holes)).toEqual([2, 2]);
+  });
+
+  it("a frame rate that drops with no break marks no lap", () => {
+    // 60 Hz until t = 150, then 20 Hz until t = 330, so lap 3 (210.225 to
+    // 310.225) is all at 20 Hz. 9000 of the 12600 steps are 1 tick; against
+    // that, every 20 Hz step (3 ticks) is two frames short.
+    // The first 3-tick step has 20 steps of 1 tick before it and 20 of 3
+    // after it. With itself that is 41, and the middle one is a 3.
+    const fast = Array.from({ length: 9001 }, (_, i) => i);
+    const slow = Array.from({ length: 3600 }, (_, i) => 9003 + i * 3);
+    const split = ok(splitLaps(samplesAtTicks([...fast, ...slow])));
+    expect(bridged(split)).toEqual([false, false, false]);
+  });
+
+  it("dropped frames after the frame rate rises with no break are marked", () => {
+    // 20 Hz until t = 250, then 60 Hz until t = 330: 5000 steps of 3 ticks,
+    // then 4800 of 1. Ticks 16201 to 16205 (t = 270, lap 3) are missing, so
+    // one step is 6 ticks, 0.1 s: five frames short at 60 Hz, but only one
+    // at the 20 Hz most of the recording has.
+    const slow = Array.from({ length: 5001 }, (_, i) => i * 3);
+    const fast = Array.from({ length: 4800 }, (_, i) => 15001 + i).filter(
+      (tick) => tick < 16201 || tick > 16205,
+    );
+    const split = ok(splitLaps(samplesAtTicks([...slow, ...fast])));
+    expect(bridged(split)).toEqual([false, false, true]);
+    expect(bridgedSamples(split)).toEqual([0, 0, 5]);
+  });
+
+  it("samples with a repeated time do not shrink the interval", () => {
+    // Every sample is there three times, so two of every three steps are 0 s.
+    // The interval is still 0.05 s. 150.00 and 150.05 are missing in the
+    // second recording.
+    const repeated = (samples: LapSample[]) =>
+      samples.flatMap((sample) => [sample, { ...sample }, { ...sample }]);
+    const clean = ok(splitLaps(repeated(twentyHz())));
+    expect(bridged(clean)).toEqual([false, false, false]);
+    const hole = ok(splitLaps(repeated(without(twentyHz(), 3000, 3001))));
+    expect(bridgedSamples(hole)).toEqual([0, 2, 0]);
+  });
+
+  it("a gap of 1 s is marked, a longer one still breaks", () => {
+    // 150.00 to 150.90 missing (19 samples): 149.95 to 150.95 is 1 s, and the
+    // limit is inclusive.
+    const second = ok(splitLaps(without(twentyHz(), 3000, 3018)));
+    expect(bridged(second)).toEqual([false, true, false]);
+    expect(bridgedSamples(second)).toEqual([0, 19, 0]);
+    // One more missing makes it 1.05 s, so the lap is dropped, not marked.
+    const longer = ok(splitLaps(without(twentyHz(), 3000, 3019)));
+    expect(bridged(longer)).toEqual([false, false]);
+    expect(reasons(longer.dropped)).toEqual([
+      "no_start_crossing",
+      "time_gap",
+      "time_gap",
+      "no_end_crossing",
+    ]);
   });
 });
 

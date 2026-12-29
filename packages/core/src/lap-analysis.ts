@@ -26,6 +26,13 @@
  * the crossing is interpolated from the good neighbours. This holds anywhere
  * in a lap, not only at the line. A longer hole still breaks.
  *
+ * Frames that never reached the recording leave the same kind of hole with no
+ * bad sample in it. A stored recording only has this kind, because ingest
+ * rejects invalid frames. It is found from the time step: two or more frames
+ * missing at the frame rate around it is a hole (EVA-100), one is not (see
+ * `MIN_MISSING_FRAMES` and `RATE_WINDOW_STEPS`). The count is an estimate
+ * until a real capture shows how even the frames are (EVA-63).
+ *
  * A bridged hole is recorded on the lap (`bridged`, `bridgedSamples`) so a
  * lap with an interpolated stretch cannot silently become the best lap or a
  * sector best (EVA-87). `LapDistPct` below 0 is iRacing's out-of-world
@@ -92,17 +99,17 @@ export interface RecordedLap {
   /** Samples skipped because lap distance stepped backwards. */
   backwardSamples: number;
   /**
-   * True when a short hole of invalid samples was bridged on this lap,
-   * including a hole that straddles the start or finish line. Ordinary
-   * missing frames are not counted: they were already interpolated before
-   * EVA-81, and a stored recording never contains `LapDistPct` -1 because
-   * the wire schema rejects it.
+   * True when a short hole was bridged on this lap, including a hole that
+   * straddles the start or finish line. A hole is one or more invalid
+   * samples, or at least two missing frames in a row. A single missing frame
+   * is interpolated without a mark.
    */
   bridged: boolean;
   /**
-   * Invalid samples skipped in bridged holes that overlap this lap. A hole
-   * on the line counts on both laps it interpolates. Missing frames are
-   * not included.
+   * Samples missing from the bridged holes that overlap this lap: the
+   * invalid samples skipped, or for a hole with none, the number of frames
+   * the time step had room for. A hole on the line counts on both laps it
+   * interpolates.
    */
   bridgedSamples: number;
   /**
@@ -280,6 +287,23 @@ export const DEFAULT_SECTOR_COUNT = 3;
 const DEFAULT_MIN_SAMPLES_PER_LAP = 50;
 const DEFAULT_MAX_SAMPLE_GAP_S = 1;
 const DEFAULT_MAX_DISTANCE_STEP = 0.05;
+/**
+ * Frames missing in a row before a step counts as a hole. One is not enough:
+ * at 20 Hz a single lost message, or one sent late, would mark nearly every
+ * lap, and once every lap is bridged the best lap falls back to the fastest
+ * bridged one.
+ */
+const MIN_MISSING_FRAMES = 2;
+/**
+ * Steps looked at on each side of a step to find the frame rate around it.
+ * The replay page loads one lap with 40 frames of each neighbour
+ * (`NEIGHBOUR_FRAMES` in apps/web/lib/replay.ts). 20 is well inside that, so
+ * a step of the lap, the ones over its lines included, sees the same steps
+ * there as in the whole recording, and gets the same mark. The exception is a
+ * car that stands still at the line for longer than those 40 frames: the page
+ * then doesn't load all of the step's surroundings, or of the lap.
+ */
+const RATE_WINDOW_STEPS = 20;
 
 interface ResolvedSplitOptions {
   minSamplesPerLap: number;
@@ -328,12 +352,19 @@ function isOutOfWorld(sample: LapSample): boolean {
 
 type BreakReason = "time_gap" | "position_jump" | "invalid_sample";
 
-/** A short hole of bad samples that was skipped without breaking the run. */
-interface BridgedHole {
-  /** `SessionTime` of the last good sample before the hole. */
+/** From one good sample to the next one in the same run. */
+interface Step {
+  /** `SessionTime` of the good sample before the step. */
   afterS: number;
-  /** `SessionTime` of the first good sample after the hole. */
+  /** `SessionTime` of the good sample after the step. */
   beforeS: number;
+  /** Bad samples skipped in between. */
+  skipped: number;
+}
+
+/** A step over a short hole that was bridged without breaking the run. */
+interface BridgedHole extends Step {
+  /** Bad samples skipped, or frames missing. Never 0. */
   skipped: number;
 }
 
@@ -341,7 +372,8 @@ interface Run {
   samples: LapSample[];
   startBreak: BreakReason | null;
   endBreak: BreakReason | null;
-  bridgedHoles: BridgedHole[];
+  /** One entry per pair of neighbouring `samples`. */
+  steps: Step[];
 }
 
 /** Wrap count change for a step in lap distance: +1 past the line, -1 back. */
@@ -383,7 +415,7 @@ function splitRuns(
         samples: [sample],
         startBreak: null,
         endBreak: null,
-        bridgedHoles: [],
+        steps: [],
       };
       runs.push(current);
       previous = sample;
@@ -399,18 +431,8 @@ function splitRuns(
     const timeBreak = dt < 0 || dt > options.maxSampleGapS;
     const distanceBreak = Math.abs(unwrappedStep) > options.maxDistanceStep;
     let cut: BreakReason | null = null;
-    if (skipped > 0) {
-      if (outOfWorld || timeBreak || distanceBreak) {
-        cut = "invalid_sample";
-      } else {
-        current.bridgedHoles.push({
-          afterS: previous.SessionTime,
-          beforeS: sample.SessionTime,
-          skipped,
-        });
-      }
-      skipped = 0;
-      outOfWorld = false;
+    if (skipped > 0 && (outOfWorld || timeBreak || distanceBreak)) {
+      cut = "invalid_sample";
     } else if (timeBreak) {
       cut = "time_gap";
     } else if (distanceBreak) {
@@ -422,15 +444,70 @@ function splitRuns(
         samples: [sample],
         startBreak: cut,
         endBreak: null,
-        bridgedHoles: [],
+        steps: [],
       };
       runs.push(current);
     } else {
       current.samples.push(sample);
+      current.steps.push({
+        afterS: previous.SessionTime,
+        beforeS: sample.SessionTime,
+        skipped,
+      });
     }
     previous = sample;
+    skipped = 0;
+    outOfWorld = false;
   }
   return runs;
+}
+
+/** Frames that would fit in a step of `dt` seconds, at one per `interval`. */
+function missingFrames(dt: number, interval: number): number {
+  return Math.round(dt / interval) - 1;
+}
+
+/**
+ * The steps of one run that were bridged over a hole.
+ *
+ * The normal time between frames around a step is the median of the steps up
+ * to `RATE_WINDOW_STEPS` either side and the step itself. A few holes don't
+ * move it, and when the frame rate changes, each part longer than
+ * `RATE_WINDOW_STEPS` is judged by its own rate. A shorter slow part looks the
+ * same as a few holes in a row and is marked. A stretch where more than half
+ * of those steps are long reads as a slower frame rate, not as holes. Steps of
+ * 0 (a repeated `SessionTime`) say nothing about the rate and are left out.
+ */
+function bridgedHoles(steps: readonly Step[]): BridgedHole[] {
+  const times = steps.map((step) => step.beforeS - step.afterS);
+  const holes: BridgedHole[] = [];
+  for (const [index, step] of steps.entries()) {
+    if (step.skipped > 0) {
+      holes.push(step);
+      continue;
+    }
+    const dt = step.beforeS - step.afterS;
+    const nearby = times
+      .slice(
+        Math.max(0, index - RATE_WINDOW_STEPS),
+        index + RATE_WINDOW_STEPS + 1,
+      )
+      .filter((time) => time > 0);
+    // A step is a hole against the median only if it is one against more than
+    // half of the steps. Counting those first saves sorting for every step.
+    const muchShorter = nearby.filter(
+      (time) => missingFrames(dt, time) >= MIN_MISSING_FRAMES,
+    ).length;
+    if (muchShorter <= nearby.length / 2) {
+      continue;
+    }
+    nearby.sort((a, b) => a - b);
+    const interval = nearby[Math.floor(nearby.length / 2)];
+    if (interval !== undefined) {
+      holes.push({ ...step, skipped: missingFrames(dt, interval) });
+    }
+  }
+  return holes;
 }
 
 interface Fragment {
@@ -484,6 +561,7 @@ function splitRun(
   if (first === undefined) {
     return;
   }
+  const holes = bridgedHoles(run.steps);
   let wraps = 0;
   let previousDistance = first.LapDistPct;
   // `best` is the last sample that set a new high in progress, with its
@@ -537,7 +615,7 @@ function splitRun(
       } else if (fragment.sampleCount < options.minSamplesPerLap) {
         closeAsDropped("too_few_samples", crossing.timeS);
       } else {
-        laps.push(closeLap(fragment, run.bridgedHoles));
+        laps.push(closeLap(fragment, holes));
       }
       fragment = newFragment(line, true);
       fragment.points.push({ ...crossing });
@@ -610,7 +688,7 @@ function closeLap(
     lapTimeS: endTime - startTime,
     sampleCount: fragment.sampleCount,
     backwardSamples: fragment.backwardSamples,
-    bridged: bridgedSamples > 0,
+    bridged: overlapping.length > 0,
     bridgedSamples,
     points,
   };
@@ -624,9 +702,10 @@ function closeLap(
  * samples is bridged, except when any of those samples has `LapDistPct`
  * below 0 (out of the world). A longer hole, or any out-of-world hole,
  * breaks the recording where it sits, so it costs only the lap or laps it
- * falls in. Bridged laps are kept and marked. With fewer than two good
- * samples the result is `invalid_input`, or `single_sample` when the
- * recording is one sample long.
+ * falls in. Two or more frames missing in a row are bridged the same way,
+ * within the same limits. Bridged laps are kept and marked. With fewer than
+ * two good samples the result is `invalid_input`, or `single_sample` when
+ * the recording is one sample long.
  */
 export function splitLaps(
   samples: readonly LapSample[],
