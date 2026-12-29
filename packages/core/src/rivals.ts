@@ -57,6 +57,11 @@ export const DEFAULT_MANEUVER_MAX_LAPS = 5;
  * crossing's positions are read this long after it (`observeWraps`).
  */
 export const POSITION_SETTLE_S = 1;
+/**
+ * A pit-road exit counts only once the car has stayed off pit road this
+ * long. Back on pit road sooner, it is the same stop (a dropped frame).
+ */
+export const PIT_EXIT_DEBOUNCE_S = 1;
 
 const LAP_RECORDS = 12;
 const PIT_LOSS_SAMPLES = 5;
@@ -142,6 +147,8 @@ interface CarTrack {
   readonly laps: readonly LapRecord[];
   readonly onPit: boolean | null;
   readonly pitEntry: { readonly timeS: number; readonly local: number } | null;
+  /** A pit-road exit not yet past `PIT_EXIT_DEBOUNCE_S`. */
+  readonly pitExit: { readonly timeS: number; readonly local: number } | null;
   readonly stops: number;
   readonly lastStopLap: number | null;
   readonly lastPitLaneS: number | null;
@@ -252,6 +259,7 @@ function freshCar(time: number, pendingRaceStart: boolean): CarTrack {
     laps: [],
     onPit: null,
     pitEntry: null,
+    pitExit: null,
     stops: 0,
     lastStopLap: null,
     lastPitLaneS: null,
@@ -269,6 +277,44 @@ function freshCar(time: number, pendingRaceStart: boolean): CarTrack {
 function recentPace(laps: readonly LapRecord[]): number | null {
   const green = laps.filter((lap) => lap.green).slice(-RECENT_PACE_LAPS);
   return green.length === 0 ? null : median(green.map((lap) => lap.timeS));
+}
+
+/**
+ * Closes the stop of a confirmed pit-road exit: pit-lane time, a pit-loss
+ * sample and a new stint. Returns the exit's local position too.
+ */
+function finishStop(car: CarTrack): {
+  car: CarTrack;
+  exitLocal: number | null;
+} {
+  const exit = car.pitExit;
+  if (exit === null) {
+    return { car, exitLocal: null };
+  }
+  let { pitLossSamples, lastPitLaneS } = car;
+  if (car.pitEntry !== null && exit.timeS > car.pitEntry.timeS) {
+    lastPitLaneS = exit.timeS - car.pitEntry.timeS;
+    const span = exit.local - car.pitEntry.local;
+    const pace = recentPace(car.laps);
+    if (pace !== null && span > 0) {
+      pitLossSamples = [...pitLossSamples, lastPitLaneS - pace * span].slice(
+        -PIT_LOSS_SAMPLES,
+      );
+    }
+  }
+  return {
+    car: {
+      ...car,
+      pitEntry: null,
+      pitExit: null,
+      lastPitLaneS,
+      pitLossSamples,
+      stint: car.stint + 1,
+      stintStartAbs: null,
+      pendingRaceStart: false,
+    },
+    exitLocal: exit.local,
+  };
 }
 
 /**
@@ -294,9 +340,11 @@ function advanceCar(
     draft.reset = true;
     // First sample, or back from an empty slot: no crossing can be timed.
     // Local laps start over, so earlier markers and the anchor no longer
-    // match; pit stats, laps and the stint carry on.
+    // match; pit stats, laps and the stint carry on. A pending pit exit is
+    // taken as it stands; its position is in the old local laps, so the
+    // new stint's start is unknown.
     draft.car = {
-      ...prev,
+      ...finishStop(prev).car,
       localLaps: 0,
       dist,
       timeS: time,
@@ -386,38 +434,30 @@ function advanceCar(
   draft.wrapped = localLaps > car.localLaps;
 
   if (car.onPit === false && onPit) {
-    draft.pitEntryLocal = p1;
-    next = {
-      ...next,
-      onPit: true,
-      pitEntry: { timeS: time, local: p1 },
-      stops: next.stops + 1,
-    };
-  } else if (car.onPit === true && !onPit) {
-    draft.pitExitLocal = p1;
-    let { pitLossSamples, lastPitLaneS } = next;
-    if (next.pitEntry !== null && time > next.pitEntry.timeS) {
-      lastPitLaneS = time - next.pitEntry.timeS;
-      const span = p1 - next.pitEntry.local;
-      const pace = recentPace(next.laps);
-      if (pace !== null && span > 0) {
-        pitLossSamples = [...pitLossSamples, lastPitLaneS - pace * span].slice(
-          -PIT_LOSS_SAMPLES,
-        );
-      }
+    if (car.pitExit !== null) {
+      // Back on pit road before the exit was confirmed: the same stop.
+      next = { ...next, onPit: true, pitExit: null };
+    } else {
+      draft.pitEntryLocal = p1;
+      next = {
+        ...next,
+        onPit: true,
+        pitEntry: { timeS: time, local: p1 },
+        stops: next.stops + 1,
+      };
     }
-    next = {
-      ...next,
-      onPit: false,
-      pitEntry: null,
-      lastPitLaneS,
-      pitLossSamples,
-      stint: next.stint + 1,
-      stintStartAbs: null,
-      pendingRaceStart: false,
-    };
+  } else if (car.onPit === true && !onPit) {
+    next = { ...next, onPit: false, pitExit: { timeS: time, local: p1 } };
   } else {
     next = { ...next, onPit };
+  }
+  if (
+    next.pitExit !== null &&
+    time - next.pitExit.timeS >= PIT_EXIT_DEBOUNCE_S - EPS
+  ) {
+    const done = finishStop(next);
+    next = done.car;
+    draft.pitExitLocal = done.exitLocal;
   }
   draft.car = next;
   return draft;

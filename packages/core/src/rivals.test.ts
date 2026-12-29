@@ -687,6 +687,71 @@ describe("report", () => {
     ]);
   });
 
+  it.each([
+    [1, "one frame"],
+    [3, "three frames (0.75 s)"],
+  ])(
+    "takes a pit-road drop of %i frame(s) mid-stop as one stop (%s)",
+    (dropFrames) => {
+      // Car 1 has one green lap (91 s, crossing 3 to 4) before a 30 s stop
+      // over 0.1 lap.
+      // Halfway down the lane CarIdxOnPitRoad drops for under
+      // PIT_EXIT_DEBOUNCE_S. Still one stop, one pit-loss sample:
+      // 30 - 0.1 * 91 = 20.9 s, and 30 s in the lane.
+      const race = generateRivalRace({
+        hz: 4,
+        durationS: 300,
+        withLapCompleted: true,
+        cars: [
+          {
+            carIdx: 0,
+            carNumber: "1",
+            carClass: "GT3",
+            startPos: 3.0,
+            baseLapS: 90,
+          },
+          {
+            carIdx: 1,
+            carNumber: "12",
+            carClass: "GT3",
+            startPos: 2.95,
+            baseLapS: 91,
+            pits: [{ entryAbs: 4.92, laneTimeS: 30, laneSpan: 0.1 }],
+          },
+        ],
+      });
+      const pit = race.pitTimes(1)[0];
+      if (pit === undefined) {
+        throw new Error("no stop");
+      }
+      const dropFrom = pit.inS + 15;
+      const frames = race.frames.map((f) =>
+        f.SessionTime >= dropFrom && f.SessionTime < dropFrom + dropFrames / 4
+          ? { ...f, CarIdxOnPitRoad: [false, false] }
+          : f,
+      );
+      expect(frames.filter((f, i) => f !== race.frames[i])).toHaveLength(
+        dropFrames,
+      );
+      const context: RivalContext = {
+        playerCarIdx: 0,
+        playerClass: "GT3",
+        cars: race.info,
+      };
+      const report = ok(rivalReport(run(frames, 0), context));
+      expect(report.rivals[0]?.pit).toMatchObject({
+        stops: 1,
+        inPitLane: false,
+        lastPitLaneTimeS: expect.closeTo(30, 9),
+      });
+      expect(report.pitLoss).toEqual({
+        valueS: expect.closeTo(20.9, 6),
+        source: "observed",
+        stops: 1,
+      });
+    },
+  );
+
   it("says no_car_ahead for the class leader", () => {
     const state = run([
       frame(0, [
