@@ -505,10 +505,11 @@ describe("lap counting", () => {
 
 describe("recent pace", () => {
   it("is the median of the last three green laps, skipping caution laps", () => {
-    // One car from 0.5, lap ending at crossing n takes 60 + n seconds.
-    // Timed laps: 2 -> 62, 3 -> 63, 4 -> 64, 5 -> 65 (caution), 6 -> 66.
-    // Green: 62, 63, 64, 66; last three 63, 64, 66 -> median 64.
-    // Counting the caution lap would give 64, 65, 66 -> 65.
+    // One car from 0.5 at race start; the lap ending at crossing n is stint
+    // lap n - 1 and takes 60 + (n - 1) seconds.
+    // Timed laps: 2 -> 61, 3 -> 62, 4 -> 63, 5 -> 64 (caution), 6 -> 65.
+    // Green: 61, 62, 63, 65; last three 62, 63, 65 -> median 63.
+    // Counting the caution lap would give 63, 64, 65 -> 64.
     const race = generateRivalRace({
       hz: 10,
       durationS: 400,
@@ -544,7 +545,7 @@ describe("recent pace", () => {
         cars: race.info,
       }),
     );
-    expect(report.player?.recentPaceS).toBeCloseTo(64, 2);
+    expect(report.player?.recentPaceS).toBeCloseTo(63, 2);
   });
 });
 
@@ -628,6 +629,64 @@ describe("report", () => {
     expect(report.player?.classPosition).toBe(3);
   });
 
+  it("counts lap 1 from the grid as stint lap 0, like the out lap after a stop", () => {
+    // One car from the line at race start (lap counter 0), base 60 s,
+    // 1 s per lap of tyre age, one stop. Stint lap 0 is the lap that ends
+    // at the first crossing after the tyres went on:
+    //   lap 1, stint lap 0: 60 s, crossing 1 at 160 s
+    //   lap 2, stint lap 1: 61 s, crossing 2 at 221 s
+    //   lap 3, stint lap 2: 62 s, crossing 3 at 283 s
+    //   lap 4, stint lap 3: 63 s; pit entry at 3.5, 283 + 0.5 * 63 = 314.5 s
+    //   20 s in the lane over 0.1 lap: out at 3.6, 334.5 s
+    //   out lap, stint lap 0: 60 s pace, crossing 4 at 334.5 + 0.4 * 60 = 358.5 s
+    //   lap 5, stint lap 1: 61 s, crossing 5 at 419.5 s
+    const race = generateRivalRace({
+      hz: 4,
+      durationS: 340,
+      withLapCompleted: true,
+      cars: [
+        {
+          carIdx: 0,
+          carNumber: "1",
+          carClass: "GT3",
+          startPos: 0,
+          baseLapS: 60,
+          degSPerLap: 1,
+          pits: [{ entryAbs: 3.5, laneTimeS: 20, laneSpan: 0.1 }],
+        },
+      ],
+    });
+    expect(race.timeAt(0, 1)).toBeCloseTo(160, 9);
+    expect(race.timeAt(0, 3)).toBeCloseTo(283, 9);
+    expect(race.timeAt(0, 4)).toBeCloseTo(358.5, 9);
+    expect(race.timeAt(0, 5)).toBeCloseTo(419.5, 9);
+    const context: RivalContext = {
+      playerCarIdx: 0,
+      playerClass: "GT3",
+      cars: race.info,
+    };
+    const seen = new Map<number, number | null | undefined>();
+    let state = initialRivalState();
+    for (const f of race.frames) {
+      state = stepRivals(state, f, context);
+      if ([130, 190, 250, 300, 340, 400, 430].includes(f.SessionTime)) {
+        seen.set(
+          f.SessionTime,
+          ok(rivalReport(state, context)).player?.pit.stintLaps,
+        );
+      }
+    }
+    expect([...seen]).toEqual([
+      [130, 0],
+      [190, 1],
+      [250, 2],
+      [300, 3],
+      [340, 0],
+      [400, 1],
+      [430, 2],
+    ]);
+  });
+
   it("says no_car_ahead for the class leader", () => {
     const state = run([
       frame(0, [
@@ -648,21 +707,26 @@ describe("report", () => {
 
   it("judges the undercut against the car directly ahead in class, not the leader", () => {
     // Race start (lap counter 0 on the first frame), so every stint is known
-    // and stint lap n is lap n of the race. All cars lose 0.2 s per lap of
-    // tyre age; lap n of car c takes base_c + 0.2 n.
+    // and lap n of the race is stint lap n - 1 (lap 1 from the grid is stint
+    // lap 0, like an out lap). All cars lose 0.2 s per lap of tyre age; lap
+    // n of car c takes base_c + 0.2 (n - 1).
     //   car 1 leads, base 89.0; car 2 is directly ahead of the player,
     //   base 90.0; the player (car 3) has base 89.6.
-    // Player crossings: t(1) = 100 + 0.95 * 89.8 = 185.31,
-    //   t(7) = 185.31 + sum_{n=2..7} (89.6 + 0.2 n) = 185.31 + 543.0 = 728.31.
-    // Car 2: t(1) = 100 + 0.9 * 90.2 = 181.18, t(7) = 181.18 + 545.4 = 726.58.
-    // At 740 s both have completed 7 laps, so the lap in progress is stint
-    // lap 8 for each (sMe = sAhead = 8).
-    // Undercut vs car 2, k = 1: (90.0 + 0.2 * 8) - (89.6 + 0.2 * 0) = 2.0.
-    //   k = 2 adds (90.0 + 0.2 * 9) - (89.6 + 0.2 * 1) = 2.0 -> 4.0.
-    // Interval is about t3(7) - t2(7) = 1.73 s, so 2.0 < 1.73 + 0.5 = 2.23
-    // fails and 4.0 > 2.23 works: smallest k is 2.
-    // Overcut vs car 2, k = 1: (90.0 + 0) - (89.6 + 0.2 * 8) = -1.2.
-    // Against the leader (base 89.0) the undercut gain would be 1.0 instead.
+    // Player crossings: t(1) = 100 + 0.95 * 89.6 = 185.12,
+    //   t(7) = 185.12 + sum_{n=2..7} (89.6 + 0.2 (n - 1))
+    //        = 185.12 + 537.6 + 4.2 = 726.92.
+    // Car 2: t(1) = 100 + 0.9 * 90.0 = 181.0,
+    //   t(7) = 181.0 + 540.0 + 4.2 = 725.2.
+    // At 740 s both have completed 7 laps, so the lap in progress (lap 8) is
+    // stint lap 7 for each (sMe = sAhead = 7).
+    // Undercut vs car 2, k = 1: (90.0 + 0.2 * 7) - (89.6 + 0.2 * 0) = 1.8.
+    //   k = 2 adds (90.0 + 0.2 * 8) - (89.6 + 0.2 * 1) = 1.8 -> 3.6.
+    // Interval: on lap 8 the player laps in 91.0 s and car 2 in 91.4 s, so
+    // at a fraction f of it the gap is 1.72 - 0.4 f; at 740 s the player is
+    // at f = 13.08 / 91.0 = 0.144, about 1.66 s. 1.8 < 1.66 + 0.5 = 2.16
+    // fails and 3.6 > 2.16 works: smallest k is 2.
+    // Overcut vs car 2, k = 1: (90.0 + 0) - (89.6 + 0.2 * 7) = -1.0.
+    // Against the leader (base 89.0) the undercut gain would be 0.8 instead.
     const race = generateRivalRace({
       hz: 4,
       durationS: 640,
@@ -704,14 +768,14 @@ describe("report", () => {
     expect(report.degradation?.sPerLap).toBeCloseTo(0.2, 2);
     const interval = truthGapS(race, 3, 2, end);
     expect(report.player?.intervalToCarAheadS).toBeCloseTo(interval, 6);
-    expect(interval).toBeGreaterThan(1.5);
-    expect(interval).toBeLessThan(2.0);
+    // The player's latest marker is f = 0.14 into lap 8: 1.72 - 0.4 * 0.14.
+    expect(interval).toBeCloseTo(1.664, 6);
     const undercut = report.undercut;
     if (undercut.status !== "ok") {
       throw new Error(undercut.reason);
     }
     expect(undercut.targetCarIdx).toBe(2);
-    expect(undercut.gainS).toBeCloseTo(2.0, 1);
+    expect(undercut.gainS).toBeCloseTo(1.8, 1);
     expect(undercut.viable).toBe(false);
     expect(undercut.smallestViableLaps).toBe(2);
     expect(undercut.sameLap).toBe(true);
@@ -722,7 +786,7 @@ describe("report", () => {
       throw new Error(overcut.reason);
     }
     expect(overcut.targetCarIdx).toBe(2);
-    expect(overcut.gainS).toBeCloseTo(-1.2, 1);
+    expect(overcut.gainS).toBeCloseTo(-1.0, 1);
     expect(overcut.viable).toBe(false);
   });
 
@@ -773,7 +837,8 @@ describe("report", () => {
   it("says no_pace when the car ahead has no lap with a known stint", () => {
     // Car 2 is already on lap 1 when first seen, and never pits: its stint
     // start is unknown, so it has no intercept in the degradation model.
-    // The player's own laps (stint laps 2 to 7) are enough for the fit.
+    // The player's own laps (laps 2 to 7, stint laps 1 to 6) are enough for
+    // the fit.
     const race = generateRivalRace({
       hz: 4,
       durationS: 640,

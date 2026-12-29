@@ -3,8 +3,9 @@
  *
  * Every car follows a piecewise-linear trajectory in absolute race position
  * (laps completed + lap distance) against `SessionTime`: constant speed
- * within a lap, lap time `base + deg * stintLap`, and an optional pit lane
- * driven at constant speed. Truth (positions, crossing times, gaps, pit
+ * within a lap, lap time `base + deg * stintLap` (stint lap 0 is the lap
+ * ending at the first crossing after the tyres went on), and an optional
+ * pit lane driven at constant speed. Truth (positions, crossing times, gaps, pit
  * loss) comes from those knots, never from the code under test.
  *
  * Pit entry and exit are snapped to frame times, so the frame that first
@@ -36,7 +37,10 @@ export interface GenCar {
   startPos: number;
   baseLapS: number;
   degSPerLap?: number;
-  /** Where the tyres at the start went on. Defaults to 0 (race start). */
+  /**
+   * Where the tyres at the start went on. Defaults to 0 (race start). The
+   * lap that ends at the first crossing after it is stint lap 0.
+   */
   stintStartAbs?: number;
   pits?: GenPit[];
   /**
@@ -96,8 +100,10 @@ function build(car: GenCar, spec: GenSpec): Trajectory {
   const tEnd = t0 + spec.durationS + 5;
   const deg = car.degSPerLap ?? 0;
   let stintStart = car.stintStartAbs ?? 0;
+  // The lap ending at the first crossing after the tyres went on is stint
+  // lap 0 (the core's convention): an out lap, or lap 1 from the grid.
   const lapTime = (crossing: number) =>
-    car.baseLapS + deg * (crossing - Math.ceil(stintStart - EPS));
+    car.baseLapS + deg * (crossing - (Math.floor(stintStart + EPS) + 1));
   const pits = [...(car.pits ?? [])].sort((a, b) => a.entryAbs - b.entryAbs);
   const xs = [car.startPos];
   const ts = [t0];

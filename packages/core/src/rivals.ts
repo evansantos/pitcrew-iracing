@@ -109,7 +109,10 @@ interface LapRecord {
   /** No pit road, caution, empty slot or long frame gap during the lap. */
   readonly green: boolean;
   readonly stint: number;
-  /** Laps on these tyres before this one; 0 is the out lap. Null when unknown. */
+  /**
+   * Laps on these tyres before this one: 0 on the out lap, and on lap 1
+   * from a race start. Null when unknown.
+   */
   readonly stintLap: number | null;
 }
 
@@ -834,6 +837,13 @@ function solveAnchors(cars: (CarTrack | null)[]): number[] {
   return [];
 }
 
+/**
+ * Stint lap of the lap that ends at crossing `absLap`: laps on these tyres
+ * before it. The lap that ends at the first crossing after the tyres went
+ * on is stint lap 0, whether they went on at a pit exit mid-lap (the out
+ * lap) or at the race start (lap 1, from the grid). A stint that starts
+ * exactly on the line starts with the lap that begins there.
+ */
 function stintLapOf(
   absLap: number,
   stintStartAbs: number | null,
@@ -841,7 +851,7 @@ function stintLapOf(
   if (stintStartAbs === null) {
     return null;
   }
-  return absLap - Math.ceil(stintStartAbs - EPS);
+  return absLap - (Math.floor(stintStartAbs + EPS) + 1);
 }
 
 /**
@@ -1338,7 +1348,10 @@ export interface PitStatus {
   lastStopLap: number | null;
   inPitLane: boolean;
   lastPitLaneTimeS: number | null;
-  /** Stint lap of the lap in progress; null when the stint start is unknown. */
+  /**
+   * Stint lap of the lap in progress (0 on the out lap and on lap 1 from a
+   * race start); null when the stint start is unknown.
+   */
   stintLaps: number | null;
 }
 

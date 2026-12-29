@@ -331,8 +331,8 @@ describe.each([
     );
     expect(seven.pit.lastPitLaneTimeS).toBeCloseTo(30, 9);
     expect(seven.pit.inPitLane).toBe(false);
-    // Out lap ends at crossing ceil(22.02) = 23: stint lap of the lap in
-    // progress = floor(pos) + 1 - 23.
+    // Out lap ends at crossing floor(22.02) + 1 = 23: stint lap of the lap
+    // in progress = floor(pos) + 1 - 23.
     expect(seven.pit.stintLaps).toBe(Math.floor(pos(7)) + 1 - 23);
     // Joined mid-race and never seen pitting: the stint is unknown.
     expect(byCar(gt3.rivals, 1).pit.stintLaps).toBeNull();

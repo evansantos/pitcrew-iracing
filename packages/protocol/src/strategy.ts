@@ -65,7 +65,7 @@ const pitStatusSchema = z.strictObject({
   stintLaps: count
     .nullable()
     .describe(
-      "Laps on the current tyres before the lap in progress; 0 on the out lap. Null when the stint start was not seen.",
+      "Laps on the current tyres before the lap in progress: 0 on the out lap, and on lap 1 from a race start. Null when the stint start was not seen.",
     ),
 });
 
