@@ -8,7 +8,7 @@ import { describe, expect, it } from "vitest";
  * `packages/core` and runs on the server. Web code may format any field the
  * server sends in `strategy.recommendation`, including ones named like the
  * planner's outputs (`fuelToFinishLiters`, `dryOnLap`, `stops`) or the rival
- * report's (`undercut`, `gapToPlayerS`, `paceTrend`). What it may not do is
+ * report's (`undercut`, `gapToPlayerS`, `gapTrend`). What it may not do is
  * call the planner or the rival analysis. Tests may call them to build
  * fixtures from the goldens.
  */

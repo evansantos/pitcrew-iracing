@@ -124,7 +124,7 @@ function rival(carIdx: number, extra: Record<string, unknown>) {
     gapToPlayerS: -1.5,
     lapsAheadOfPlayer: 0,
     lapsBehindPlayer: 0,
-    paceTrend: { trend: "closing", rateSPerLap: -0.3 },
+    gapTrend: { trend: "closing", rateSPerLap: -0.3 },
     ...extra,
   };
 }

@@ -114,12 +114,18 @@ const rivalSchema = withDriverConsent({
     ),
   lapsAheadOfPlayer: count.nullable(),
   lapsBehindPlayer: count.nullable(),
-  paceTrend: z.strictObject({
-    trend: z.enum(["closing", "opening", "stable"]),
-    rateSPerLap: z
-      .number()
-      .describe("Slope of the gap to the player, seconds per lap."),
-  }),
+  gapTrend: z
+    .strictObject({
+      trend: z.enum(["closing", "opening", "stable"]),
+      rateSPerLap: z
+        .number()
+        .describe(
+          "Slope of |gap to the player|, seconds per lap. Negative is closing.",
+        ),
+    })
+    .describe(
+      "Trend of |gap to the player| over the rival's last laps. Closing means the cars are getting closer, whether the rival is ahead or behind. Samples start over when the rival and the player swap places.",
+    ),
 });
 
 const maneuverSchema = z.discriminatedUnion("status", [

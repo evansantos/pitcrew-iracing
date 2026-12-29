@@ -42,7 +42,10 @@ export const WRAP_DROP = 0.5;
 export const MAX_SAMPLE_GAP_S = 2;
 /** Green laps in the recent-pace median. */
 export const RECENT_PACE_LAPS = 3;
-/** Gap samples (one per lap) fed to the gap trend. */
+/**
+ * Gap samples (one per lap) fed to the gap trend, at most. Fewer right
+ * after the rival and the player swap places.
+ */
 export const TREND_SAMPLES = 5;
 /** Least green laps (with a known stint lap) before a degradation fit. */
 export const MIN_DEGRADATION_LAPS = 6;
@@ -158,7 +161,11 @@ interface CarTrack {
   readonly stintStartAbs: number | null;
   /** First seen on the grid or at lap 0: the stint starts at race start. */
   readonly pendingRaceStart: boolean;
-  readonly gapTrend: readonly number[];
+  /**
+   * Signed gap-to-player samples, one per lap of this car, since it last
+   * swapped places with the player. Feeds `gapTrend` (on |gap|).
+   */
+  readonly gapSamples: readonly number[];
   /**
    * Local positions of every car on the frame this car last crossed the
    * line, until it is read `POSITION_SETTLE_S` later (`observeWraps`).
@@ -267,7 +274,7 @@ function freshCar(time: number, pendingRaceStart: boolean): CarTrack {
     stint: 0,
     stintStartAbs: null,
     pendingRaceStart,
-    gapTrend: [],
+    gapSamples: [],
     wrap: null,
     hard: [],
     soft: [],
@@ -575,7 +582,7 @@ function shiftAnchor(car: CarTrack, shift: number): CarTrack {
     stintStartAbs:
       car.stintStartAbs === null ? null : car.stintStartAbs + shift,
     lastStopLap: car.lastStopLap === null ? null : car.lastStopLap + shift,
-    gapTrend: [],
+    gapSamples: [],
   };
 }
 
@@ -1006,8 +1013,8 @@ export function stepRivals(
   if (reanchored.includes(context.playerCarIdx)) {
     // Every gap-to-player sample was taken against the player's old anchor.
     cars.forEach((car, idx) => {
-      if (car !== null && car.gapTrend.length > 0) {
-        cars[idx] = { ...car, gapTrend: [] };
+      if (car !== null && car.gapSamples.length > 0) {
+        cars[idx] = { ...car, gapSamples: [] };
       }
     });
   }
@@ -1060,7 +1067,9 @@ export function stepRivals(
     cars,
   };
 
-  // One gap-to-player sample per rival lap, for the gap trend.
+  // One gap-to-player sample per rival lap, for the gap trend. The trend is
+  // on |gap|, so samples from both sides of a pass would read as closing
+  // then opening around it: they start over when the sign flips.
   const player = cars[context.playerCarIdx];
   if (player !== null && player !== undefined) {
     const updated = [...cars];
@@ -1077,9 +1086,13 @@ export function stepRivals(
       }
       const gap = gapToPlayerS(next, idx, context.playerCarIdx);
       if (gap !== null) {
+        const last = car.gapSamples.at(-1);
+        const swapped = last !== undefined && last * gap < 0;
         updated[idx] = {
           ...car,
-          gapTrend: [...car.gapTrend, Math.abs(gap)].slice(-TREND_SAMPLES),
+          gapSamples: swapped
+            ? [gap]
+            : [...car.gapSamples, gap].slice(-TREND_SAMPLES),
         };
         changed = true;
       }
@@ -1416,7 +1429,13 @@ export interface RivalEntry extends Standing {
   gapToPlayerS: number | null;
   lapsAheadOfPlayer: number | null;
   lapsBehindPlayer: number | null;
-  paceTrend: { trend: GapTrend; rateSPerLap: number };
+  /**
+   * Trend of |gap to the player| over the rival's last laps (up to
+   * `TREND_SAMPLES`): closing means the two cars are getting closer,
+   * whether the rival is ahead or behind. Samples start over when the
+   * rival and the player swap places, so a trend never spans a pass.
+   */
+  gapTrend: { trend: GapTrend; rateSPerLap: number };
 }
 
 export interface RivalReportOptions {
@@ -1565,7 +1584,7 @@ export function rivalReport(
         diff === null ? null : diff > 0 ? Math.floor(diff + EPS) : 0,
       lapsBehindPlayer:
         diff === null ? null : diff < 0 ? Math.floor(-diff + EPS) : 0,
-      paceTrend: analyzeGapTrend(car.gapTrend),
+      gapTrend: analyzeGapTrend(car.gapSamples.map(Math.abs)),
     });
   }
   rivals.sort(

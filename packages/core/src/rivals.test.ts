@@ -1018,9 +1018,77 @@ describe("report", () => {
         cars: info,
       }),
     );
-    const trend = report.rivals[0]?.paceTrend;
+    const trend = report.rivals[0]?.gapTrend;
     expect(trend?.trend).toBe("opening");
     expect(trend?.rateSPerLap).toBeCloseTo(1, 1);
+  });
+
+  it("starts the gap trend over when the rival passes the player", () => {
+    // Player laps in 91 s from 3.0; the rival in 90 s from 2.96111, so at
+    // the rival's crossing of lap L the signed gap is L - 273 + 90 * 2.96111
+    // = L - 6.5: -2.5, -1.5, -0.5 at laps 4 to 6. Once ahead, the gap is
+    // read at the player's latest marker x (gap x - 6.5), which is 6.99,
+    // 7.98, 8.97 at the rival's crossings of laps 7 to 9: 0.49, 1.48, 2.47.
+    // Rival crossings: t(L) = 100 + (L - 2.96111) * 90.
+    // After lap 8, on |gap| the five samples 2.5, 1.5, 0.5, 0.49, 1.48 would
+    // read closing (-0.305 s/lap) while the rival pulls away; started over
+    // at the pass there are two samples (stable). After lap 9: 0.49, 1.48,
+    // 2.47, opening at 0.99 s/lap (mixed: +0.292).
+    const race = generateRivalRace({
+      hz: 4,
+      durationS: 560,
+      withLapCompleted: true,
+      cars: [
+        {
+          carIdx: 0,
+          carNumber: "1",
+          carClass: "GT3",
+          startPos: 3.0,
+          baseLapS: 91,
+        },
+        {
+          carIdx: 1,
+          carNumber: "12",
+          carClass: "GT3",
+          startPos: 2.96111111111,
+          baseLapS: 90,
+        },
+      ],
+    });
+    const context: RivalContext = {
+      playerCarIdx: 0,
+      playerClass: "GT3",
+      cars: info,
+    };
+    const crossing = (lap: number) => 100 + (lap - 2.96111111111) * 90;
+    let state = initialRivalState();
+    const seen = new Map<number, RivalReport>();
+    for (const f of race.frames) {
+      state = stepRivals(state, f, context);
+      for (const lap of [6, 8, 9]) {
+        const t = crossing(lap) + 1;
+        if (f.SessionTime > t - 0.25 && f.SessionTime <= t) {
+          seen.set(lap, rivalReport(state, context));
+        }
+      }
+    }
+    const trendAfter = (lap: number) => {
+      const report = seen.get(lap);
+      return report === undefined ? undefined : ok(report).rivals[0];
+    };
+    // A second after crossing lap 6 the rival is at 6.01: gap 6.01 - 6.5.
+    expect(trendAfter(6)?.gapToPlayerS).toBeCloseTo(-0.49, 6);
+    expect(trendAfter(6)?.gapTrend).toEqual({
+      trend: "closing",
+      rateSPerLap: expect.closeTo(-1, 6),
+    });
+    expect(trendAfter(8)?.gapToPlayerS).toBeGreaterThan(0);
+    expect(trendAfter(8)?.gapTrend).toEqual({
+      trend: "stable",
+      rateSPerLap: 0,
+    });
+    expect(trendAfter(9)?.gapTrend.trend).toBe("opening");
+    expect(trendAfter(9)?.gapTrend.rateSPerLap).toBeCloseTo(0.99, 6);
   });
 
   it("does not change the state it is given", () => {
