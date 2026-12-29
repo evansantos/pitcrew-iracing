@@ -1187,6 +1187,40 @@ describe("holes: more than MAX_SAMPLE_GAP_S between frames", () => {
     }
   });
 
+  it("reads no gap after a hole in which the car behind crossed no marker", () => {
+    // MCP's follow-up. Both cars lap in 100 s, 10 s apart, sampled every
+    // 0.5 s up to 20 s (A at .30, B at .20): a 10 s gap. Then nothing for
+    // 10 s; at 30 s A is at .40 and B is still at .20 (stopped or spun), so
+    // B crossed no marker in the hole and its latest marker, .20, was timed
+    // before it. The old 10 s is not current: the gap stays null while B
+    // sits there and until B times a marker after the hole. B moves off at
+    // 0.01 lap/s from 40 s; it crosses .21 at 41 s, and A crossed .21 at
+    // 11 s, so the gap is 30 s.
+    const frames: RivalFrame[] = [];
+    for (let t = 0; t <= 20; t += 0.5) {
+      frames.push(at(t, 0.1 + 0.01 * t, 0.01 * t));
+    }
+    for (let t = 30; t <= 40; t += 0.5) {
+      frames.push(at(t, 0.1 + 0.01 * t, 0.2));
+    }
+    for (let t = 40.5; t <= 42; t += 0.5) {
+      frames.push(at(t, 0.1 + 0.01 * t, 0.2 + 0.01 * (t - 40)));
+    }
+    const seen = new Map<number, RivalReport>();
+    let state = initialRivalState();
+    for (const f of frames) {
+      state = stepRivals(state, f, context);
+      seen.set(f.SessionTime, rivalReport(state, context));
+    }
+    const player = (t: number) => ok(seen.get(t) as RivalReport).player;
+    expect(player(20)?.intervalToCarAheadS).toBeCloseTo(10, 9);
+    for (const t of [30, 35, 40.5]) {
+      expect(player(t)?.intervalToCarAheadS).toBeNull();
+      expect(ok(seen.get(t) as RivalReport).undercut).toEqual(noGap);
+    }
+    expect(player(41.5)?.intervalToCarAheadS).toBeCloseTo(30, 9);
+  });
+
   // Car 1 (91 s laps, one green lap first) makes one 30 s stop over 0.1 lap;
   // the player, car 0, laps in 90 s. Crossing 4 of car 1 is at 195.55 s.
   // Each case hides part of the stop. The stop counts, but its pit-lane

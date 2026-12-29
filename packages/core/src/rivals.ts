@@ -169,6 +169,12 @@ interface CarTrack {
   /** `CarIdxPosition` on the latest frame; 0 when not visible. */
   readonly position: number;
   readonly markers: Markers;
+  /**
+   * Time of the first sample after this car's latest hole; null when it has
+   * had none. A marker time before it predates the hole, so `rivalGapS`
+   * does not read a current gap from it.
+   */
+  readonly holeEndS: number | null;
   /** Interpolated time of the last line crossing; null when not seen. */
   readonly lapStartS: number | null;
   readonly lapGreen: boolean;
@@ -288,6 +294,7 @@ function freshCar(time: number, pendingRaceStart: boolean): CarTrack {
     visible: false,
     position: 0,
     markers: EMPTY_MARKERS,
+    holeEndS: null,
     lapStartS: null,
     lapGreen: false,
     laps: [],
@@ -490,6 +497,7 @@ function advanceCar(
       base === car.markers.base && times === car.markers.times
         ? car.markers
         : { base, times },
+    holeEndS: hole ? time : car.holeEndS,
     lapStartS,
     lapGreen,
   };
@@ -1211,7 +1219,10 @@ export function rivalRacePosition(
  * timed, walking back only over markers the car behind timed: if the car
  * behind crossed its latest marker in a hole, or meets one walking back,
  * the gap is null, because anything older predates that hole and would be
- * reported as current.
+ * reported as current. The same holds when the car behind crossed no
+ * marker at all in its latest hole (stopped, or moving less than a
+ * marker): its latest timed marker predates the hole, so the gap is null
+ * until it times a marker after it.
  */
 export function rivalGapS(
   state: RivalState,
@@ -1239,7 +1250,11 @@ export function rivalGapS(
   }
   for (let k = last; k >= behind.markers.base; k -= 1) {
     const tBehind = markerTime(behind.markers, k);
-    if (tBehind === null || k + offset < ahead.markers.base) {
+    if (
+      tBehind === null ||
+      (behind.holeEndS !== null && tBehind < behind.holeEndS) ||
+      k + offset < ahead.markers.base
+    ) {
       return null;
     }
     const tAhead = markerTime(ahead.markers, k + offset);
