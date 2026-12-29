@@ -1,0 +1,740 @@
+import { describe, expect, it } from "vitest";
+import {
+  analyzeGapTrend,
+  evaluateOvercut,
+  evaluateUndercut,
+  fitClassDegradation,
+  initialRivalState,
+  type ManeuverInput,
+  type RivalCarInfo,
+  type RivalContext,
+  type RivalFrame,
+  type RivalReport,
+  type RivalState,
+  rivalGapS,
+  rivalRacePosition,
+  rivalReport,
+  stepRivals,
+} from "./rivals.js";
+import { generateRivalRace, truthGapS } from "./rivals.race-gen.js";
+
+type Slot = [dist: number, position: number, onPit?: boolean] | null;
+
+function frame(
+  t: number,
+  slots: Slot[],
+  extra: Partial<RivalFrame> = {},
+): RivalFrame {
+  return {
+    SessionTime: t,
+    SessionNum: 2,
+    SessionState: 4,
+    SessionFlags: 0,
+    CarIdxLapDistPct: slots.map((slot) => (slot === null ? -1 : slot[0])),
+    CarIdxPosition: slots.map((slot) => (slot === null ? 0 : slot[1])),
+    CarIdxOnPitRoad: slots.map((slot) => slot?.[2] ?? false),
+    ...extra,
+  };
+}
+
+function run(
+  frames: RivalFrame[],
+  playerCarIdx = 0,
+  paceCarIdx?: number,
+): RivalState {
+  let state = initialRivalState();
+  for (const f of frames) {
+    state = stepRivals(state, f, { playerCarIdx, paceCarIdx });
+  }
+  return state;
+}
+
+function ok(report: RivalReport) {
+  if (report.status !== "ok") {
+    throw new Error(`report is ${report.reason}`);
+  }
+  return report;
+}
+
+const base: ManeuverInput = {
+  intervalS: 0,
+  degSPerLap: 0,
+  baseMeS: 0,
+  baseAheadS: 0,
+  stintLapsMe: 0,
+  stintLapsAhead: 0,
+  outLapPenaltyS: 0,
+  marginS: 0.5,
+  maxLaps: 5,
+};
+
+describe("analyzeGapTrend (ported from the legacy undercut analyzer)", () => {
+  it("is stable at 0 below three samples", () => {
+    expect(analyzeGapTrend([1, 1.5])).toEqual({
+      trend: "stable",
+      rateSPerLap: 0,
+    });
+  });
+
+  it("is closing for a slope below -0.1 s/lap", () => {
+    // x = 0..3, y = 3.0, 2.8, 2.6, 2.4: slope exactly -0.2.
+    const trend = analyzeGapTrend([3, 2.8, 2.6, 2.4]);
+    expect(trend.trend).toBe("closing");
+    expect(trend.rateSPerLap).toBeCloseTo(-0.2, 12);
+  });
+
+  it("is opening above 0.1 and stable in between", () => {
+    expect(analyzeGapTrend([1, 1.2, 1.4]).trend).toBe("opening");
+    // slope 0.05: inside the +-0.1 band.
+    const stable = analyzeGapTrend([1, 1.05, 1.1]);
+    expect(stable.trend).toBe("stable");
+    expect(stable.rateSPerLap).toBeCloseTo(0.05, 12);
+  });
+});
+
+describe("fitClassDegradation", () => {
+  // Group a: stint laps 1, 2, 3 at 90.1, 90.2, 90.3 (base 90.0, 0.1 s/lap).
+  // Group b: stint laps 4, 5, 6 at 91.4, 91.5, 91.6 (base 91.0, 0.1 s/lap).
+  // Pooled within-group: Sxx = 2 + 2 = 4, Sxy = 0.2 + 0.2 = 0.4, slope 0.1.
+  // Intercepts: 90.2 - 0.1 * 2 = 90.0 and 91.5 - 0.1 * 5 = 91.0.
+  // One regression over all six laps would give a slope of about 0.33.
+  const laps = [
+    { group: "a", stintLap: 1, timeS: 90.1 },
+    { group: "a", stintLap: 2, timeS: 90.2 },
+    { group: "a", stintLap: 3, timeS: 90.3 },
+    { group: "b", stintLap: 4, timeS: 91.4 },
+    { group: "b", stintLap: 5, timeS: 91.5 },
+    { group: "b", stintLap: 6, timeS: 91.6 },
+  ];
+
+  it("fits one shared slope with an intercept per group", () => {
+    const model = fitClassDegradation(laps);
+    expect(model).not.toBeNull();
+    expect(model?.sPerLap).toBeCloseTo(0.1, 9);
+    expect(model?.intercepts.get("a")).toBeCloseTo(90.0, 9);
+    expect(model?.intercepts.get("b")).toBeCloseTo(91.0, 9);
+    expect(model?.laps).toBe(6);
+  });
+
+  it("needs six laps", () => {
+    expect(fitClassDegradation(laps.slice(0, 5))).toBeNull();
+  });
+
+  it("needs a within-stint spread of stint laps", () => {
+    // Six laps, but each group holds a single stint lap: Sxx = 0.
+    const flat = laps.map((lap, i) => ({ ...lap, group: `g${i}` }));
+    expect(fitClassDegradation(flat)).toBeNull();
+  });
+});
+
+describe("undercut and overcut goldens (hand-derived)", () => {
+  it("A: a viable one-lap undercut", () => {
+    // gain(1) = (baseAhead + deg*(sAhead + 0)) - (baseMe + deg*0) - outLap
+    //         = (90.0 + 0.1*20) - 89.8 - 0 = 92.0 - 89.8 = 2.2
+    // needed  = interval + margin = 1.5 + 0.5 = 2.0 -> viable
+    // deficit after = 1.5 - 2.2 = -0.7 (the player comes out ahead)
+    const result = evaluateUndercut({
+      ...base,
+      intervalS: 1.5,
+      degSPerLap: 0.1,
+      baseAheadS: 90.0,
+      baseMeS: 89.8,
+      stintLapsAhead: 20,
+      stintLapsMe: 18,
+    });
+    expect(result.gainS).toBeCloseTo(2.2, 9);
+    expect(result.deficitAfterS).toBeCloseTo(-0.7, 9);
+    expect(result.viable).toBe(true);
+    expect(result.smallestViableLaps).toBe(1);
+    expect(result.laps).toBe(1);
+  });
+
+  it("B: an undercut that never works within five laps", () => {
+    // Each lap: (90.0 + 0.05*(10 + j)) - (90.0 + 0.05*j) = 0.5
+    // gain(k) = 0.5k - 1.0 (out-lap penalty): -0.5, 0, 0.5, 1.0, 1.5
+    // needed  = 4.0 + 0.5 = 4.5 -> never viable
+    const result = evaluateUndercut({
+      ...base,
+      intervalS: 4.0,
+      degSPerLap: 0.05,
+      baseAheadS: 90.0,
+      baseMeS: 90.0,
+      stintLapsAhead: 10,
+      outLapPenaltyS: 1.0,
+    });
+    expect(result.gainS).toBeCloseTo(-0.5, 9);
+    expect(result.deficitAfterS).toBeCloseTo(4.5, 9);
+    expect(result.viable).toBe(false);
+    expect(result.smallestViableLaps).toBeNull();
+  });
+
+  it("D: an undercut that needs the car ahead to stay out four laps", () => {
+    // Each lap: (90 + 0.1*(5 + j)) - (90 + 0.1*j) = 0.5
+    // gain(k) = 0.5k - 0.4: 0.1, 0.6, 1.1, 1.6, 2.1
+    // needed  = 1.0 + 0.5 = 1.5 -> first beaten at k = 4
+    const result = evaluateUndercut({
+      ...base,
+      intervalS: 1.0,
+      degSPerLap: 0.1,
+      baseAheadS: 90,
+      baseMeS: 90,
+      stintLapsAhead: 5,
+      outLapPenaltyS: 0.4,
+    });
+    expect(result.gainS).toBeCloseTo(0.1, 9);
+    expect(result.viable).toBe(false);
+    expect(result.smallestViableLaps).toBe(4);
+  });
+
+  it("C: a viable overcut, with the car ahead's out lap on cold tyres", () => {
+    // j = 0: (90.0 + 0.1*0 + 1.5) - (89.0 + 0.1*(3 + 0)) = 91.5 - 89.3 = 2.2
+    // needed = 1.2 + 0.5 = 1.7 -> viable; deficit after = 1.2 - 2.2 = -1.0
+    // j = 1: (90.0 + 0.1) - (89.0 + 0.4) = 0.7, so gain(2) = 2.9
+    const input = {
+      ...base,
+      intervalS: 1.2,
+      degSPerLap: 0.1,
+      baseAheadS: 90.0,
+      baseMeS: 89.0,
+      stintLapsMe: 3,
+      stintLapsAhead: 30,
+      outLapPenaltyS: 1.5,
+    };
+    const result = evaluateOvercut(input);
+    expect(result.gainS).toBeCloseTo(2.2, 9);
+    expect(result.deficitAfterS).toBeCloseTo(-1.0, 9);
+    expect(result.viable).toBe(true);
+    expect(result.smallestViableLaps).toBe(1);
+    // Same numbers with a 2.5 s interval: gain(1) = 2.2 < 3.0, gain(2) = 2.9 < 3.0,
+    // j = 2: (90.2) - (89.5) = 0.7 -> gain(3) = 3.6 > 3.0.
+    expect(
+      evaluateOvercut({ ...input, intervalS: 2.5 }).smallestViableLaps,
+    ).toBe(3);
+  });
+
+  it("an overcut on old tyres against a faster car is not viable", () => {
+    // (90.0 + 0) - (90.0 + 0.2*10) = -2.0 per first lap, worse after.
+    const result = evaluateOvercut({
+      ...base,
+      intervalS: 0.3,
+      degSPerLap: 0.2,
+      baseAheadS: 90.0,
+      baseMeS: 90.0,
+      stintLapsMe: 10,
+    });
+    expect(result.gainS).toBeCloseTo(-2.0, 9);
+    expect(result.viable).toBe(false);
+    expect(result.smallestViableLaps).toBeNull();
+  });
+});
+
+describe("lap counting", () => {
+  it("counts a line crossing from the lap distance drop", () => {
+    const state = run([
+      frame(0, [[0.8, 1]]),
+      frame(1, [[0.9, 1]]),
+      frame(2, [[0.05, 1]]),
+    ]);
+    expect(rivalRacePosition(state, 0)).toBeCloseTo(1.05, 12);
+  });
+
+  it("an empty slot is no sample, even when its position is still set", () => {
+    const info = new Map([[1, { carNumber: "8", carClass: "GT3" }]]);
+    const context = { playerCarIdx: 0, playerClass: "GT3", cars: info };
+    const before = run([
+      frame(0, [
+        [0.5, 2],
+        [0.95, 1],
+      ]),
+    ]);
+    const gone = stepRivals(
+      before,
+      frame(1, [
+        [0.51, 2],
+        [-1, 1],
+      ]),
+      context,
+    );
+    expect(rivalRacePosition(gone, 1)).toBeNull();
+    expect(ok(rivalReport(gone, context)).rivals).toEqual([]);
+  });
+
+  it("an empty-slot sample neither moves nor wraps the car", () => {
+    // Car 1 sits behind car 0 so car 0 can be placed again on its return.
+    const state = run([
+      frame(0, [
+        [0.9, 1],
+        [0.5, 2],
+      ]),
+      frame(1, [null, [0.51, 2]]),
+      frame(2, [
+        [0.92, 1],
+        [0.52, 2],
+      ]),
+    ]);
+    expect(rivalRacePosition(state, 0)).toBeCloseTo(0.92, 12);
+    expect(rivalRacePosition(state, 1)).toBeCloseTo(0.52, 12);
+  });
+
+  it("anchors laps from overall position: smallest deficit behind the car ahead", () => {
+    // Keyed by CarIdx, not by position order: car 5 leads at 0.2, car 2 is
+    // P2 at 0.8 (so a lap down: -0.2), car 9 is P3 at 0.5 (behind -0.2: -0.5).
+    const slots: Slot[] = Array.from({ length: 10 }, () => null);
+    slots[5] = [0.2, 1];
+    slots[2] = [0.8, 2];
+    slots[9] = [0.5, 3];
+    const state = run([frame(0, slots)]);
+    expect(rivalRacePosition(state, 5)).toBeCloseTo(0.2, 12);
+    expect(rivalRacePosition(state, 2)).toBeCloseTo(-0.2, 12);
+    expect(rivalRacePosition(state, 9)).toBeCloseTo(-0.5, 12);
+  });
+
+  it("reads two laps down as one when inferring, and exactly from CarIdxLapCompleted", () => {
+    // Truth: car 0 at 10.3, car 1 at 7.6. Without the SDK count the only
+    // rule is "behind the car ahead", which gives 7.6 -> -0.4 relative to 0.3.
+    const slots: Slot[] = [
+      [0.3, 1],
+      [0.6, 2],
+    ];
+    const inferred = run([frame(0, slots)]);
+    const lead = rivalRacePosition(inferred, 0) ?? Number.NaN;
+    const back = rivalRacePosition(inferred, 1) ?? Number.NaN;
+    expect(lead - back).toBeCloseTo(0.7, 12);
+    const sdk = run([frame(0, slots, { CarIdxLapCompleted: [10, 7] })]);
+    expect(rivalRacePosition(sdk, 0)).toBeCloseTo(10.3, 12);
+    expect(rivalRacePosition(sdk, 1)).toBeCloseTo(7.6, 12);
+    const context: RivalContext = {
+      playerCarIdx: 0,
+      playerClass: "GT3",
+      cars: new Map([[1, { carNumber: "8", carClass: "GT3" }]]),
+    };
+    expect(ok(rivalReport(inferred, context)).rivals[0]?.lapCountSource).toBe(
+      "inferred",
+    );
+    expect(ok(rivalReport(sdk, context)).rivals[0]?.lapCountSource).toBe("sdk");
+    expect(ok(rivalReport(sdk, context)).rivals[0]?.lapsBehindPlayer).toBe(2);
+  });
+
+  it("takes a counter that lags the distance wrap by a frame", () => {
+    const state = run([
+      frame(0, [[0.98, 1]], { CarIdxLapCompleted: [5] }),
+      frame(1, [[0.01, 1]], { CarIdxLapCompleted: [5] }),
+    ]);
+    expect(rivalRacePosition(state, 0)).toBeCloseTo(6.01, 12);
+  });
+
+  it("follows CarIdxLapCompleted mid-lap when it disagrees with counted wraps", () => {
+    // Say a wrap was missed while frames were lost: mid-lap the SDK count
+    // wins, and the car's old markers (keyed by the old count) are dropped.
+    const state = run([
+      frame(
+        0,
+        [
+          [0.5, 1],
+          [0.4, 2],
+        ],
+        { CarIdxLapCompleted: [5, 5] },
+      ),
+      frame(
+        1,
+        [
+          [0.52, 1],
+          [0.42, 2],
+        ],
+        { CarIdxLapCompleted: [7, 5] },
+      ),
+    ]);
+    expect(rivalRacePosition(state, 0)).toBeCloseTo(7.52, 12);
+    expect(rivalGapS(state, 1, 0)).toBeNull();
+  });
+
+  it("starts over on a SessionNum change", () => {
+    const before = run([
+      frame(0, [
+        [0.1, 1],
+        [0.0, 2],
+      ]),
+      frame(10, [
+        [0.2, 1, true],
+        [0.1, 2],
+      ]),
+      frame(20, [
+        [0.3, 1],
+        [0.2, 2],
+      ]),
+    ]);
+    const context: RivalContext = {
+      playerCarIdx: 1,
+      playerClass: "GT3",
+      cars: new Map([[0, { carNumber: "4", carClass: "GT3" }]]),
+    };
+    expect(ok(rivalReport(before, context)).rivals[0]?.pit.stops).toBe(1);
+    const after = stepRivals(
+      before,
+      frame(
+        21,
+        [
+          [0.31, 1],
+          [0.21, 2],
+        ],
+        { SessionNum: 3 },
+      ),
+      context,
+    );
+    expect(ok(rivalReport(after, context)).rivals[0]?.pit.stops).toBe(0);
+  });
+});
+
+describe("recent pace", () => {
+  it("is the median of the last three green laps, skipping caution laps", () => {
+    // One car from 0.5, lap ending at crossing n takes 60 + n seconds.
+    // Timed laps: 2 -> 62, 3 -> 63, 4 -> 64, 5 -> 65 (caution), 6 -> 66.
+    // Green: 62, 63, 64, 66; last three 63, 64, 66 -> median 64.
+    // Counting the caution lap would give 64, 65, 66 -> 65.
+    const race = generateRivalRace({
+      hz: 10,
+      durationS: 400,
+      withLapCompleted: true,
+      cars: [
+        {
+          carIdx: 0,
+          carNumber: "1",
+          carClass: "GT3",
+          startPos: 0.5,
+          baseLapS: 60,
+          degSPerLap: 1,
+        },
+      ],
+    });
+    const start5 = race.timeAt(0, 4);
+    const end5 = race.timeAt(0, 5);
+    const end6 = race.timeAt(0, 6);
+    let state = initialRivalState();
+    for (const f of race.frames) {
+      if (f.SessionTime > end6 + 1) {
+        break;
+      }
+      const caution = f.SessionTime > start5 + 10 && f.SessionTime < end5 - 10;
+      state = stepRivals(state, caution ? { ...f, SessionFlags: 0x4000 } : f, {
+        playerCarIdx: 0,
+      });
+    }
+    const report = ok(
+      rivalReport(state, {
+        playerCarIdx: 0,
+        playerClass: "GT3",
+        cars: race.info,
+      }),
+    );
+    expect(report.player?.recentPaceS).toBeCloseTo(64, 2);
+  });
+});
+
+describe("report", () => {
+  const info = new Map<number, RivalCarInfo>([
+    [1, { carNumber: "12", carClass: "GT3" }],
+    [2, { carNumber: "3", carClass: "GT3" }],
+    [3, { carNumber: "99", carClass: "GT3" }],
+  ]);
+
+  it("says player_class_unknown without a player class", () => {
+    expect(
+      rivalReport(run([frame(0, [[0.1, 1]])]), {
+        playerCarIdx: 0,
+        playerClass: null,
+        cars: info,
+      }),
+    ).toEqual({ status: "insufficient_data", reason: "player_class_unknown" });
+  });
+
+  it("leaves out unclassified cars, the pace car and cars session info lacks", () => {
+    const state = run(
+      [
+        frame(0, [
+          [0.5, 2],
+          [0.6, 1],
+          [0.4, 0],
+          [0.3, 3],
+          [0.2, 4],
+        ]),
+        frame(1, [
+          [0.51, 2],
+          [0.61, 1],
+          [0.41, 0],
+          [0.31, 3],
+          [0.21, 4],
+        ]),
+      ],
+      0,
+      3,
+    );
+    const report = ok(
+      rivalReport(state, {
+        playerCarIdx: 0,
+        playerClass: "GT3",
+        cars: new Map([...info, [4, { carNumber: "5", carClass: "GT3" }]]),
+        paceCarIdx: 3,
+      }),
+    );
+    // Car 2 is unclassified, car 3 is the pace car; car 4 is in info.
+    expect(report.rivals.map((r) => r.carIdx)).toEqual([1, 4]);
+    expect(report.rivals[0]).toMatchObject({ carNumber: "12", label: "#12" });
+    // The pace car does not take a class position either.
+    expect(report.rivals[1]?.classPosition).toBe(3);
+  });
+
+  it("ranks a class by race position, ahead of a CarIdxPosition that lags", () => {
+    // iRacing moves CarIdxPosition at the line. Car 1 passed car 2 mid-lap:
+    // laps say car 1 is ahead (5.6 vs 5.5) while the positions still read
+    // car 2 P1.
+    const state = run([
+      frame(
+        0,
+        [
+          [0.3, 3],
+          [0.6, 2],
+          [0.5, 1],
+        ],
+        {
+          CarIdxLapCompleted: [5, 5, 5],
+        },
+      ),
+    ]);
+    const report = ok(
+      rivalReport(state, { playerCarIdx: 0, playerClass: "GT3", cars: info }),
+    );
+    const classPosition = (idx: number) =>
+      report.rivals.find((r) => r.carIdx === idx)?.classPosition;
+    expect(classPosition(1)).toBe(1);
+    expect(classPosition(2)).toBe(2);
+    expect(report.player?.classPosition).toBe(3);
+  });
+
+  it("says no_car_ahead for the class leader", () => {
+    const state = run([
+      frame(0, [
+        [0.6, 1],
+        [0.5, 2],
+      ]),
+    ]);
+    const report = ok(
+      rivalReport(state, { playerCarIdx: 0, playerClass: "GT3", cars: info }),
+    );
+    expect(report.undercut).toEqual({
+      status: "insufficient_data",
+      reason: "no_car_ahead",
+      targetCarIdx: null,
+    });
+    expect(report.overcut.status).toBe("insufficient_data");
+  });
+
+  it("judges the undercut against the car directly ahead in class, not the leader", () => {
+    // Race start (lap counter 0 on the first frame), so every stint is known
+    // and stint lap n is lap n of the race. All cars lose 0.2 s per lap of
+    // tyre age; lap n of car c takes base_c + 0.2 n.
+    //   car 1 leads, base 89.0; car 2 is directly ahead of the player,
+    //   base 90.0; the player (car 3) has base 89.6.
+    // Player crossings: t(1) = 100 + 0.95 * 89.8 = 185.31,
+    //   t(7) = 185.31 + sum_{n=2..7} (89.6 + 0.2 n) = 185.31 + 543.0 = 728.31.
+    // Car 2: t(1) = 100 + 0.9 * 90.2 = 181.18, t(7) = 181.18 + 545.4 = 726.58.
+    // At 740 s both have completed 7 laps, so the lap in progress is stint
+    // lap 8 for each (sMe = sAhead = 8).
+    // Undercut vs car 2, k = 1: (90.0 + 0.2 * 8) - (89.6 + 0.2 * 0) = 2.0.
+    //   k = 2 adds (90.0 + 0.2 * 9) - (89.6 + 0.2 * 1) = 2.0 -> 4.0.
+    // Interval is about t3(7) - t2(7) = 1.73 s, so 2.0 < 1.73 + 0.5 = 2.23
+    // fails and 4.0 > 2.23 works: smallest k is 2.
+    // Overcut vs car 2, k = 1: (90.0 + 0) - (89.6 + 0.2 * 8) = -1.2.
+    // Against the leader (base 89.0) the undercut gain would be 1.0 instead.
+    const race = generateRivalRace({
+      hz: 4,
+      durationS: 640,
+      withLapCompleted: true,
+      cars: [
+        {
+          carIdx: 1,
+          carNumber: "12",
+          carClass: "GT3",
+          startPos: 0.3,
+          baseLapS: 89.0,
+          degSPerLap: 0.2,
+        },
+        {
+          carIdx: 2,
+          carNumber: "3",
+          carClass: "GT3",
+          startPos: 0.1,
+          baseLapS: 90.0,
+          degSPerLap: 0.2,
+        },
+        {
+          carIdx: 3,
+          carNumber: "99",
+          carClass: "GT3",
+          startPos: 0.05,
+          baseLapS: 89.6,
+          degSPerLap: 0.2,
+        },
+      ],
+    });
+    const state = run(race.frames, 3);
+    const end = race.times.at(-1) ?? 0;
+    expect(Math.floor(race.posAt(2, end))).toBe(7);
+    expect(Math.floor(race.posAt(3, end))).toBe(7);
+    const report = ok(
+      rivalReport(state, { playerCarIdx: 3, playerClass: "GT3", cars: info }),
+    );
+    expect(report.degradation?.sPerLap).toBeCloseTo(0.2, 2);
+    const interval = truthGapS(race, 3, 2, end);
+    expect(report.player?.intervalToCarAheadS).toBeCloseTo(interval, 6);
+    expect(interval).toBeGreaterThan(1.5);
+    expect(interval).toBeLessThan(2.0);
+    const undercut = report.undercut;
+    if (undercut.status !== "ok") {
+      throw new Error(undercut.reason);
+    }
+    expect(undercut.targetCarIdx).toBe(2);
+    expect(undercut.gainS).toBeCloseTo(2.0, 1);
+    expect(undercut.viable).toBe(false);
+    expect(undercut.smallestViableLaps).toBe(2);
+    expect(undercut.sameLap).toBe(true);
+    expect(undercut.assumptions).toContain("out_lap_penalty_input");
+    expect(undercut.assumptions).not.toContain("inferred_lap_count");
+    const overcut = report.overcut;
+    if (overcut.status !== "ok") {
+      throw new Error(overcut.reason);
+    }
+    expect(overcut.targetCarIdx).toBe(2);
+    expect(overcut.gainS).toBeCloseTo(-1.2, 1);
+    expect(overcut.viable).toBe(false);
+  });
+
+  it("flags inferred lap counts on an undercut call", () => {
+    // The race-start scenario above without CarIdxLapCompleted: the first
+    // frame shows the grid (SessionState 3), so stints start at race start.
+    const race = generateRivalRace({
+      hz: 4,
+      durationS: 640,
+      withLapCompleted: false,
+      cars: [
+        {
+          carIdx: 2,
+          carNumber: "3",
+          carClass: "GT3",
+          startPos: 0.1,
+          baseLapS: 90.0,
+          degSPerLap: 0.2,
+        },
+        {
+          carIdx: 3,
+          carNumber: "99",
+          carClass: "GT3",
+          startPos: 0.05,
+          baseLapS: 89.6,
+          degSPerLap: 0.2,
+        },
+      ],
+    });
+    const frames = race.frames.map((f, i) =>
+      i === 0 ? { ...f, SessionState: 3 } : f,
+    );
+    const report = ok(
+      rivalReport(run(frames, 3), {
+        playerCarIdx: 3,
+        playerClass: "GT3",
+        cars: info,
+      }),
+    );
+    expect(report.undercut).toMatchObject({
+      status: "ok",
+      targetCarIdx: 2,
+      sameLap: true,
+      assumptions: expect.arrayContaining(["inferred_lap_count"]),
+    });
+  });
+
+  it("says no_pace when the car ahead has no lap with a known stint", () => {
+    // Car 2 is already on lap 1 when first seen, and never pits: its stint
+    // start is unknown, so it has no intercept in the degradation model.
+    // The player's own laps (stint laps 2 to 7) are enough for the fit.
+    const race = generateRivalRace({
+      hz: 4,
+      durationS: 640,
+      withLapCompleted: true,
+      cars: [
+        {
+          carIdx: 2,
+          carNumber: "3",
+          carClass: "GT3",
+          startPos: 1.1,
+          baseLapS: 92.0,
+          degSPerLap: 0.2,
+        },
+        {
+          carIdx: 3,
+          carNumber: "99",
+          carClass: "GT3",
+          startPos: 0.05,
+          baseLapS: 89.6,
+          degSPerLap: 0.2,
+        },
+      ],
+    });
+    const report = ok(
+      rivalReport(run(race.frames, 3), {
+        playerCarIdx: 3,
+        playerClass: "GT3",
+        cars: info,
+      }),
+    );
+    expect(report.degradation).not.toBeNull();
+    expect(report.undercut).toEqual({
+      status: "insufficient_data",
+      reason: "no_pace",
+      targetCarIdx: 2,
+    });
+  });
+
+  it("feeds the gap trend once per lap with the gap to the player", () => {
+    // The rival laps 1 s quicker than the player and starts 0.1 lap ahead:
+    // the gap to the player grows by about 1 s every lap.
+    const race = generateRivalRace({
+      hz: 4,
+      durationS: 500,
+      withLapCompleted: true,
+      cars: [
+        {
+          carIdx: 0,
+          carNumber: "1",
+          carClass: "GT3",
+          startPos: 3.0,
+          baseLapS: 91,
+        },
+        {
+          carIdx: 1,
+          carNumber: "12",
+          carClass: "GT3",
+          startPos: 3.1,
+          baseLapS: 90,
+        },
+      ],
+    });
+    const report = ok(
+      rivalReport(run(race.frames, 0), {
+        playerCarIdx: 0,
+        playerClass: "GT3",
+        cars: info,
+      }),
+    );
+    const trend = report.rivals[0]?.paceTrend;
+    expect(trend?.trend).toBe("opening");
+    expect(trend?.rateSPerLap).toBeCloseTo(1, 1);
+  });
+
+  it("does not change the state it is given", () => {
+    const state = run([frame(0, [[0.1, 1]])]);
+    const copy = structuredClone(state);
+    stepRivals(state, frame(1, [[0.2, 1]]), { playerCarIdx: 0 });
+    expect(state).toEqual(copy);
+    expect(rivalGapS(state, 0, 0)).toBeNull();
+  });
+});
