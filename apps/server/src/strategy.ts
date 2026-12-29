@@ -2,18 +2,25 @@ import { randomUUID } from "node:crypto";
 import {
   type FuelStrategyResult,
   fuelUseRate,
+  initialRivalState,
   initialTrackerState,
   type LapTrackerState,
   lapsLeft,
   noteDriverChange,
   planFuel,
   playerLapTimeS,
+  type RivalCarInfo,
+  type RivalContext,
+  type RivalState,
+  rivalReport,
+  stepRivals,
   stepTracker,
   stintFuelPerLap,
 } from "@pitcrew/core";
 import {
   CURRENT_PROTOCOL_VERSION,
   type RawSdkFrame,
+  type SessionInfoPayload,
   type StrategyMessage,
   type StrategyPayload,
 } from "@pitcrew/protocol";
@@ -77,6 +84,13 @@ interface SessionStrategy {
   /** `player.fuelKgPerLiter` from session info. Null when not sent. */
   fuelKgPerLiter: number | null;
   tracker: LapTrackerState;
+  /** Opponent analysis state (EVA-19), stepped beside the tracker. */
+  rivals: RivalState;
+  /**
+   * Classes, car numbers and consented names from the latest session info,
+   * by CarIdx. Null until session info arrives.
+   */
+  rivalInfo: RivalInfo | null;
   /** Liters, read as `FuelLevel / FuelLevelPct`. Null until a frame gives it. */
   tankLiters: number | null;
   /**
@@ -87,6 +101,74 @@ interface SessionStrategy {
   seq: number;
   /** Pending `releaseLater` timer. Null when none is pending. */
   releaseTimer: unknown;
+}
+
+interface RivalInfo {
+  context: RivalContext;
+  /** Display name for drivers whose session info says `consent: true`. */
+  names: ReadonlyMap<number, string>;
+}
+
+/**
+ * The player's class: `player.carClass` when the relay sends it, otherwise
+ * the one class every other driver shares. Null when neither tells.
+ */
+export function playerClassFrom(info: SessionInfoPayload): string | null {
+  if (info.player.carClass !== undefined) {
+    return info.player.carClass;
+  }
+  const classes = new Set(info.drivers.map((driver) => driver.carClass));
+  if (classes.size !== 1) {
+    return null;
+  }
+  return [...classes][0] ?? null;
+}
+
+function rivalInfoFrom(info: SessionInfoPayload): RivalInfo {
+  const cars = new Map<number, RivalCarInfo>();
+  const names = new Map<number, string>();
+  for (const driver of info.drivers) {
+    cars.set(driver.carIdx, {
+      carNumber: driver.carNumber,
+      carClass: driver.carClass,
+    });
+    if (driver.consent) {
+      names.set(driver.carIdx, driver.displayName);
+    }
+  }
+  return {
+    context: {
+      playerCarIdx: info.player.carIdx,
+      cars,
+      playerClass: playerClassFrom(info),
+    },
+    names,
+  };
+}
+
+/**
+ * The core rival report as the wire's rivals block. Rivals go by label
+ * ("#" + car number); a display name is added only where session info
+ * says the driver consents. Member ids never reach the server.
+ */
+function rivalsBlock(state: SessionStrategy): StrategyPayload["rivals"] {
+  if (state.rivalInfo === null) {
+    return { status: "insufficient_data", reason: "no_session_info" };
+  }
+  const report = rivalReport(state.rivals, state.rivalInfo.context);
+  if (report.status !== "ok") {
+    return { status: "insufficient_data", reason: report.reason };
+  }
+  const { names } = state.rivalInfo;
+  return {
+    ...report,
+    rivals: report.rivals.map((rival) => {
+      const name = names.get(rival.carIdx);
+      return name === undefined
+        ? { ...rival, consent: false as const, displayName: null }
+        : { ...rival, consent: true as const, displayName: name };
+    }),
+  };
 }
 
 /**
@@ -101,8 +183,9 @@ interface SessionStrategy {
  * for a grace period, so a reconnect keeps the plan; `release` frees it at
  * once, as when the session is deleted.
  *
- * Every frame costs one `stepTracker` and one `planFuel`; nothing is
- * recomputed over history. LiveHub throttles what reaches viewers.
+ * Every frame costs one `stepTracker`, one `planFuel`, one `stepRivals`
+ * and one `rivalReport`; nothing is recomputed over history. LiveHub
+ * throttles what reaches viewers.
  */
 export class StrategyEngine {
   private readonly sessions = new Map<string, SessionStrategy>();
@@ -137,6 +220,7 @@ export class StrategyEngine {
       if (carIdx !== state.playerCarIdx) {
         state.playerCarIdx = carIdx;
         state.tracker = initialTrackerState({ playerCarIdx: carIdx });
+        state.rivals = initialRivalState();
         state.tankLiters = null;
       } else if (
         state.playerDisplayName !== null &&
@@ -146,6 +230,7 @@ export class StrategyEngine {
       }
       state.playerDisplayName = displayName;
       state.fuelKgPerLiter = fuelKgPerLiter ?? null;
+      state.rivalInfo = rivalInfoFrom(message.payload);
       return null;
     }
     return this.onFrame(message.sessionId, state, message.payload);
@@ -196,6 +281,11 @@ export class StrategyEngine {
     }
   }
 
+  /** The session's rival state, for tests and diagnostics. */
+  rivalsFor(sessionId: string): RivalState | null {
+    return this.sessions.get(sessionId)?.rivals ?? null;
+  }
+
   /** The session's tracker state, for tests and diagnostics. */
   trackerFor(sessionId: string): LapTrackerState | null {
     return this.sessions.get(sessionId)?.tracker ?? null;
@@ -209,6 +299,8 @@ export class StrategyEngine {
         playerDisplayName: null,
         fuelKgPerLiter: null,
         tracker: initialTrackerState(),
+        rivals: initialRivalState(),
+        rivalInfo: null,
         tankLiters: null,
         streamId: `strategy-${randomUUID()}`,
         seq: 0,
@@ -232,6 +324,11 @@ export class StrategyEngine {
     frame: RawSdkFrame,
   ): StrategyMessage {
     state.tracker = stepTracker(state.tracker, frame).state;
+    // Before session info the player's slot is unknown: track every car,
+    // with no player to measure gap trends against.
+    state.rivals = stepRivals(state.rivals, frame, {
+      playerCarIdx: state.playerCarIdx ?? -1,
+    });
     state.tankLiters = tankFrom(frame) ?? state.tankLiters;
 
     const fuel = fuelBlock(state, frame);
@@ -248,6 +345,7 @@ export class StrategyEngine {
         fuel,
         tires: null,
         pitWindow: null,
+        rivals: rivalsBlock(state),
       },
     };
     state.seq += 1;

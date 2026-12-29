@@ -53,8 +53,10 @@ There is no sim reader in this tree. A paired relay (outside the repo) opens
    (player `LapDistPct` must be in 0..1; `CarIdx` arrays must match length).
 3. **Track and plan.** `StrategyEngine` (`apps/server/src/strategy.ts`) feeds
    each raw frame to `stepTracker` then `planFuel` in `@pitcrew/core`. It
-   publishes `strategy.recommendation`. Web code must not call `planFuel`,
-   `playerLapsToFlag`, or `timedRaceEndSeconds`
+   publishes `strategy.recommendation`. It also steps `stepRivals` and
+   sends `rivalReport` as the optional `rivals` block (EVA-19, keyed by
+   `CarIdx`). Web code must not call `planFuel`, `playerLapsToFlag`,
+   `timedRaceEndSeconds`, or the rival functions
    (`apps/web/lib/no-strategy-math.test.ts`).
 4. **Live UI.** Session info and strategy go to viewers through
    `apps/server/src/live.ts`. Domain snapshots (`domain.snapshot`) are on

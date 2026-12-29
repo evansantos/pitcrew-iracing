@@ -4,16 +4,32 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 /**
- * Review check for EVA-31 and EVA-54: strategy math stays in `packages/core`
- * and runs on the server. Web code may format any field the server sends in
- * `strategy.recommendation`, including ones named like the planner's outputs
- * (`fuelToFinishLiters`, `dryOnLap`, `stops`). What it may not do is call the
- * planner. Tests may call `planFuel` to build fixtures from the goldens.
+ * Review check for EVA-31, EVA-54 and EVA-19: strategy math stays in
+ * `packages/core` and runs on the server. Web code may format any field the
+ * server sends in `strategy.recommendation`, including ones named like the
+ * planner's outputs (`fuelToFinishLiters`, `dryOnLap`, `stops`) or the rival
+ * report's (`undercut`, `gapToPlayerS`, `paceTrend`). What it may not do is
+ * call the planner or the rival analysis. Tests may call them to build
+ * fixtures from the goldens.
  */
 const webRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 /** Strategy functions exported by `@pitcrew/core`. Web code must not use them. */
-const PLANNER_EXPORTS = ["planFuel", "playerLapsToFlag", "timedRaceEndSeconds"];
+const PLANNER_EXPORTS = [
+  "planFuel",
+  "playerLapsToFlag",
+  "timedRaceEndSeconds",
+  // Rival analysis (EVA-19): the server runs it and sends the rivals block.
+  "initialRivalState",
+  "stepRivals",
+  "rivalReport",
+  "rivalGapS",
+  "rivalRacePosition",
+  "evaluateUndercut",
+  "evaluateOvercut",
+  "fitClassDegradation",
+  "analyzeGapTrend",
+];
 
 const LEGACY = ["strategy.tsx", "pit-strategy.tsx", "tire-strategy.tsx"];
 
@@ -28,6 +44,10 @@ function plannerUses(source: string): string[] {
   // A deep import reaches the planner module without naming a function.
   if (/["'][^"']*fuel-strategy(\.js)?["']/.test(source)) {
     found.push("imports the fuel-strategy module");
+  }
+  // Only core's module: a web component may be called rivals.tsx (EVA-32).
+  if (/["'][^"']*core\/(src|dist)\/rivals(\.js)?["']/.test(source)) {
+    found.push("imports the rivals module");
   }
   return found;
 }
@@ -84,6 +104,35 @@ describe("plannerUses", () => {
       "uses playerLapsToFlag",
       "uses timedRaceEndSeconds",
     ]);
+  });
+
+  it("allows rendering the rivals block the server sends", () => {
+    const table = `
+      import type { StrategyPayload } from "@pitcrew/protocol";
+      import { RivalsTable } from "../components/live/rivals";
+      export function Rows({ rivals }: { rivals: StrategyPayload["rivals"] }) {
+        if (rivals?.status !== "ok") return null;
+        return [rivals.undercut, rivals.overcut, rivals.rivals[0]?.gapToPlayerS];
+      }
+    `;
+    expect(plannerUses(table)).toEqual([]);
+  });
+
+  it("catches the rival analysis", () => {
+    const source = `
+      import { stepRivals, rivalReport, evaluateUndercut } from "@pitcrew/core";
+    `;
+    expect(plannerUses(source)).toEqual([
+      "uses stepRivals",
+      "uses rivalReport",
+      "uses evaluateUndercut",
+    ]);
+    expect(
+      plannerUses(`import { analyzeGapTrend } from "@pitcrew/core";`),
+    ).toEqual(["uses analyzeGapTrend"]);
+    expect(
+      plannerUses(`import * as r from "@pitcrew/core/dist/rivals.js";`),
+    ).toEqual(["imports the rivals module"]);
   });
 
   it("catches a deep import of the planner module", () => {
