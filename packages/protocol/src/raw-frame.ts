@@ -110,6 +110,13 @@ export const rawSdkSchema = z
       .describe("0 means not classified yet."),
     CarIdxOnPitRoad: z.array(z.boolean()).max(64),
     CarIdxLastLapTime: z.array(z.number()).max(64),
+    CarIdxLapCompleted: z
+      .array(z.number().int().min(-1))
+      .max(64)
+      .optional()
+      .describe(
+        "Laps completed per car slot, iRacing CarIdxLapCompleted. -1 for an empty slot. Optional until the relay sends it.",
+      ),
     OilTemp: z
       .number()
       .nullable()
