@@ -79,7 +79,7 @@ const standingShape = {
     .enum(["sdk", "inferred"])
     .nullable()
     .describe(
-      "sdk: CarIdxLapCompleted. inferred: from position order at first sight; lap differences of two or more may be off.",
+      "sdk: CarIdxLapCompleted. inferred: from position order, solved again from positions fresh at each line crossing; a car more than a lap behind every car it was seen behind reads as within a lap of them.",
     ),
   gapToClassLeaderS: z
     .number()
