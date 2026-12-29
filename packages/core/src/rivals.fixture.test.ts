@@ -7,6 +7,14 @@
  * Truth comes from the generator's knots (`truthGapS`, `posAt`), not from
  * the code under test. Pit entry and exit land on frames, and pace is
  * constant inside every lap, so gaps and pit loss are exact up to rounding.
+ *
+ * The third run sends `CarIdxPosition` as standings at the line, with two
+ * passes made since the line and not yet shown: car 3 passed the player
+ * (GT3) and car 11 passed car 12 (GT4). At first sight both are inferred a
+ * lap down, and every car placed behind them in position order inherits
+ * the error (car 11 and the GT4 cars after it end up two laps off). Once
+ * the cars cross the line the counts recover, and every end-of-race check
+ * below holds as in the other runs.
  */
 
 import { describe, expect, it } from "vitest";
@@ -14,6 +22,7 @@ import {
   initialRivalState,
   type RivalEntry,
   type RivalReport,
+  rivalRacePosition,
   rivalReport,
   stepRivals,
 } from "./rivals.js";
@@ -110,12 +119,29 @@ const CARS: GenCar[] = [
   },
 ];
 
-function race(withLapCompleted: boolean): GeneratedRivalRace {
+/**
+ * Car 3 crossed lap 20 at 75 s, after the player (72.85 s), and car 11
+ * crossed lap 18 at 65 s, after car 12 (60 s): both passed mid-lap.
+ */
+const STALE_CROSSINGS = new Map([
+  [3, 75],
+  [11, 65],
+]);
+
+function race(withLapCompleted: boolean, stale: boolean): GeneratedRivalRace {
   return generateRivalRace({
     hz: 4,
     durationS: 300,
     withLapCompleted,
-    cars: CARS,
+    positionsAtLine: stale,
+    cars: stale
+      ? CARS.map((car) => {
+          const priorCrossingS = STALE_CROSSINGS.get(car.carIdx);
+          return priorCrossingS === undefined
+            ? car
+            : { ...car, priorCrossingS };
+        })
+      : CARS,
   });
 }
 
@@ -143,15 +169,69 @@ function byCar(rivals: RivalEntry[], carIdx: number): RivalEntry {
   return rival;
 }
 
+describe("multi-class race with CarIdxPosition only at the line", () => {
+  const r = race(false, true);
+
+  it("starts with the two passing cars, and every car placed behind them, off", () => {
+    const first = r.frames[0];
+    if (first === undefined) {
+      throw new Error("no frames");
+    }
+    // Car 3 is ahead of the player on track but shown behind it, and car
+    // 11 is ahead of car 12 but shown behind it.
+    expect(first.CarIdxPosition[3]).toBeGreaterThan(
+      first.CarIdxPosition[PLAYER] ?? 0,
+    );
+    expect(first.CarIdxPosition[11]).toBeGreaterThan(
+      first.CarIdxPosition[12] ?? 0,
+    );
+    const state = stepRivals(initialRivalState(), first, {
+      playerCarIdx: PLAYER,
+    });
+    const t = first.SessionTime;
+    const offBy = (idx: number) =>
+      Math.round(
+        (rivalRacePosition(state, idx) ?? 0) -
+          (rivalRacePosition(state, 1) ?? 0) -
+          (r.posAt(idx, t) - r.posAt(1, t)),
+      );
+    // Position order 1, 4, 3, 6, 7, 10, 12, 11, 13, 14, 15. Car 3 at 0.4
+    // goes behind the player at 0.3: -0.6, a lap off. Cars 6 to 12 each sit
+    // under a lap behind the car before them in that order, so they follow
+    // it. Car 11 at 0.7 then goes behind car 12 (one lap off already), a
+    // second lap off, and cars 13 to 15 follow car 11.
+    expect(CARS.map((car) => [car.carIdx, offBy(car.carIdx)])).toEqual([
+      [1, 0],
+      [3, -1],
+      [PLAYER, 0],
+      [6, -1],
+      [7, -1],
+      [10, -1],
+      [11, -2],
+      [12, -1],
+      [13, -2],
+      [14, -2],
+      [15, -2],
+    ]);
+  });
+});
+
 describe.each([
-  ["with CarIdxLapCompleted", true, "sdk"],
+  ["with CarIdxLapCompleted", true, "sdk", false],
   [
     "without CarIdxLapCompleted (unambiguous: every car is under a lap behind the car ahead at the start)",
     false,
     "inferred",
+    false,
   ],
-] as const)("multi-class race %s", (_name, withLapCompleted, source) => {
-  const r = race(withLapCompleted);
+  [
+    "without CarIdxLapCompleted, CarIdxPosition only at the line (two passes not yet shown)",
+    false,
+    "inferred",
+    true,
+  ],
+] as const)("multi-class race %s", (_name, withLapCompleted, source, stale) => {
+  const r = race(withLapCompleted, stale);
   const end = r.times.at(-1) ?? 0;
   const pos = (idx: number) => r.posAt(idx, end);
   const gt3 = report(r, "GT3");

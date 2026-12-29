@@ -8,6 +8,12 @@
  * of it in position order. The generator keeps that gap between 0.02 and
  * 0.45 laps, so the field still spans several laps end to end.
  *
+ * The third case sends `CarIdxPosition` as standings at the line, which
+ * lag passes made since. With lap times from 20 to 40 s, many fields start
+ * with cars shown behind cars they have passed, so inference puts them a
+ * lap down. Every check there starts once each car has crossed the line
+ * and `POSITION_SETTLE_S` has passed: by then every count has recovered.
+ *
  *   FC_SEED=7 FC_NUM_RUNS=200 pnpm --filter @pitcrew/core exec vitest run src/rivals.property.test.ts
  */
 
@@ -17,6 +23,7 @@ import {
   HISTORY_LAPS,
   initialRivalState,
   MARKERS_PER_LAP,
+  POSITION_SETTLE_S,
   rivalGapS,
   rivalRacePosition,
   stepRivals,
@@ -63,13 +70,15 @@ const raceArb = fc.record({
 
 describe("rival gaps property", () => {
   it.each([
-    ["with CarIdxLapCompleted", true],
-    ["without it, where inference is unambiguous", false],
+    ["with CarIdxLapCompleted", true, false],
+    ["without it, where inference is unambiguous", false, false],
+    ["without it, with CarIdxPosition updated only at the line", false, true],
   ])(
     "match the physics %s",
-    (_name, withLapCompleted) => {
+    async (_name, withLapCompleted, positionsAtLine) => {
       let lappedChecks = 0;
-      fc.assert(
+      let staleStarts = 0;
+      await fc.assert(
         fc.property(raceArb, (spec) => {
           let start = spec.leaderStart;
           // Non-contiguous, shuffled slots: order in the arrays is not
@@ -95,8 +104,18 @@ describe("rival gaps property", () => {
             hz: spec.hz,
             durationS: spec.durationS,
             withLapCompleted,
+            positionsAtLine,
             cars,
           });
+          // Checks start once every car has crossed the line and its
+          // position has had time to settle.
+          const checkFromS = positionsAtLine
+            ? Math.max(
+                ...cars.map((car) =>
+                  race.timeAt(car.carIdx, Math.floor(car.startPos) + 1),
+                ),
+              ) + POSITION_SETTLE_S
+            : 0;
           const firstMarker = new Map(
             cars.map((car) => [car.carIdx, markerOf(car.startPos) + 1]),
           );
@@ -106,10 +125,25 @@ describe("rival gaps property", () => {
             state = stepRivals(state, f, {
               playerCarIdx: cars[0]?.carIdx ?? 0,
             });
-            if (i % 7 !== 0 && i !== race.frames.length - 1) {
+            const t = f.SessionTime;
+            if (i === 0 && positionsAtLine) {
+              const wrong = cars.some(
+                (car) =>
+                  Math.abs(
+                    (rivalRacePosition(state, car.carIdx) ?? 0) -
+                      (rivalRacePosition(state, cars[0]?.carIdx ?? 0) ?? 0) -
+                      (race.posAt(car.carIdx, t) -
+                        race.posAt(cars[0]?.carIdx ?? 0, t)),
+                  ) > 0.5,
+              );
+              staleStarts += wrong ? 1 : 0;
+            }
+            if (
+              t < checkFromS ||
+              (i % 7 !== 0 && i !== race.frames.length - 1)
+            ) {
               return;
             }
-            const t = f.SessionTime;
             for (const a of cars) {
               for (const b of cars) {
                 const xa = race.posAt(a.carIdx, t);
@@ -156,6 +190,10 @@ describe("rival gaps property", () => {
         params,
       );
       expect(lappedChecks).toBeGreaterThan(0);
+      if (positionsAtLine) {
+        // Stale positions did put some car a lap off at first sight.
+        expect(staleStarts).toBeGreaterThan(0);
+      }
     },
     timeoutMs,
   );

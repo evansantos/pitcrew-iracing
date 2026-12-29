@@ -17,7 +17,9 @@
  * (laps completed + distance) shared by every car. The anchor comes from
  * `CarIdxLapCompleted` when the frame has it (source "sdk"), or else from
  * overall position order the first time the car is classified (source
- * "inferred"; see `anchorInferred`).
+ * "inferred"; see `anchorInferred`). Inferred anchors are solved again as
+ * cars cross the line, when their `CarIdxPosition` is fresh (see
+ * `observeWraps` and `solveAnchors`).
  *
  * Gaps. Every car records the session time at which it crossed each of
  * `MARKERS_PER_LAP` distance markers, keyed by absolute race distance
@@ -50,6 +52,11 @@ export const MIN_DEGRADATION_SPREAD = 2;
 export const DEFAULT_MANEUVER_MARGIN_S = 0.5;
 /** Default longest window searched for the smallest viable k. */
 export const DEFAULT_MANEUVER_MAX_LAPS = 5;
+/**
+ * Seconds `CarIdxPosition` may take to settle after a line crossing. A
+ * crossing's positions are read this long after it (`observeWraps`).
+ */
+export const POSITION_SETTLE_S = 1;
 
 const LAP_RECORDS = 12;
 const PIT_LOSS_SAMPLES = 5;
@@ -106,6 +113,14 @@ interface LapRecord {
   readonly stintLap: number | null;
 }
 
+interface WrapSnapshot {
+  readonly timeS: number;
+  /** Local race position (local laps + distance) of every car, by CarIdx. */
+  readonly local: readonly (number | null)[];
+  /** The same on the frame before, so the crossing instant is bracketed. */
+  readonly before: readonly (number | null)[];
+}
+
 interface CarTrack {
   readonly localLaps: number;
   /** Last lap distance. Null after an empty-slot sample. */
@@ -134,6 +149,19 @@ interface CarTrack {
   /** First seen on the grid or at lap 0: the stint starts at race start. */
   readonly pendingRaceStart: boolean;
   readonly gapTrend: readonly number[];
+  /**
+   * Local positions of every car on the frame this car last crossed the
+   * line, until it is read `POSITION_SETTLE_S` later (`observeWraps`).
+   */
+  readonly wrap: WrapSnapshot | null;
+  /**
+   * By CarIdx j: the largest `anchor - anchor_j` seen to be possible while
+   * this car was shown behind car j just after a line crossing. Holds as
+   * long as both cars' local lap counts do.
+   */
+  readonly hard: readonly (number | null)[];
+  /** The same bound from the first-sight inference, which may be stale. */
+  readonly soft: readonly (number | null)[];
 }
 
 export interface RivalState {
@@ -200,6 +228,10 @@ interface Draft {
   completed: { localLap: number; timeS: number; green: boolean }[];
   pitEntryLocal: number | null;
   pitExitLocal: number | null;
+  /** Crossed the line forward this frame. */
+  wrapped: boolean;
+  /** Local laps started over: bounds and snapshots naming this car go. */
+  reset: boolean;
 }
 
 function freshCar(time: number, pendingRaceStart: boolean): CarTrack {
@@ -225,6 +257,9 @@ function freshCar(time: number, pendingRaceStart: boolean): CarTrack {
     stintStartAbs: null,
     pendingRaceStart,
     gapTrend: [],
+    wrap: null,
+    hard: [],
+    soft: [],
   };
 }
 
@@ -249,8 +284,11 @@ function advanceCar(
     completed: [],
     pitEntryLocal: null,
     pitExitLocal: null,
+    wrapped: false,
+    reset: false,
   };
   if (prev.dist === null) {
+    draft.reset = true;
     // First sample, or back from an empty slot: no crossing can be timed.
     // Local laps start over, so earlier markers and the anchor no longer
     // match; pit stats, laps and the stint carry on.
@@ -265,6 +303,9 @@ function advanceCar(
       lapStartS: null,
       lapGreen: false,
       pitEntry: null,
+      wrap: null,
+      hard: [],
+      soft: [],
       onPit: prev.onPit === null ? onPit : prev.onPit,
     };
     if (prev.onPit === null) {
@@ -339,6 +380,7 @@ function advanceCar(
     lapStartS,
     lapGreen,
   };
+  draft.wrapped = localLaps > car.localLaps;
 
   if (car.onPit === false && onPit) {
     draft.pitEntryLocal = p1;
@@ -387,9 +429,12 @@ function advanceCar(
  * all, the first car is put on lap 0.
  *
  * This is exact only when consecutive cars in position order are less than
- * a lap apart. A car two laps behind the car directly ahead of it in
- * position order is read as one lap down. That is why every rival carries
- * its `lapCountSource`.
+ * a lap apart, and when `CarIdxPosition` is current. A car two laps behind
+ * the car directly ahead of it in position order is read as one lap down.
+ * iRacing may move `CarIdxPosition` only at the line, so a car that passed
+ * another mid-lap can be read a lap down too; `solveAnchors` corrects that
+ * once fresh positions say otherwise. That is why every rival carries its
+ * `lapCountSource`. The placement is kept as a soft bound for that solve.
  */
 function anchorInferred(cars: (CarTrack | null)[]): void {
   const pending = cars
@@ -403,38 +448,390 @@ function anchorInferred(cars: (CarTrack | null)[]): void {
     .sort((a, b) => a.car.position - b.car.position);
   for (const { car, idx } of pending) {
     const dist = car.dist ?? 0;
-    let ahead: { pos: number; abs: number } | null = null;
-    let behind: { pos: number; abs: number } | null = null;
-    for (const other of cars) {
-      if (other === null || !other.visible || other.position <= 0) {
+    let ahead: { pos: number; abs: number; idx: number } | null = null;
+    let behind: { pos: number; abs: number; idx: number } | null = null;
+    for (let j = 0; j < cars.length; j += 1) {
+      const other = cars[j];
+      if (other === null || other === undefined) {
         continue;
       }
       const abs = absPos(other);
-      if (abs === null) {
+      if (!other.visible || other.position <= 0 || abs === null) {
         continue;
       }
       if (
         other.position < car.position &&
         (ahead === null || other.position > ahead.pos)
       ) {
-        ahead = { pos: other.position, abs };
+        ahead = { pos: other.position, abs, idx: j };
       }
       if (
         other.position > car.position &&
         (behind === null || other.position < behind.pos)
       ) {
-        behind = { pos: other.position, abs };
+        behind = { pos: other.position, abs, idx: j };
       }
     }
     let laps = 0;
+    let from: number | null = null;
     if (ahead !== null) {
       // Largest lap count that keeps this car at or behind the car ahead.
       laps = Math.floor(ahead.abs - dist + EPS);
+      from = ahead.idx;
     } else if (behind !== null) {
       laps = Math.ceil(behind.abs - dist - EPS);
+      from = behind.idx;
     }
-    cars[idx] = { ...car, anchor: laps - car.localLaps, source: "inferred" };
+    const anchor = laps - car.localLaps;
+    let placed: CarTrack = { ...car, anchor, source: "inferred" };
+    const ref = from === null ? null : cars[from];
+    if (from !== null && ref?.anchor != null) {
+      if (ahead !== null) {
+        placed = withBound(placed, "soft", from, anchor - ref.anchor);
+      } else {
+        cars[from] = withBound(ref, "soft", idx, ref.anchor - anchor);
+      }
+    }
+    cars[idx] = placed;
   }
+}
+
+/** Sets `car[kind][j]` to `u`, or to the tighter of the two. */
+function withBound(
+  car: CarTrack,
+  kind: "hard" | "soft",
+  j: number,
+  u: number,
+): CarTrack {
+  const old = car[kind][j];
+  if (old !== null && old !== undefined && old <= u) {
+    return car;
+  }
+  const next = [...car[kind]];
+  while (next.length < j) {
+    next.push(null);
+  }
+  next[j] = u;
+  return { ...car, [kind]: next };
+}
+
+function localPos(car: CarTrack): number | null {
+  return car.dist === null ? null : car.localLaps + car.dist;
+}
+
+/**
+ * Moves a car's anchor by `shift` laps. Markers and the local lap count are
+ * the car's own and stay valid; everything keyed by absolute laps moves
+ * with the anchor. Gap-trend samples taken against the old anchor go.
+ */
+function shiftAnchor(car: CarTrack, shift: number): CarTrack {
+  return {
+    ...car,
+    anchor: (car.anchor ?? 0) + shift,
+    laps: car.laps.map((lap) => ({ ...lap, absLap: lap.absLap + shift })),
+    stintStartAbs:
+      car.stintStartAbs === null ? null : car.stintStartAbs + shift,
+    lastStopLap: car.lastStopLap === null ? null : car.lastStopLap + shift,
+    gapTrend: [],
+  };
+}
+
+/**
+ * Drops every bound and snapshot entry that names car `idx`: its local lap
+ * count started over or was corrected, so they no longer hold.
+ */
+function forgetCar(cars: (CarTrack | null)[], idx: number): void {
+  cars.forEach((car, j) => {
+    if (car === null) {
+      return;
+    }
+    if (j === idx) {
+      cars[j] = { ...car, hard: [], soft: [], wrap: null };
+      return;
+    }
+    const named = (list: readonly (number | null)[]) =>
+      list[idx] !== null && list[idx] !== undefined;
+    if (named(car.hard) || named(car.soft) || named(car.wrap?.local ?? [])) {
+      const drop = (list: readonly (number | null)[]) =>
+        list.map((value, k) => (k === idx ? null : value));
+      cars[j] = {
+        ...car,
+        hard: drop(car.hard),
+        soft: drop(car.soft),
+        wrap:
+          car.wrap === null
+            ? null
+            : {
+                ...car.wrap,
+                local: drop(car.wrap.local),
+                before: drop(car.wrap.before),
+              },
+      };
+    }
+  });
+}
+
+/**
+ * Snapshots local positions for cars that crossed the line this frame, on
+ * this frame and the one before. Cars that started their local count over
+ * this frame have no position before.
+ */
+function snapshotWraps(
+  cars: (CarTrack | null)[],
+  previous: readonly (CarTrack | null)[],
+  drafts: ReadonlyMap<number, Draft>,
+  time: number,
+): void {
+  let snapshot: WrapSnapshot | null = null;
+  for (const [idx, draft] of drafts) {
+    const car = cars[idx];
+    if (draft.wrapped && car !== null && car !== undefined) {
+      snapshot ??= {
+        timeS: time,
+        local: cars.map((other) =>
+          other === null || !other.visible ? null : localPos(other),
+        ),
+        before: cars.map((_, j) => {
+          const prev = previous[j];
+          return prev === null ||
+            prev === undefined ||
+            !prev.visible ||
+            drafts.get(j)?.reset === true
+            ? null
+            : localPos(prev);
+        }),
+      };
+      cars[idx] = { ...car, wrap: snapshot };
+    }
+  }
+}
+
+/**
+ * Turns line crossings into hard bounds. iRacing may update
+ * `CarIdxPosition` only at the line. Right after car X crosses, its
+ * position against every other car matches the race order at that moment
+ * (standings rank by laps completed, then by when), so `POSITION_SETTLE_S`
+ * later X's position against car Y says which of the two was ahead on the
+ * crossing. "Y behind X" means `anchorY + localY < anchorX + localX`, a
+ * bound on `anchorY - anchorX`; with the cars' own lap counts unchanged it
+ * holds for good. The crossing falls between two frames, so a pair whose
+ * local positions crossed a whole lap between the frame before it and the
+ * read may have swapped places; it is skipped. Returns whether any bound
+ * got tighter.
+ */
+function observeWraps(cars: (CarTrack | null)[], time: number): boolean {
+  let changed = false;
+  cars.forEach((_, x) => {
+    const car = cars[x];
+    if (
+      car === null ||
+      car === undefined ||
+      car.wrap === null ||
+      time - car.wrap.timeS < POSITION_SETTLE_S - EPS
+    ) {
+      return;
+    }
+    const snapshot = car.wrap;
+    cars[x] = { ...car, wrap: null };
+    const xThen = snapshot.local[x];
+    const xBefore = snapshot.before[x];
+    const xNow = localPos(car);
+    if (
+      xThen === null ||
+      xThen === undefined ||
+      xBefore === null ||
+      xBefore === undefined ||
+      xNow === null ||
+      !car.visible ||
+      car.position <= 0
+    ) {
+      return;
+    }
+    cars.forEach((_other, y) => {
+      const other = cars[y];
+      const yThen = snapshot.local[y];
+      const yBefore = snapshot.before[y];
+      if (
+        y === x ||
+        other === null ||
+        other === undefined ||
+        !other.visible ||
+        other.position <= 0 ||
+        other.position === car.position ||
+        yThen === null ||
+        yThen === undefined ||
+        yBefore === null ||
+        yBefore === undefined
+      ) {
+        return;
+      }
+      const yNow = localPos(other);
+      if (yNow === null) {
+        return;
+      }
+      const d = xNow - yNow;
+      const lap = Math.floor(d);
+      if (
+        Math.floor(xThen - yThen) !== lap ||
+        Math.floor(xBefore - yBefore) !== lap
+      ) {
+        return;
+      }
+      const ahead = other.position > car.position ? x : y;
+      const behind = ahead === x ? y : x;
+      const span = ahead === x ? d : -d;
+      // Largest whole number below `span`: anchorBehind - anchorAhead.
+      const u = Math.ceil(span - EPS) - 1;
+      const target = cars[behind];
+      if (target === null || target === undefined) {
+        return;
+      }
+      const next = withBound(target, "hard", ahead, u);
+      if (next !== target) {
+        cars[behind] = next;
+        changed = true;
+      }
+    });
+  });
+  return changed;
+}
+
+/**
+ * Solves the anchors of inferred cars from the bounds: the largest anchors
+ * that keep every `anchorY - anchorX <= u`, which is the smallest-deficit
+ * rule of `anchorInferred` applied to every bound at once. It is a
+ * shortest-path problem (Bellman-Ford over visible, classified cars). SDK
+ * anchors are fixed. Without any, the car shown P1, and any car no bound
+ * reaches from it, starts at its current anchor and the rest start
+ * unbounded; bounds then lower them. Only differences between cars are
+ * fixed by the bounds, so which car of a pair moves is arbitrary.
+ *
+ * Hard bounds come from fresh positions; soft ones from first sight, which
+ * may be stale. A cycle of bounds that cannot all hold drops the soft
+ * bounds on it; one with none drops every bound (a lap count is wrong
+ * somewhere) and moves nothing.
+ *
+ * Limits: positions give order, not lap counts, so a car more than a lap
+ * behind every car it has been seen behind is placed within a lap of
+ * them (two laps down read as one), as at first sight; and bounds assume
+ * positions settle within `POSITION_SETTLE_S` of a crossing. Returns the
+ * cars it moved.
+ */
+function solveAnchors(cars: (CarTrack | null)[]): number[] {
+  const nodes: number[] = [];
+  cars.forEach((car, idx) => {
+    if (car?.visible === true && car.position > 0 && car.anchor !== null) {
+      nodes.push(idx);
+    }
+  });
+  const carAt = (idx: number): CarTrack => cars[idx] as CarTrack;
+  if (!nodes.some((idx) => carAt(idx).source === "inferred")) {
+    return [];
+  }
+  const bound = (y: number, x: number): number | null => {
+    const car = carAt(y);
+    const hard = car.hard[x] ?? null;
+    const soft = car.soft[x] ?? null;
+    return hard === null ? soft : soft === null ? hard : Math.min(hard, soft);
+  };
+  for (let attempt = 0; attempt <= nodes.length; attempt += 1) {
+    const fixed = nodes.filter((idx) => carAt(idx).source === "sdk");
+    const sources = new Set(fixed);
+    if (sources.size === 0) {
+      const top = nodes.reduce((a, b) =>
+        carAt(b).position < carAt(a).position ? b : a,
+      );
+      sources.add(top);
+    }
+    const reached = new Set(sources);
+    const queue = [...sources];
+    while (queue.length > 0) {
+      const x = queue.shift() as number;
+      for (const y of nodes) {
+        if (!reached.has(y) && bound(y, x) !== null) {
+          reached.add(y);
+          queue.push(y);
+        }
+      }
+    }
+    const dist = new Map<number, number>();
+    const pred = new Map<number, number>();
+    for (const idx of nodes) {
+      dist.set(
+        idx,
+        sources.has(idx) || !reached.has(idx)
+          ? (carAt(idx).anchor ?? 0)
+          : Number.POSITIVE_INFINITY,
+      );
+    }
+    let last: number | null = null;
+    for (let round = 0; round <= nodes.length; round += 1) {
+      last = null;
+      for (const y of nodes) {
+        if (carAt(y).source === "sdk") {
+          continue;
+        }
+        for (const x of nodes) {
+          const u = bound(y, x);
+          const dx = dist.get(x) ?? Number.POSITIVE_INFINITY;
+          if (u === null || x === y || !Number.isFinite(dx)) {
+            continue;
+          }
+          if (dx + u < (dist.get(y) ?? Number.POSITIVE_INFINITY)) {
+            dist.set(y, dx + u);
+            pred.set(y, x);
+            last = y;
+          }
+        }
+      }
+      if (last === null) {
+        break;
+      }
+    }
+    if (last === null) {
+      const moved: number[] = [];
+      for (const idx of nodes) {
+        const car = carAt(idx);
+        const shift = (dist.get(idx) ?? 0) - (car.anchor ?? 0);
+        if (car.source === "inferred" && shift !== 0) {
+          cars[idx] = shiftAnchor(car, shift);
+          moved.push(idx);
+        }
+      }
+      return moved;
+    }
+    // A cycle that cannot hold. Walk back onto it, then drop its soft bounds.
+    let y = last;
+    for (let i = 0; i < nodes.length; i += 1) {
+      y = pred.get(y) ?? y;
+    }
+    let droppedSoft = false;
+    const start = y;
+    do {
+      const x = pred.get(y);
+      if (x === undefined) {
+        break;
+      }
+      const car = carAt(y);
+      const soft = car.soft[x] ?? null;
+      const hard = car.hard[x] ?? null;
+      if (soft !== null && (hard === null || soft < hard)) {
+        cars[y] = {
+          ...car,
+          soft: car.soft.map((value, k) => (k === x ? null : value)),
+        };
+        droppedSoft = true;
+      }
+      y = x;
+    } while (y !== start);
+    if (!droppedSoft) {
+      for (const idx of nodes) {
+        cars[idx] = { ...carAt(idx), hard: [], soft: [] };
+      }
+      return [];
+    }
+  }
+  return [];
 }
 
 function stintLapOf(
@@ -528,7 +925,9 @@ export function stepRivals(
       const anchor = laps - car.localLaps;
       if (car.anchor !== null && anchor !== car.anchor) {
         // The counter disagrees with the wraps counted here (a missed wrap,
-        // say). Markers keyed by the old anchor would be a lap off.
+        // say). Markers keyed by the old anchor would be a lap off, and so
+        // would bounds taken against the old local count.
+        draft.reset = true;
         car = {
           ...car,
           markers: EMPTY_MARKERS,
@@ -543,7 +942,25 @@ export function stepRivals(
     drafts.set(idx, draft);
   }
 
+  for (const [idx, draft] of drafts) {
+    if (draft.reset) {
+      forgetCar(cars, idx);
+    }
+  }
   anchorInferred(cars);
+  let reanchored: number[] = [];
+  if (cars.some((car) => car?.source === "inferred")) {
+    snapshotWraps(cars, base.cars, drafts, time);
+    reanchored = observeWraps(cars, time) ? solveAnchors(cars) : [];
+  }
+  if (reanchored.includes(context.playerCarIdx)) {
+    // Every gap-to-player sample was taken against the player's old anchor.
+    cars.forEach((car, idx) => {
+      if (car !== null && car.gapTrend.length > 0) {
+        cars[idx] = { ...car, gapTrend: [] };
+      }
+    });
+  }
 
   // Absolute bookkeeping now that anchors are known.
   for (const [idx, draft] of drafts) {

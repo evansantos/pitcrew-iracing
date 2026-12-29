@@ -39,6 +39,12 @@ export interface GenCar {
   /** Where the tyres at the start went on. Defaults to 0 (race start). */
   stintStartAbs?: number;
   pits?: GenPit[];
+  /**
+   * With `positionsAtLine`: when the car crossed the line before the first
+   * frame. Defaults to that crossing at the car's own pace. A value later
+   * than another car's, on the same lap, says this car passed it mid-lap.
+   */
+  priorCrossingS?: number;
 }
 
 export interface GenSpec {
@@ -49,6 +55,13 @@ export interface GenSpec {
   sessionNum?: number;
   /** Send `CarIdxLapCompleted`. */
   withLapCompleted: boolean;
+  /**
+   * `CarIdxPosition` as standings at the line: by laps completed, then by
+   * when each car completed its last lap. It changes only when a car
+   * crosses the line, so a pass mid-lap shows only once the passing car
+   * crosses. Default: by race position on every frame.
+   */
+  positionsAtLine?: boolean;
 }
 
 interface Trajectory {
@@ -57,6 +70,8 @@ interface Trajectory {
   ts: number[];
   /** Pit-lane intervals in session time, [entry, exit). */
   pitTimes: { inS: number; outS: number; inAbs: number; outAbs: number }[];
+  /** When the car crossed the line before the first frame. */
+  priorCrossingS: number;
 }
 
 export interface GeneratedRivalRace {
@@ -86,6 +101,10 @@ function build(car: GenCar, spec: GenSpec): Trajectory {
   const pits = [...(car.pits ?? [])].sort((a, b) => a.entryAbs - b.entryAbs);
   const xs = [car.startPos];
   const ts = [t0];
+  const startLap = Math.floor(car.startPos + EPS);
+  const priorCrossingS =
+    car.priorCrossingS ??
+    t0 - (car.startPos - startLap) * lapTime(startLap + 1);
   const pitTimes: Trajectory["pitTimes"] = [];
   let x = car.startPos;
   let t = t0;
@@ -118,7 +137,7 @@ function build(car: GenCar, spec: GenSpec): Trajectory {
     xs.push(x);
     ts.push(t);
   }
-  return { car, xs, ts, pitTimes };
+  return { car, xs, ts, pitTimes, priorCrossingS };
 }
 
 function interpolate(
@@ -196,10 +215,29 @@ export function generateRivalRace(spec: GenSpec): GeneratedRivalRace {
       }
       order.push({ idx: car.carIdx, x });
     }
-    order.sort((a, b) => b.x - a.x || a.idx - b.idx);
-    order.forEach((entry, rank) => {
-      position[entry.idx] = rank + 1;
-    });
+    if (spec.positionsAtLine === true) {
+      // Standings at the line: laps completed, then who completed it first.
+      const atLine = order.map(({ idx, x }) => {
+        const trajectory = get(idx);
+        const laps = Math.floor(x);
+        const crossedS =
+          laps > Math.floor(trajectory.car.startPos)
+            ? timeAt(idx, laps)
+            : trajectory.priorCrossingS;
+        return { idx, laps, crossedS };
+      });
+      atLine.sort(
+        (a, b) => b.laps - a.laps || a.crossedS - b.crossedS || a.idx - b.idx,
+      );
+      atLine.forEach((entry, rank) => {
+        position[entry.idx] = rank + 1;
+      });
+    } else {
+      order.sort((a, b) => b.x - a.x || a.idx - b.idx);
+      order.forEach((entry, rank) => {
+        position[entry.idx] = rank + 1;
+      });
+    }
     frames.push({
       SessionTime: t,
       SessionNum: spec.sessionNum ?? 2,

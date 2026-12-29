@@ -315,6 +315,124 @@ describe("lap counting", () => {
     expect(ok(rivalReport(sdk, context)).rivals[0]?.lapsBehindPlayer).toBe(2);
   });
 
+  it("re-anchors an inferred lap count once CarIdxPosition, fresh at the line, contradicts it", () => {
+    // 100 s laps for both. Car 1 passed car 0 mid-lap before the first
+    // frame: it is at 0.60, car 0 at 0.50, but CarIdxPosition only moves
+    // at the line and still shows car 0 P1 (car 0 crossed at 50 s, car 1
+    // at 55 s). Inference then puts car 1 a lap down: -0.40 vs 0.50.
+    // Car 1 crosses the line at 140 s and goes P1. A second later that
+    // fresh position is read: car 0 was behind car 1 at the crossing, so
+    // car 0's count can be at most car 1's. The first-sight placement (car
+    // 1 a lap down) cannot hold with that and is dropped; car 0 moves down
+    // a lap (only the difference is fixed). Truth: car 1 leads by 0.1 lap,
+    // 10 s.
+    const race = generateRivalRace({
+      hz: 4,
+      durationS: 350,
+      withLapCompleted: false,
+      positionsAtLine: true,
+      cars: [
+        {
+          carIdx: 0,
+          carNumber: "1",
+          carClass: "GT3",
+          startPos: 0.5,
+          baseLapS: 100,
+        },
+        {
+          carIdx: 1,
+          carNumber: "12",
+          carClass: "GT3",
+          startPos: 0.6,
+          baseLapS: 100,
+          priorCrossingS: 55,
+        },
+      ],
+    });
+    expect(race.frames[0]?.CarIdxPosition).toEqual([1, 2]);
+    const context: RivalContext = {
+      playerCarIdx: 0,
+      playerClass: "GT3",
+      cars: race.info,
+    };
+    let state = initialRivalState();
+    const lead = (s: RivalState) =>
+      (rivalRacePosition(s, 1) ?? Number.NaN) -
+      (rivalRacePosition(s, 0) ?? Number.NaN);
+    for (const f of race.frames) {
+      state = stepRivals(state, f, context);
+      if (f.SessionTime === 100) {
+        expect(lead(state)).toBeCloseTo(-0.9, 9);
+      }
+      if (f.SessionTime === 140.5) {
+        // Crossed, positions fresh, but not yet a second of contradiction.
+        expect(f.CarIdxPosition).toEqual([2, 1]);
+        expect(lead(state)).toBeCloseTo(-0.9, 9);
+      }
+      if (f.SessionTime === 141) {
+        expect(lead(state)).toBeCloseTo(0.1, 9);
+      }
+    }
+    expect(lead(state)).toBeCloseTo(0.1, 9);
+    const end = race.times.at(-1) ?? 0;
+    expect(rivalGapS(state, 0, 1)).toBeCloseTo(truthGapS(race, 0, 1, end), 6);
+    expect(rivalGapS(state, 0, 1)).toBeCloseTo(10, 6);
+    const report = ok(rivalReport(state, context));
+    expect(report.rivals[0]).toMatchObject({
+      carIdx: 1,
+      classPosition: 1,
+      lapCountSource: "inferred",
+      gapToPlayerS: expect.closeTo(10, 6),
+    });
+    expect(report.player?.intervalToCarAheadS).toBeCloseTo(10, 6);
+  });
+
+  it("does not re-anchor on a pass the positions show only at the line", () => {
+    // Car 1 is faster (95 s vs 100 s) and passes car 0 mid-lap. Positions
+    // lag until car 1 crosses the line, but both counts were right all
+    // along, so nothing moves.
+    const race = generateRivalRace({
+      hz: 4,
+      durationS: 400,
+      withLapCompleted: false,
+      positionsAtLine: true,
+      cars: [
+        {
+          carIdx: 0,
+          carNumber: "1",
+          carClass: "GT3",
+          startPos: 0.5,
+          baseLapS: 100,
+        },
+        {
+          carIdx: 1,
+          carNumber: "12",
+          carClass: "GT3",
+          startPos: 0.4,
+          baseLapS: 95,
+        },
+      ],
+    });
+    let state = initialRivalState();
+    let contradicted = 0;
+    for (const f of race.frames) {
+      state = stepRivals(state, f, { playerCarIdx: 0 });
+      const t = f.SessionTime;
+      const truth = race.posAt(1, t) - race.posAt(0, t);
+      const p0 = f.CarIdxPosition[0] ?? 0;
+      const p1 = f.CarIdxPosition[1] ?? 0;
+      if (truth > 0 !== p1 < p0) {
+        contradicted += 1;
+      }
+      expect(
+        (rivalRacePosition(state, 1) ?? Number.NaN) -
+          (rivalRacePosition(state, 0) ?? Number.NaN),
+      ).toBeCloseTo(truth, 9);
+    }
+    // The positions did lag the pass for a while.
+    expect(contradicted).toBeGreaterThan(8);
+  });
+
   it("takes a counter that lags the distance wrap by a frame", () => {
     const state = run([
       frame(0, [[0.98, 1]], { CarIdxLapCompleted: [5] }),
