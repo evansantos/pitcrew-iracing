@@ -48,20 +48,24 @@ const carIdx = z.number().int().nonnegative();
 const position = z.number().int().positive();
 
 const pitStatusSchema = z.strictObject({
-  stops: count.describe("Pit-lane entries seen this session."),
+  stops: count.describe(
+    "Pit-lane entries seen this session, including one first seen after a gap in the data. A stop wholly inside a gap is not seen.",
+  ),
   lastStopLap: z
     .number()
     .int()
     .nullable()
     .describe(
-      "Lap in progress at the last pit entry, 1-based. Counted from the first lap seen when lapCountSource is inferred.",
+      "Lap in progress at the last pit entry, 1-based. Counted from the first lap seen when lapCountSource is inferred. Null when the car may have crossed the line unseen before the entry.",
     ),
   inPitLane: z.boolean(),
   lastPitLaneTimeS: z
     .number()
     .positive()
     .nullable()
-    .describe("Seconds from pit-road entry to exit on the last stop seen."),
+    .describe(
+      "Seconds from pit-road entry to exit on the last stop seen. Null when its entry or exit fell in a gap in the data.",
+    ),
   stintLaps: count
     .nullable()
     .describe(
@@ -84,11 +88,15 @@ const standingShape = {
   gapToClassLeaderS: z
     .number()
     .nullable()
-    .describe("Timing-loop gap, laps included. 0 for the class leader."),
+    .describe(
+      "Timing-loop gap, laps included. 0 for the class leader. Read only at a marker both cars crossed between frames at most 2 s apart: null across a gap in the data until they have.",
+    ),
   intervalToCarAheadS: z
     .number()
     .nullable()
-    .describe("Gap to the car directly ahead in class. Null for the leader."),
+    .describe(
+      "Gap to the car directly ahead in class, read like gapToClassLeaderS. Null for the leader.",
+    ),
   lapsToClassLeader: count.nullable(),
   recentPaceS: z
     .number()
@@ -110,7 +118,7 @@ const rivalSchema = withDriverConsent({
     .number()
     .nullable()
     .describe(
-      "Positive when the rival is ahead of the player, negative behind.",
+      "Timing-loop gap, read like gapToClassLeaderS. Positive when the rival is ahead of the player, negative behind.",
     ),
   lapsAheadOfPlayer: count.nullable(),
   lapsBehindPlayer: count.nullable(),

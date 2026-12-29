@@ -28,6 +28,13 @@
  * marker, like a timing loop. Because the key includes laps, a car two or
  * more laps down gets its true time gap (laps included), as long as A still
  * holds that marker in its bounded history (`HISTORY_LAPS`).
+ *
+ * Holes. Markers crossed between two samples more than `MAX_SAMPLE_GAP_S`
+ * apart get no time: the car could have crossed them at almost any moment
+ * of the hole. A gap is only read at a marker both cars crossed on samples
+ * (see `rivalGapS`), so across a hole it is null until both have. A pit-road
+ * entry or exit inside a hole still counts, but its stop gets no pit-lane
+ * time and no pit-loss sample (see `advanceCar`).
  */
 
 import { CAUTION_FLAGS, median, SESSION_STATE } from "./lap-tracker.js";
@@ -38,7 +45,11 @@ export const MARKERS_PER_LAP = 100;
 export const HISTORY_LAPS = 5;
 /** A lap-distance drop larger than this is a line crossing. */
 export const WRAP_DROP = 0.5;
-/** A frame gap above this many seconds keeps the lap out of green laps. */
+/**
+ * A frame gap above this many seconds is a hole: the lap stays out of green
+ * laps, markers crossed in it get no time, and a pit-road edge in it is not
+ * timed.
+ */
 export const MAX_SAMPLE_GAP_S = 2;
 /** Green laps in the recent-pace median. */
 export const RECENT_PACE_LAPS = 3;
@@ -107,7 +118,8 @@ export interface RivalContext {
 interface Markers {
   /** Local marker index of `times[0]`. */
   readonly base: number;
-  readonly times: readonly number[];
+  /** Crossing times. Null for a marker crossed inside a hole. */
+  readonly times: readonly (number | null)[];
 }
 
 interface LapRecord {
@@ -132,6 +144,19 @@ interface WrapSnapshot {
   readonly before: readonly (number | null)[];
 }
 
+/** A pit-road entry or exit, as seen on the first frame that shows it. */
+interface PitEdge {
+  readonly timeS: number;
+  readonly local: number;
+  /**
+   * False when the edge (or, for an exit, the time it took to be confirmed)
+   * fell in a hole or while the car was not seen: its time is unknown.
+   */
+  readonly timed: boolean;
+  /** False when the lap it happened on is unknown. */
+  readonly lapKnown: boolean;
+}
+
 interface CarTrack {
   readonly localLaps: number;
   /** Last lap distance. Null after an empty-slot sample. */
@@ -149,9 +174,9 @@ interface CarTrack {
   readonly lapGreen: boolean;
   readonly laps: readonly LapRecord[];
   readonly onPit: boolean | null;
-  readonly pitEntry: { readonly timeS: number; readonly local: number } | null;
+  readonly pitEntry: PitEdge | null;
   /** A pit-road exit not yet past `PIT_EXIT_DEBOUNCE_S`. */
-  readonly pitExit: { readonly timeS: number; readonly local: number } | null;
+  readonly pitExit: PitEdge | null;
   readonly stops: number;
   readonly lastStopLap: number | null;
   readonly lastPitLaneS: number | null;
@@ -243,7 +268,9 @@ function sdkLaps(sdk: number, dist: number, predicted: number | null): number {
 interface Draft {
   car: CarTrack;
   completed: { localLap: number; timeS: number; green: boolean }[];
-  pitEntryLocal: number | null;
+  /** A pit entry this frame: its local position and whether its lap is known. */
+  pitEntry: { local: number; lapKnown: boolean } | null;
+  /** A pit exit confirmed this frame, when its lap is known. */
   pitExitLocal: number | null;
   /** Crossed the line forward this frame. */
   wrapped: boolean;
@@ -288,7 +315,9 @@ function recentPace(laps: readonly LapRecord[]): number | null {
 
 /**
  * Closes the stop of a confirmed pit-road exit: pit-lane time, a pit-loss
- * sample and a new stint. Returns the exit's local position too.
+ * sample and a new stint. Returns the exit's local position too, or null
+ * when the lap it happened on is unknown. The pit-lane time and the sample
+ * need both edges timed; otherwise the stop's pit-lane time is null.
  */
 function finishStop(car: CarTrack): {
   car: CarTrack;
@@ -298,10 +327,12 @@ function finishStop(car: CarTrack): {
   if (exit === null) {
     return { car, exitLocal: null };
   }
-  let { pitLossSamples, lastPitLaneS } = car;
-  if (car.pitEntry !== null && exit.timeS > car.pitEntry.timeS) {
-    lastPitLaneS = exit.timeS - car.pitEntry.timeS;
-    const span = exit.local - car.pitEntry.local;
+  const entry = car.pitEntry;
+  let { pitLossSamples } = car;
+  let lastPitLaneS: number | null = null;
+  if (entry?.timed === true && exit.timed && exit.timeS > entry.timeS) {
+    lastPitLaneS = exit.timeS - entry.timeS;
+    const span = exit.local - entry.local;
     const pace = recentPace(car.laps);
     if (pace !== null && span > 0) {
       pitLossSamples = [...pitLossSamples, lastPitLaneS - pace * span].slice(
@@ -320,13 +351,36 @@ function finishStop(car: CarTrack): {
       stintStartAbs: null,
       pendingRaceStart: false,
     },
-    exitLocal: exit.local,
+    exitLocal: exit.lapKnown ? exit.local : null,
   };
+}
+
+function untimed(edge: PitEdge | null): PitEdge | null {
+  return edge === null ? null : { ...edge, timed: false };
+}
+
+function sameLap(a: number, b: number): boolean {
+  return Math.floor(a + EPS) === Math.floor(b + EPS);
 }
 
 /**
  * Moves one car from its last sample to this one: line crossings, marker
  * crossings with interpolated times, completed laps and pit-road edges.
+ *
+ * A hole is a gap of more than `MAX_SAMPLE_GAP_S` since the car's last
+ * sample. A car seen on the frame before has its last sample there, so a
+ * gap between frames is a hole for every such car (a car not seen there
+ * starts over, as below). Markers crossed in a hole get no time.
+ *
+ * A pit-road edge first seen after a hole, or on the first sample back from
+ * an empty slot, is counted but not timed, and its lap is unknown if the car
+ * may have crossed the line meanwhile. So is an exit whose
+ * `PIT_EXIT_DEBOUNCE_S` ran out unseen, since the car may have been back on
+ * pit road and left again later. An untimed stop has no pit-lane time and
+ * gives no pit-loss sample. A stop is counted at its pit-road entry: an
+ * entry in a hole counts, and a car on pit road on both sides of a hole is
+ * one stop. A stop wholly inside a hole (off pit road on both sides) is not
+ * seen and not counted.
  */
 function advanceCar(
   prev: CarTrack,
@@ -338,7 +392,7 @@ function advanceCar(
   const draft: Draft = {
     car: prev,
     completed: [],
-    pitEntryLocal: null,
+    pitEntry: null,
     pitExitLocal: null,
     wrapped: false,
     reset: false,
@@ -348,10 +402,11 @@ function advanceCar(
     // First sample, or back from an empty slot: no crossing can be timed.
     // Local laps start over, so earlier markers and the anchor no longer
     // match; pit stats, laps and the stint carry on. A pending pit exit is
-    // taken as it stands; its position is in the old local laps, so the
-    // new stint's start is unknown.
+    // taken as it stands, untimed (the car was not seen while it would have
+    // been confirmed); its position is in the old local laps, so the new
+    // stint's start is unknown.
     draft.car = {
-      ...finishStop(prev).car,
+      ...finishStop({ ...prev, pitExit: untimed(prev.pitExit) }).car,
       localLaps: 0,
       dist,
       timeS: time,
@@ -378,12 +433,11 @@ function advanceCar(
   const p0 = car.localLaps + prevDist;
   const p1 = localLaps + dist;
   const dt = time - car.timeS;
-  const bad =
-    caution ||
-    onPit ||
-    car.onPit === true ||
-    dt > MAX_SAMPLE_GAP_S ||
-    prev.dist === null;
+  const hole = dt > MAX_SAMPLE_GAP_S;
+  // Not seen since the last sample: a pit-road edge now is not timed.
+  const unseen = hole || prev.dist === null;
+  const edgeLapKnown = prev.dist !== null && (!hole || sameLap(p0, p1));
+  const bad = caution || onPit || car.onPit === true || unseen;
 
   let times = car.markers.times;
   let base = car.markers.base;
@@ -397,10 +451,11 @@ function advanceCar(
     );
     const to = markerIndex(p1);
     if (to >= from) {
-      const added: number[] = [];
+      const added: (number | null)[] = [];
       for (let k = from; k <= to; k += 1) {
         const tk = car.timeS + ((k / MARKERS_PER_LAP - p0) / (p1 - p0)) * dt;
-        added.push(tk);
+        // Inside a hole the crossing could be anywhere in it: no time.
+        added.push(hole ? null : tk);
         if (k % MARKERS_PER_LAP === 0) {
           const localLap = k / MARKERS_PER_LAP;
           if (lapStartS !== null && tk > lapStartS) {
@@ -445,18 +500,46 @@ function advanceCar(
       // Back on pit road before the exit was confirmed: the same stop.
       next = { ...next, onPit: true, pitExit: null };
     } else {
-      draft.pitEntryLocal = p1;
+      draft.pitEntry = { local: p1, lapKnown: edgeLapKnown };
       next = {
         ...next,
         onPit: true,
-        pitEntry: { timeS: time, local: p1 },
+        pitEntry: {
+          timeS: time,
+          local: p1,
+          timed: !unseen,
+          lapKnown: edgeLapKnown,
+        },
         stops: next.stops + 1,
       };
     }
   } else if (car.onPit === true && !onPit) {
-    next = { ...next, onPit: false, pitExit: { timeS: time, local: p1 } };
+    next = {
+      ...next,
+      onPit: false,
+      pitExit: {
+        timeS: time,
+        local: p1,
+        timed: !unseen,
+        lapKnown: edgeLapKnown,
+      },
+    };
   } else {
     next = { ...next, onPit };
+    if (unseen && car.pitExit !== null) {
+      // Off pit road on both sides of the hole after an exit not yet
+      // confirmed: the car may have been back on pit road in the hole (the
+      // drop the debounce is for) and left later, past the line if it
+      // crossed it meanwhile.
+      next = {
+        ...next,
+        pitExit: {
+          ...car.pitExit,
+          timed: false,
+          lapKnown: car.pitExit.lapKnown && sameLap(car.pitExit.local, p1),
+        },
+      };
+    }
   }
   if (
     next.pitExit !== null &&
@@ -1045,11 +1128,13 @@ export function stepRivals(
       });
       car = { ...car, laps: [...car.laps, ...added].slice(-LAP_RECORDS) };
     }
-    if (draft.pitEntryLocal !== null) {
+    if (draft.pitEntry !== null) {
       car = {
         ...car,
         lastStopLap:
-          anchor === null ? null : Math.floor(anchor + draft.pitEntryLocal) + 1,
+          anchor === null || !draft.pitEntry.lapKnown
+            ? null
+            : Math.floor(anchor + draft.pitEntry.local) + 1,
       };
     }
     if (draft.pitExitLocal !== null) {
@@ -1120,6 +1205,13 @@ export function rivalRacePosition(
  * car two laps down gets about two lap times plus the rest. Null when
  * either car has no anchor or markers, when the car "ahead" has not passed
  * that marker, or when it no longer holds it (more than `HISTORY_LAPS`).
+ *
+ * Only crossings timed on samples count. When the car ahead crossed the
+ * marker in a hole, the gap is read at the latest earlier marker both cars
+ * timed, walking back only over markers the car behind timed: if the car
+ * behind crossed its latest marker in a hole, or meets one walking back,
+ * the gap is null, because anything older predates that hole and would be
+ * reported as current.
  */
 export function rivalGapS(
   state: RivalState,
@@ -1138,20 +1230,24 @@ export function rivalGapS(
   ) {
     return null;
   }
-  const local = lastMarker(behind.markers);
-  if (local === null) {
+  const last = lastMarker(behind.markers);
+  const aheadLast = lastMarker(ahead.markers);
+  // A marker local to the car behind, as a marker local to the car ahead.
+  const offset = (behind.anchor - ahead.anchor) * MARKERS_PER_LAP;
+  if (last === null || aheadLast === null || aheadLast < last + offset) {
     return null;
   }
-  const tBehind = markerTime(behind.markers, local);
-  const absK = local + behind.anchor * MARKERS_PER_LAP;
-  const tAhead = markerTime(
-    ahead.markers,
-    absK - ahead.anchor * MARKERS_PER_LAP,
-  );
-  if (tBehind === null || tAhead === null) {
-    return null;
+  for (let k = last; k >= behind.markers.base; k -= 1) {
+    const tBehind = markerTime(behind.markers, k);
+    if (tBehind === null || k + offset < ahead.markers.base) {
+      return null;
+    }
+    const tAhead = markerTime(ahead.markers, k + offset);
+    if (tAhead !== null) {
+      return tBehind - tAhead;
+    }
   }
-  return tBehind - tAhead;
+  return null;
 }
 
 /** Signed: positive when the rival is ahead of the player, negative behind. */

@@ -1099,3 +1099,309 @@ describe("report", () => {
     expect(rivalGapS(state, 0, 0)).toBeNull();
   });
 });
+
+describe("holes: more than MAX_SAMPLE_GAP_S between frames", () => {
+  const info = new Map<number, RivalCarInfo>([
+    [0, { carNumber: "12", carClass: "GT3" }],
+    [1, { carNumber: "3", carClass: "GT3" }],
+  ]);
+  const context: RivalContext = {
+    playerCarIdx: 1,
+    playerClass: "GT3",
+    cars: info,
+  };
+  // Car 0 (A) ahead of car 1 (B, the player), both on SDK lap 3.
+  const at = (t: number, a: number, b: number) =>
+    frame(
+      t,
+      [
+        [a, 1],
+        [b, 2],
+      ],
+      { CarIdxLapCompleted: [3, 3] },
+    );
+  const noGap = {
+    status: "insufficient_data",
+    reason: "no_gap",
+    targetCarIdx: 0,
+  };
+
+  it("reads no gap from crossings inside a hole (MCP's example)", () => {
+    // At 0 s A is at .20 and B at .10; the next frame is 10 s later, A at
+    // .40 and B at .30. Interpolated, B crossed .30 at 10 s and A at 5 s, a
+    // 5 s gap, but A could have crossed .30 at almost any time in the hole.
+    const state = run([at(0, 0.2, 0.1), at(10, 0.4, 0.3)], 1);
+    expect(rivalGapS(state, 1, 0)).toBeNull();
+    const report = ok(rivalReport(state, context));
+    expect(report.player).toMatchObject({
+      classPosition: 2,
+      intervalToCarAheadS: null,
+      gapToClassLeaderS: null,
+    });
+    expect(report.rivals[0]?.gapToPlayerS).toBeNull();
+    expect(report.undercut).toEqual(noGap);
+    expect(report.overcut).toEqual(noGap);
+  });
+
+  it("reads the gap again once both cars timed a marker after the hole", () => {
+    // Both cars lap in 100 s (0.01 lap/s), 10 s apart, sampled every 0.5 s
+    // up to 15 s (A at .25, B at .15). Then nothing for 10 s, in which A
+    // loses 5 s: at 25 s A is at .30 and B at .25. From there both carry on
+    // at 0.01 lap/s, 5 s apart.
+    //   A crossed .26 to .30 in the hole, B .16 to .25.
+    //   B crosses .26 at 26 s, but A's time there is unknown; walking back
+    //   reaches B's own unknown crossing of .25, so there is still no gap,
+    //   not the 10 s from before the hole.
+    //   B crosses .31 at 31 s; A crossed it at 26 s: 5 s.
+    const frames: RivalFrame[] = [];
+    for (let t = 0; t <= 15; t += 0.5) {
+      frames.push(at(t, 0.1 + 0.01 * t, 0.01 * t));
+    }
+    for (let t = 25; t <= 35; t += 0.5) {
+      frames.push(at(t, 0.3 + 0.01 * (t - 25), 0.25 + 0.01 * (t - 25)));
+    }
+    const seen = new Map<number, RivalReport>();
+    let state = initialRivalState();
+    for (const f of frames) {
+      state = stepRivals(state, f, context);
+      seen.set(f.SessionTime, rivalReport(state, context));
+    }
+    const player = (t: number) => ok(seen.get(t) as RivalReport).player;
+    // Before the hole: 10 s.
+    expect(player(14.5)?.intervalToCarAheadS).toBeCloseTo(10, 9);
+    for (const t of [25, 26.5, 30.5]) {
+      expect(player(t)?.intervalToCarAheadS).toBeNull();
+      expect(ok(seen.get(t) as RivalReport).undercut).toEqual(noGap);
+    }
+    for (const t of [31.5, 35]) {
+      expect(player(t)?.intervalToCarAheadS).toBeCloseTo(5, 9);
+      expect(player(t)?.gapToClassLeaderS).toBeCloseTo(5, 9);
+      expect(
+        ok(seen.get(t) as RivalReport).rivals[0]?.gapToPlayerS,
+      ).toBeCloseTo(5, 9);
+      // Past the gap check: what stops the call now is the missing model.
+      expect(ok(seen.get(t) as RivalReport).undercut).toMatchObject({
+        status: "insufficient_data",
+        reason: "no_degradation_model",
+      });
+    }
+  });
+
+  // Car 1 (91 s laps, one green lap first) makes one 30 s stop over 0.1 lap;
+  // the player, car 0, laps in 90 s. Crossing 4 of car 1 is at 195.55 s.
+  // Each case hides part of the stop. The stop counts, but its pit-lane
+  // time is unknown and it gives no pit-loss sample. Where the car may have
+  // crossed the line unseen, the lap of the edge is unknown too.
+  it.each<{
+    name: string;
+    entryAbs: number;
+    holes?: (pit: {
+      inS: number;
+      outS: number;
+    }) => { fromS: number; toS: number }[];
+    edit?: (f: RivalFrame, pit: { inS: number; outS: number }) => RivalFrame;
+    pit: Record<string, unknown>;
+  }>([
+    {
+      // Entry at 4.92 (279.25 s); the hole runs from 4.903 to 4.925.
+      name: "the pit entry is in a hole",
+      entryAbs: 4.92,
+      holes: (pit) => [{ fromS: pit.inS - 1.5, toS: pit.inS + 1.5 }],
+      pit: { stops: 1, lastStopLap: 5, lastPitLaneTimeS: null, stintLaps: 1 },
+    },
+    {
+      // Exit at 5.020 (309.25 s); the hole runs from 5.015 to 5.036.
+      name: "the pit exit is in a hole",
+      entryAbs: 4.92,
+      holes: (pit) => [{ fromS: pit.outS - 1.5, toS: pit.outS + 1.5 }],
+      pit: { stops: 1, lastStopLap: 5, lastPitLaneTimeS: null, stintLaps: 1 },
+    },
+    {
+      // CarIdxOnPitRoad drops for one frame mid-lane (4.970), and the next
+      // frame comes after the real exit (5.036): the exit could be anywhere
+      // in between, on either side of the line.
+      name: "a pit-road drop is followed by a hole over the exit",
+      entryAbs: 4.92,
+      holes: (pit) => [{ fromS: pit.inS + 15, toS: pit.outS + 1.5 }],
+      edit: (f, pit) =>
+        f.SessionTime === pit.inS + 15
+          ? { ...f, CarIdxOnPitRoad: [false, false] }
+          : f,
+      pit: {
+        stops: 1,
+        lastStopLap: 5,
+        lastPitLaneTimeS: null,
+        stintLaps: null,
+      },
+    },
+    {
+      // The slot is empty for 2 s over the entry: back on pit road unseen.
+      name: "the slot is empty over the pit entry",
+      entryAbs: 4.92,
+      edit: (f, pit) =>
+        f.SessionTime > pit.inS - 1 && f.SessionTime < pit.inS + 1
+          ? {
+              ...f,
+              CarIdxLapDistPct: [f.CarIdxLapDistPct[0] ?? 0, -1],
+              CarIdxPosition: [1, 0],
+              CarIdxLapCompleted: [f.CarIdxLapCompleted?.[0] ?? 0, -1],
+            }
+          : f,
+      pit: {
+        stops: 1,
+        lastStopLap: null,
+        lastPitLaneTimeS: null,
+        stintLaps: 1,
+      },
+    },
+    {
+      // The same drop, then the slot is empty until after the real exit:
+      // back from it off pit road, the exit was not seen confirmed.
+      name: "the slot empties after a pit-road drop, over the exit",
+      entryAbs: 4.92,
+      edit: (f, pit) =>
+        f.SessionTime === pit.inS + 15
+          ? { ...f, CarIdxOnPitRoad: [false, false] }
+          : f.SessionTime > pit.inS + 15 && f.SessionTime < pit.outS + 1.5
+            ? {
+                ...f,
+                CarIdxLapDistPct: [f.CarIdxLapDistPct[0] ?? 0, -1],
+                CarIdxPosition: [1, 0],
+                CarIdxOnPitRoad: [false, false],
+                CarIdxLapCompleted: [f.CarIdxLapCompleted?.[0] ?? 0, -1],
+              }
+            : f,
+      pit: {
+        stops: 1,
+        lastStopLap: 5,
+        lastPitLaneTimeS: null,
+        stintLaps: null,
+      },
+    },
+    {
+      // Exit at 4.990 (306.5 s); the hole runs from 4.986 to 5.012, over
+      // the line: the out lap could end at crossing 5 or 6.
+      name: "the pit exit is in a hole over the line",
+      entryAbs: 4.89,
+      holes: (pit) => [{ fromS: pit.outS - 1, toS: pit.outS + 2 }],
+      pit: {
+        stops: 1,
+        lastStopLap: 5,
+        lastPitLaneTimeS: null,
+        stintLaps: null,
+      },
+    },
+    {
+      // Entry at 4.994 (286 s); the hole runs from 4.972 to 5.001, over
+      // the line: the entry could be on lap 5 or 6.
+      name: "the pit entry is in a hole over the line",
+      entryAbs: 4.995,
+      holes: (pit) => [{ fromS: pit.inS - 2, toS: pit.inS + 2 }],
+      pit: {
+        stops: 1,
+        lastStopLap: null,
+        lastPitLaneTimeS: null,
+        stintLaps: 1,
+      },
+    },
+  ])("times no stop when $name", ({ entryAbs, holes, edit, pit }) => {
+    const spec = {
+      hz: 4,
+      durationS: 300,
+      withLapCompleted: true,
+      cars: [
+        {
+          carIdx: 0,
+          carNumber: "1",
+          carClass: "GT3",
+          startPos: 3.0,
+          baseLapS: 90,
+        },
+        {
+          carIdx: 1,
+          carNumber: "12",
+          carClass: "GT3",
+          startPos: 2.95,
+          baseLapS: 91,
+          pits: [{ entryAbs, laneTimeS: 30, laneSpan: 0.1 }],
+        },
+      ],
+    };
+    const full = generateRivalRace(spec);
+    const stop = full.pitTimes(1)[0];
+    if (stop === undefined) {
+      throw new Error("no stop");
+    }
+    const race = generateRivalRace({ ...spec, holes: holes?.(stop) ?? [] });
+    const frames = race.frames.map((f) => edit?.(f, stop) ?? f);
+    const context: RivalContext = {
+      playerCarIdx: 0,
+      playerClass: "GT3",
+      cars: race.info,
+    };
+    // Seen whole, the stop is timed: 30 s, and 30 - 0.1 * 91 = 20.9 s lost.
+    const whole = ok(rivalReport(run(full.frames, 0), context));
+    expect(whole.rivals[0]?.pit.lastPitLaneTimeS).toBeCloseTo(30, 9);
+    expect(whole.pitLoss?.valueS).toBeCloseTo(20.9, 6);
+    const report = ok(rivalReport(run(frames, 0), context));
+    expect(report.rivals[0]?.pit).toEqual({ inPitLane: false, ...pit });
+    expect(report.pitLoss).toBeNull();
+  });
+
+  it("does not report an earlier stop's pit-lane time for an untimed one", () => {
+    // Car 1 stops twice, 30 s each over 0.1 lap: at 4.92 (timed: 30 s, a
+    // 20.9 s sample) and at 6.92 (482.25 s), whose entry is in a hole. The
+    // last stop's pit-lane time is unknown, not the first stop's 30 s.
+    const spec = {
+      hz: 4,
+      durationS: 450,
+      withLapCompleted: true,
+      cars: [
+        {
+          carIdx: 0,
+          carNumber: "1",
+          carClass: "GT3",
+          startPos: 3.0,
+          baseLapS: 90,
+        },
+        {
+          carIdx: 1,
+          carNumber: "12",
+          carClass: "GT3",
+          startPos: 2.95,
+          baseLapS: 91,
+          pits: [
+            { entryAbs: 4.92, laneTimeS: 30, laneSpan: 0.1 },
+            { entryAbs: 6.92, laneTimeS: 30, laneSpan: 0.1 },
+          ],
+        },
+      ],
+    };
+    const second = generateRivalRace(spec).pitTimes(1)[1];
+    if (second === undefined) {
+      throw new Error("no second stop");
+    }
+    expect(second.inS).toBeCloseTo(482.25, 9);
+    const race = generateRivalRace({
+      ...spec,
+      holes: [{ fromS: second.inS - 1.5, toS: second.inS + 1.5 }],
+    });
+    const report = ok(
+      rivalReport(run(race.frames, 0), {
+        playerCarIdx: 0,
+        playerClass: "GT3",
+        cars: race.info,
+      }),
+    );
+    expect(report.rivals[0]?.pit).toMatchObject({
+      stops: 2,
+      lastStopLap: 7,
+      lastPitLaneTimeS: null,
+    });
+    expect(report.pitLoss).toEqual({
+      valueS: expect.closeTo(20.9, 6),
+      source: "observed",
+      stops: 1,
+    });
+  });
+});

@@ -14,6 +14,15 @@
  * lap down. Every check there starts once each car has crossed the line
  * and `POSITION_SETTLE_S` has passed: by then every count has recovered.
  *
+ * The fourth case drops every frame in one to three windows of 2.2 to 8 s
+ * (holes), at least 4 s apart: under half a lap even at 20 s laps, so a
+ * hole hides no line crossing from the wrap count. A marker crossed
+ * between two frames more than
+ * `MAX_SAMPLE_GAP_S` apart has no time, so the expected gap walks back
+ * from the latest marker of the car behind, over markers it timed, to the
+ * latest one the car ahead timed too; it is null if that walk meets a
+ * marker the car behind crossed in a hole.
+ *
  *   FC_SEED=7 FC_NUM_RUNS=200 pnpm --filter @pitcrew/core exec vitest run src/rivals.property.test.ts
  */
 
@@ -23,6 +32,7 @@ import {
   HISTORY_LAPS,
   initialRivalState,
   MARKERS_PER_LAP,
+  MAX_SAMPLE_GAP_S,
   POSITION_SETTLE_S,
   rivalGapS,
   rivalRacePosition,
@@ -30,8 +40,8 @@ import {
 } from "./rivals.js";
 import {
   type GenCar,
+  type GeneratedRivalRace,
   generateRivalRace,
-  truthGapS,
 } from "./rivals.race-gen.js";
 
 const CI_SEED = 19019;
@@ -54,6 +64,86 @@ const timeoutMs = Math.max(30_000, params.numRuns * 2_000);
 const EPS = 1e-9;
 const markerOf = (x: number) => Math.floor(x * MARKERS_PER_LAP + EPS);
 
+/** The holes in a race's frames: (last frame before, first frame after]. */
+function holesOf(times: readonly number[]): [number, number][] {
+  const holes: [number, number][] = [];
+  times.forEach((t, i) => {
+    const before = times[i - 1];
+    if (before !== undefined && t - before > MAX_SAMPLE_GAP_S) {
+      holes.push([before, t]);
+    }
+  });
+  return holes;
+}
+
+/**
+ * Whether car `idx` crossed marker `k` between frames a hole apart. "edge"
+ * when it crossed within a microsecond of a frame next to a hole, where
+ * rounding decides which side it falls on.
+ */
+function crossedInHole(
+  race: GeneratedRivalRace,
+  holes: readonly [number, number][],
+  idx: number,
+  k: number,
+): boolean | "edge" {
+  const t = race.timeAt(idx, k / MARKERS_PER_LAP);
+  for (const [from, to] of holes) {
+    if (Math.abs(t - from) < 1e-6 || Math.abs(t - to) < 1e-6) {
+      return "edge";
+    }
+    if (t > from && t <= to) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * The gap of `b` behind `a` at `t` from the physics. Null where the core
+ * must not have one, with the reason.
+ */
+function expectedGap(
+  race: GeneratedRivalRace,
+  holes: readonly [number, number][],
+  firstMarker: ReadonlyMap<number, number>,
+  b: number,
+  a: number,
+  t: number,
+): { gapS: number } | { gapS: null; hole: boolean } | "edge" {
+  const kb = markerOf(race.posAt(b, t));
+  const lastA = markerOf(race.posAt(a, t));
+  const fromA = Math.max(
+    firstMarker.get(a) ?? 0,
+    lastA - HISTORY_LAPS * MARKERS_PER_LAP + 1,
+  );
+  const fromB = Math.max(
+    firstMarker.get(b) ?? 0,
+    kb - HISTORY_LAPS * MARKERS_PER_LAP + 1,
+  );
+  if (kb > lastA) {
+    return { gapS: null, hole: false };
+  }
+  for (let k = kb; k >= fromB; k -= 1) {
+    const inHoleB = crossedInHole(race, holes, b, k);
+    if (inHoleB !== false) {
+      return inHoleB === "edge" ? "edge" : { gapS: null, hole: true };
+    }
+    if (k < fromA) {
+      return { gapS: null, hole: false };
+    }
+    const inHoleA = crossedInHole(race, holes, a, k);
+    if (inHoleA === "edge") {
+      return "edge";
+    }
+    if (!inHoleA) {
+      const x = k / MARKERS_PER_LAP;
+      return { gapS: race.timeAt(b, x) - race.timeAt(a, x) };
+    }
+  }
+  return { gapS: null, hole: false };
+}
+
 const raceArb = fc.record({
   hz: fc.constantFrom(4, 5),
   durationS: fc.integer({ min: 120, max: 200 }),
@@ -66,18 +156,34 @@ const raceArb = fc.record({
     { minLength: 10, maxLength: 14 },
   ),
   slotShuffle: fc.integer({ min: 0, max: 1000 }),
+  holes: fc.array(
+    fc.record({
+      /** Where hole i starts: 0.15 + 0.25 i + at, as a fraction of the race. */
+      at: fc.double({ min: 0, max: 0.15, noNaN: true }),
+      lengthS: fc.double({ min: 2.2, max: 8, noNaN: true }),
+    }),
+    { minLength: 1, maxLength: 3 },
+  ),
 });
 
 describe("rival gaps property", () => {
   it.each([
-    ["with CarIdxLapCompleted", true, false],
-    ["without it, where inference is unambiguous", false, false],
-    ["without it, with CarIdxPosition updated only at the line", false, true],
+    ["with CarIdxLapCompleted", true, false, false],
+    ["without it, where inference is unambiguous", false, false, false],
+    [
+      "without it, with CarIdxPosition updated only at the line",
+      false,
+      true,
+      false,
+    ],
+    ["with CarIdxLapCompleted, through holes in the data", true, false, true],
   ])(
     "match the physics %s",
-    async (_name, withLapCompleted, positionsAtLine) => {
+    async (_name, withLapCompleted, positionsAtLine, withHoles) => {
       let lappedChecks = 0;
       let staleStarts = 0;
+      let holeNulls = 0;
+      let afterHoleChecks = 0;
       await fc.assert(
         fc.property(raceArb, (spec) => {
           let start = spec.leaderStart;
@@ -100,13 +206,24 @@ describe("rival gaps property", () => {
               baseLapS: car.lapS,
             };
           });
+          const t0 = 100;
+          const holes = withHoles
+            ? spec.holes.map((hole, i) => {
+                const fromS = t0 + (0.15 + 0.25 * i + hole.at) * spec.durationS;
+                return { fromS, toS: fromS + hole.lengthS };
+              })
+            : [];
+          const firstHoleS = Math.min(...holes.map((hole) => hole.fromS));
           const race = generateRivalRace({
             hz: spec.hz,
             durationS: spec.durationS,
+            t0,
             withLapCompleted,
             positionsAtLine,
             cars,
+            holes,
           });
+          const frameHoles = holesOf(race.times);
           // Checks start once every car has crossed the line and its
           // position has had time to settle.
           const checkFromS = positionsAtLine
@@ -157,27 +274,27 @@ describe("rival gaps property", () => {
                 if (xa <= xb) {
                   continue;
                 }
-                const kb = markerOf(xb);
-                const lastA = markerOf(xa);
-                const fromA = Math.max(
-                  firstMarker.get(a.carIdx) ?? 0,
-                  lastA - HISTORY_LAPS * MARKERS_PER_LAP + 1,
+                const expected = expectedGap(
+                  race,
+                  frameHoles,
+                  firstMarker,
+                  b.carIdx,
+                  a.carIdx,
+                  t,
                 );
-                const available =
-                  kb >= (firstMarker.get(b.carIdx) ?? 0) &&
-                  kb >= fromA &&
-                  kb <= lastA;
                 const gap = rivalGapS(state, b.carIdx, a.carIdx);
-                if (!available) {
+                if (expected === "edge") {
+                  continue;
+                }
+                if (expected.gapS === null) {
                   expect(gap).toBeNull();
+                  holeNulls += expected.hole ? 1 : 0;
                   continue;
                 }
                 expect(gap).not.toBeNull();
-                expect(gap ?? 0).toBeCloseTo(
-                  truthGapS(race, b.carIdx, a.carIdx, t),
-                  6,
-                );
+                expect(gap ?? 0).toBeCloseTo(expected.gapS, 6);
                 checked += 1;
+                afterHoleChecks += t > firstHoleS ? 1 : 0;
                 if (xa - xb >= 2) {
                   lappedChecks += 1;
                 }
@@ -193,6 +310,11 @@ describe("rival gaps property", () => {
       if (positionsAtLine) {
         // Stale positions did put some car a lap off at first sight.
         expect(staleStarts).toBeGreaterThan(0);
+      }
+      if (withHoles) {
+        // Holes did hide gaps, and gaps came back after them.
+        expect(holeNulls).toBeGreaterThan(0);
+        expect(afterHoleChecks).toBeGreaterThan(0);
       }
     },
     timeoutMs,

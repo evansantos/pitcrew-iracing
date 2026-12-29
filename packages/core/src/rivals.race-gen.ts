@@ -66,6 +66,11 @@ export interface GenSpec {
    * crosses. Default: by race position on every frame.
    */
   positionsAtLine?: boolean;
+  /**
+   * Frames strictly inside each window are not sent: holes in the data.
+   * The physics (and so the truth) carries on through them.
+   */
+  holes?: { fromS: number; toS: number }[];
 }
 
 interface Trajectory {
@@ -201,6 +206,9 @@ export function generateRivalRace(spec: GenSpec): GeneratedRivalRace {
   const count = Math.floor(spec.durationS * spec.hz);
   for (let i = 0; i <= count; i += 1) {
     const t = frameTime(t0, spec.hz, i);
+    if ((spec.holes ?? []).some((hole) => t > hole.fromS && t < hole.toS)) {
+      continue;
+    }
     const dist = Array.from({ length: slots }, () => -1);
     const position = Array.from({ length: slots }, () => 0);
     const onPit = Array.from({ length: slots }, () => false);
