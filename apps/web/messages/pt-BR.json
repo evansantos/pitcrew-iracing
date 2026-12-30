@@ -147,6 +147,7 @@
     "interval": "Int",
     "lastLap": "Última",
     "bestLap": "Melhor",
+    "pace": "Ritmo",
     "pit": "Box",
     "inPit": "Box",
     "none": "—",
@@ -165,13 +166,20 @@
       "no_degradation_model": "Ainda não há voltas suficientes para modelar o desgaste.",
       "no_pace": "É preciso o ritmo recente dos dois carros.",
       "stint_unknown": "O início do stint atual não foi visto."
-    }
+    },
+    "lastUpdate": {
+      "second": "Última atualização há {count, plural, one {# segundo} other {# segundos}}.",
+      "minute": "Última atualização há {count, plural, one {# minuto} other {# minutos}}.",
+      "hour": "Última atualização há {count, plural, one {# hora} other {# horas}}."
+    },
+    "outOfDate": "As chamadas de box podem estar desatualizadas."
   },
   "trackMap": {
     "title": "Mapa da pista",
     "waiting": "Ainda não há posições na pista neste fluxo.",
     "you": "Você",
-    "others": "Adversários"
+    "others": "Adversários",
+    "schematic": "Oval esquemático, não o traçado real do circuito."
   },
   "glance": {
     "metaTitle": "Relance · PitCrew",

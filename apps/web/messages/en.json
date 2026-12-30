@@ -147,6 +147,7 @@
     "interval": "Int",
     "lastLap": "Last",
     "bestLap": "Best",
+    "pace": "Pace",
     "pit": "Pit",
     "inPit": "Pit",
     "none": "—",
@@ -165,13 +166,20 @@
       "no_degradation_model": "Not enough laps yet to model tyre drop-off.",
       "no_pace": "Need recent pace for both cars.",
       "stint_unknown": "The current stint start was not seen."
-    }
+    },
+    "lastUpdate": {
+      "second": "Last update {count, plural, one {# second} other {# seconds}} ago.",
+      "minute": "Last update {count, plural, one {# minute} other {# minutes}} ago.",
+      "hour": "Last update {count, plural, one {# hour} other {# hours}} ago."
+    },
+    "outOfDate": "The pit calls may be out of date."
   },
   "trackMap": {
     "title": "Track map",
     "waiting": "No track positions on this stream yet.",
     "you": "You",
-    "others": "Opponents"
+    "others": "Opponents",
+    "schematic": "Schematic oval, not the real circuit."
   },
   "glance": {
     "metaTitle": "Glance · PitCrew",

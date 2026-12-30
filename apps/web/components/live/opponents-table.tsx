@@ -13,6 +13,7 @@ import {
   pitLabel,
   rowsInClass,
 } from "@/lib/live/opponents";
+import { inWholeUnits, useOldPlanAge } from "@/lib/live/plan-age";
 import { useLive } from "@/lib/live/provider";
 import {
   selectBestLapSeconds,
@@ -20,6 +21,7 @@ import {
   selectPlayerCarNumber,
   selectPlayerOwnName,
   selectRivals,
+  selectStrategySentAt,
 } from "@/lib/live/selectors";
 import { cn } from "@/lib/utils";
 import { Panel } from "./panel";
@@ -32,8 +34,9 @@ type Maneuver = OkRivals["undercut"];
  * Class-filterable standings from the server's rivals block. Each row is
  * memoized on that car's fields so a gap change on one car does not rebuild
  * the rest of a 60-car table. Last and best lap for the player come from
- * the snapshot; rivals show pace from the server until those times exist
- * on the wire.
+ * the snapshot. Last and best stay unavailable for rivals until the wire
+ * carries those times. Pace is the median of recent green laps and has its
+ * own column.
  */
 export function OpponentsTable() {
   const t = useTranslations("opponents");
@@ -96,7 +99,8 @@ function OpponentsReady({ rivals }: { rivals: OkRivals }) {
     ],
   );
   const classes = classFilterOptions(rows);
-  const visible = rowsInClass(rows, carClass);
+  const selectedClass = classes.includes(carClass) ? carClass : "all";
+  const visible = rowsInClass(rows, selectedClass);
   const multiClass = classes.length > 2;
 
   return (
@@ -108,10 +112,10 @@ function OpponentsReady({ rivals }: { rivals: OkRivals }) {
             <button
               key={option}
               type="button"
-              aria-pressed={carClass === option}
+              aria-pressed={selectedClass === option}
               className={cn(
                 "rounded-lg border px-2.5 py-1 text-xs font-medium",
-                carClass === option
+                selectedClass === option
                   ? "border-primary bg-primary text-primary-foreground"
                   : "border-border bg-background",
               )}
@@ -146,6 +150,9 @@ function OpponentsReady({ rivals }: { rivals: OkRivals }) {
                 </th>
                 <th className="py-2 pr-2 text-right font-semibold">
                   {t("bestLap")}
+                </th>
+                <th className="py-2 pr-2 text-right font-semibold">
+                  {t("pace")}
                 </th>
                 <th className="py-2 text-right font-semibold">{t("pit")}</th>
               </tr>
@@ -212,13 +219,9 @@ const OpponentTableRow = memo(
   }) {
     const lap = (seconds: number | null) =>
       seconds === null ? noLap : formatLapTime(seconds, locale);
-    const last =
-      row.lastLapS !== null
-        ? lap(row.lastLapS)
-        : row.recentPaceS !== null
-          ? lap(row.recentPaceS)
-          : noLap;
-    const best = row.bestLapS !== null ? lap(row.bestLapS) : noLap;
+    const last = lap(row.lastLapS);
+    const best = lap(row.bestLapS);
+    const pace = lap(row.recentPaceS);
 
     return (
       <tr
@@ -247,6 +250,7 @@ const OpponentTableRow = memo(
         </td>
         <td className="py-1.5 pr-2 text-right font-mono text-xs">{last}</td>
         <td className="py-1.5 pr-2 text-right font-mono text-xs">{best}</td>
+        <td className="py-1.5 pr-2 text-right font-mono text-xs">{pace}</td>
         <td className="py-1.5 text-right text-xs">
           {pitLabel(row.pit, inPit)}
         </td>
@@ -271,10 +275,13 @@ function ManeuverNotes({
   overcut: Maneuver;
 }) {
   const t = useTranslations("opponents");
+  const oldAge = useOldPlanAge(useLive(selectStrategySentAt));
+  const dimmed = oldAge !== null;
   return (
     <div className="grid gap-3 border-t pt-3 sm:grid-cols-2">
-      <ManeuverCard kind="undercut" maneuver={undercut} />
-      <ManeuverCard kind="overcut" maneuver={overcut} />
+      <OldPlanNotice age={oldAge} />
+      <ManeuverCard kind="undercut" maneuver={undercut} dimmed={dimmed} />
+      <ManeuverCard kind="overcut" maneuver={overcut} dimmed={dimmed} />
       <p className="text-xs text-muted-foreground sm:col-span-2">
         {t("undercutPenalty")}
       </p>
@@ -285,12 +292,34 @@ function ManeuverNotes({
   );
 }
 
+function OldPlanNotice({ age }: { age: number | null }) {
+  const t = useTranslations("opponents");
+  const shown = age === null ? null : inWholeUnits(age);
+
+  return (
+    <p
+      className={
+        shown === null
+          ? "sr-only sm:col-span-2"
+          : "rounded-lg border px-4 py-2 text-sm font-medium sm:col-span-2"
+      }
+    >
+      {shown === null
+        ? null
+        : `${t(`lastUpdate.${shown.unit}`, { count: shown.count })} `}
+      <span aria-live="polite">{shown === null ? null : t("outOfDate")}</span>
+    </p>
+  );
+}
+
 function ManeuverCard({
   kind,
   maneuver,
+  dimmed,
 }: {
   kind: "undercut" | "overcut";
   maneuver: Maneuver;
+  dimmed: boolean;
 }) {
   const t = useTranslations("opponents");
   const locale = useLocale();
@@ -311,7 +340,7 @@ function ManeuverCard({
       <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
         {t(kind)}
       </p>
-      <p className="text-sm">
+      <p className={cn("text-sm", dimmed && "text-muted-foreground")}>
         {maneuver.viable ? t("viable") : t("notViable")}
         {" · "}
         {t("gain", { gain: formatGapSeconds(maneuver.gainS, locale) })}

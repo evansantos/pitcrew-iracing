@@ -23,9 +23,10 @@ const SIZE = 400;
 const START_ANGLE = -Math.PI / 2;
 
 /**
- * Live oval map. Cars sit on the circle by lap-distance percentage. The
- * canvas redraws from a ref when positions change; React does not set state
- * per frame, and the backing store is not resized on every draw.
+ * Live schematic oval. Cars sit on the circle by lap-distance percentage;
+ * this is not the real circuit geometry. The canvas redraws from a ref when
+ * positions change; React does not set state per frame, and the backing
+ * store is not resized on every draw.
  */
 export function TrackMap() {
   const t = useTranslations("trackMap");
@@ -70,6 +71,7 @@ export function TrackMap() {
           cars={cars}
           youLabel={t("you")}
           othersLabel={t("others")}
+          schematic={t("schematic")}
         />
       )}
     </Panel>
@@ -80,10 +82,12 @@ function TrackCanvas({
   cars,
   youLabel,
   othersLabel,
+  schematic,
 }: {
   cars: readonly MapCar[];
   youLabel: string;
   othersLabel: string;
+  schematic: string;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
@@ -116,6 +120,7 @@ function TrackCanvas({
       <p className="text-xs text-muted-foreground">
         {youLabel} · {othersLabel} · {cars.length} cars
       </p>
+      <p className="text-xs text-muted-foreground">{schematic}</p>
     </div>
   );
 }

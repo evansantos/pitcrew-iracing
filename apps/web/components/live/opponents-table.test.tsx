@@ -10,11 +10,12 @@ import {
 } from "@testing-library/react";
 import { NextIntlClientProvider } from "next-intl";
 import { Profiler } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LiveStoreProvider } from "@/lib/live/provider";
 import { createLiveStore, type LiveStore } from "@/lib/live/store";
 import { live, SESSION, snapshotWith } from "@/lib/live/test-fixtures";
 import en from "@/messages/en.json";
+import ptBR from "@/messages/pt-BR.json";
 import { OpponentsTable } from "./opponents-table";
 
 afterEach(() => {
@@ -102,10 +103,14 @@ function strategyWith(
   };
 }
 
-function setup() {
+function setup(locale: "en" | "pt-BR" = "en") {
   const store = createLiveStore(SESSION);
   render(
-    <NextIntlClientProvider locale="en" messages={en} timeZone="UTC">
+    <NextIntlClientProvider
+      locale={locale}
+      messages={locale === "en" ? en : ptBR}
+      timeZone="UTC"
+    >
       <LiveStoreProvider store={store}>
         <OpponentsTable />
       </LiveStoreProvider>
@@ -122,8 +127,27 @@ function feed(store: LiveStore, ...messages: StrategyMessage[]) {
   });
 }
 
-function table() {
-  return within(screen.getByRole("region", { name: "Opponents" }));
+function table(name = "Opponents") {
+  return within(screen.getByRole("region", { name }));
+}
+
+function cell(row: HTMLElement, header: string) {
+  const tableEl = row.closest("table");
+  if (tableEl === null) {
+    throw new Error("row is not in a table");
+  }
+  const headers = [...tableEl.querySelectorAll("th")].map(
+    (th) => th.textContent,
+  );
+  const index = headers.indexOf(header);
+  if (index < 0) {
+    throw new Error(`missing column ${header}`);
+  }
+  const value = row.querySelectorAll("td")[index]?.textContent;
+  if (value === undefined) {
+    throw new Error(`missing cell ${header}`);
+  }
+  return value;
 }
 
 describe("OpponentsTable", () => {
@@ -328,5 +352,215 @@ describe("OpponentsTable", () => {
         /Overcut: you stay out. The out-lap penalty is added to the car ahead's out lap/,
       ),
     ).toBeTruthy();
+  });
+
+  it.each([
+    [
+      "en",
+      "Opponents",
+      "Last",
+      "Best",
+      "Pace",
+      "1:32.400",
+      "1:31.100",
+      "1:31.000",
+      "1:30.000",
+    ],
+    [
+      "pt-BR",
+      "Adversários",
+      "Última",
+      "Melhor",
+      "Ritmo",
+      "1:32,400",
+      "1:31,100",
+      "1:31,000",
+      "1:30,000",
+    ],
+  ] as const)(
+    "keeps last lap separate from pace in %s",
+    (locale, region, lastHeader, bestHeader, paceHeader, last, best, rivalPace, playerPace) => {
+      const store = setup(locale);
+      act(() => {
+        store.dispatch({ type: "message", message: live("session.info", 0) });
+        store.dispatch({
+          type: "message",
+          message: snapshotWith(1, {
+            lastLapSeconds: 92.4,
+            bestLapSeconds: 91.1,
+          }),
+        });
+      });
+      feed(
+        store,
+        strategyWith(
+          2,
+          okRivals(
+            [
+              rival(1, {
+                carNumber: "12",
+                recentPaceS: 91,
+              }),
+            ],
+            {
+              player: standing(0, {
+                classPosition: 2,
+                overallPosition: 2,
+                recentPaceS: 90,
+              }),
+            },
+          ),
+        ),
+      );
+
+      const opponents = table(region);
+      const playerRow = opponents.getByText("PitCrew Dev").closest("tr");
+      const rivalRow = opponents.getByText("P2 #12").closest("tr");
+      expect(playerRow).toBeTruthy();
+      expect(rivalRow).toBeTruthy();
+      if (playerRow === null || rivalRow === null) {
+        throw new Error("expected player and rival rows");
+      }
+      expect(cell(playerRow, lastHeader)).toBe(last);
+      expect(cell(playerRow, bestHeader)).toBe(best);
+      expect(cell(playerRow, paceHeader)).toBe(playerPace);
+      expect(cell(rivalRow, lastHeader)).toBe("--:--.---");
+      expect(cell(rivalRow, bestHeader)).toBe("--:--.---");
+      expect(cell(rivalRow, paceHeader)).toBe(rivalPace);
+    },
+  );
+
+  it.each([
+    ["en", "Opponents", "Last", "Pace", "1:30.000"],
+    ["pt-BR", "Adversários", "Última", "Ritmo", "1:30,000"],
+  ] as const)(
+    "does not put the player's pace in Last when last lap is missing in %s",
+    (locale, region, lastHeader, paceHeader, playerPace) => {
+      const store = setup(locale);
+      act(() => {
+        store.dispatch({ type: "message", message: live("session.info", 0) });
+        store.dispatch({
+          type: "message",
+          message: snapshotWith(1, {
+            lastLapSeconds: null,
+            bestLapSeconds: null,
+          }),
+        });
+      });
+      feed(
+        store,
+        strategyWith(
+          2,
+          okRivals([rival(1, { carNumber: "12", recentPaceS: 91 })], {
+            player: standing(0, {
+              classPosition: 2,
+              overallPosition: 2,
+              recentPaceS: 90,
+            }),
+          }),
+        ),
+      );
+
+      const playerRow = table(region).getByText("PitCrew Dev").closest("tr");
+      expect(playerRow).toBeTruthy();
+      if (playerRow === null) {
+        throw new Error("expected player row");
+      }
+      expect(cell(playerRow, lastHeader)).toBe("--:--.---");
+      expect(cell(playerRow, paceHeader)).toBe(playerPace);
+    },
+  );
+
+  it("falls back to All when the selected class leaves the field", () => {
+    const store = setup();
+    act(() => {
+      store.dispatch({ type: "message", message: live("session.info", 0) });
+    });
+    feed(
+      store,
+      strategyWith(
+        1,
+        okRivals([
+          rival(1, { carClass: "GT3", carNumber: "12", label: "#12" }),
+          rival(2, {
+            carClass: "GT4",
+            carNumber: "3",
+            label: "#3",
+            classPosition: 1,
+            overallPosition: 3,
+          }),
+        ]),
+      ),
+    );
+    fireEvent.click(table().getByRole("button", { name: "GT4" }));
+    expect(table().queryByText("P2 #12")).toBeNull();
+
+    feed(
+      store,
+      strategyWith(
+        2,
+        okRivals([
+          rival(1, { carClass: "GT3", carNumber: "12", label: "#12" }),
+        ]),
+      ),
+    );
+    expect(table().getByText("P2 #12")).toBeTruthy();
+    expect(table().getByText("PitCrew Dev")).toBeTruthy();
+    expect(table().queryByText("No cars in this class.")).toBeNull();
+  });
+});
+
+describe("OpponentsTable when strategy messages stop", () => {
+  const NOW = Date.parse("2026-12-28T12:00:00.000Z");
+
+  beforeEach(() => {
+    vi.useFakeTimers({ now: NOW });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+  });
+
+  function sent(seq: number, agoMs = 0): StrategyMessage {
+    return {
+      ...strategyWith(
+        seq,
+        okRivals([rival(1)], {
+          undercut: {
+            status: "ok",
+            targetCarIdx: 1,
+            laps: 1,
+            gainS: 2.2,
+            intervalS: 1.5,
+            deficitAfterS: -0.7,
+            viable: true,
+            smallestViableLaps: 1,
+            sameLap: true,
+            outLapPenaltyS: 0.4,
+            marginS: 0.5,
+            assumptions: ["equal_pit_loss", "out_lap_penalty_input"],
+          },
+        }),
+      ),
+      sentAt: new Date(Date.now() - agoMs).toISOString(),
+    };
+  }
+
+  it("marks a cached pit call stale, then recovers when a fresh one arrives", () => {
+    const store = setup();
+    feed(store, sent(1));
+    expect(table().getByText(/Viable/)).toBeTruthy();
+    expect(table().queryByText(/The pit calls may be out of date/)).toBeNull();
+
+    act(() => {
+      vi.advanceTimersByTime(11_000);
+    });
+    expect(table().getByText(/Viable/)).toBeTruthy();
+    expect(table().getByText(/The pit calls may be out of date/)).toBeTruthy();
+
+    feed(store, sent(2));
+    expect(table().getByText(/Viable/)).toBeTruthy();
+    expect(table().queryByText(/The pit calls may be out of date/)).toBeNull();
   });
 });
