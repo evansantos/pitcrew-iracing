@@ -1280,7 +1280,10 @@ export function stepTracker(
   const previousSessionNum =
     state.sessionNum ??
     (state.sawNonRacing ? state.sawNonRacingSessionNum : null);
-  if (state.started && sessionTagsDiffer(sessionNum, previousSessionNum)) {
+  // A missing SessionNum is not a new session. Compare the frame tag, not
+  // the preserved last valid session, so an omitted SessionNum cannot look
+  // like a change away from a pending formation tag.
+  if (state.started && sessionTagsDiffer(frameSessionNum, previousSessionNum)) {
     breakReason = "session_change";
   } else if (last !== null) {
     const dt = time - last.timeS;
@@ -1312,12 +1315,13 @@ export function stepTracker(
       cars = [];
       // Keep a formation observation already recorded for this SessionNum
       // on invalid frames. An observation from the old session is dropped.
-      // A null tag is kept: it is not a different session.
+      // Compare against the frame tag, not the preserved last valid
+      // session. A null tag is kept: it is not a different session.
       sawNonRacing =
         state.sawNonRacing &&
-        !sessionTagsDiffer(state.sawNonRacingSessionNum, sessionNum);
+        !sessionTagsDiffer(state.sawNonRacingSessionNum, frameSessionNum);
       sawNonRacingSessionNum = sawNonRacing
-        ? (sessionNum ?? state.sawNonRacingSessionNum)
+        ? (frameSessionNum ?? state.sawNonRacingSessionNum)
         : null;
       checkered = null;
       lastCheckered = null;
@@ -1442,7 +1446,12 @@ export function stepTracker(
   ) {
     lap = withReason(lap, "not_racing");
     sawNonRacing = true;
-    sawNonRacingSessionNum = sessionNum ?? sawNonRacingSessionNum;
+    // Prefer the frame tag, then the observation already recorded, then
+    // the last valid session. Using the preserved session here would
+    // retag a pending session-2 observation onto session 1 when this
+    // valid formation frame omitted SessionNum.
+    sawNonRacingSessionNum =
+      frameSessionNum ?? sawNonRacingSessionNum ?? sessionNum;
   }
   if (frame.PlayerTrackSurface === TRACK_SURFACE.OFF_TRACK) {
     lap = withReason(lap, "off_track");
