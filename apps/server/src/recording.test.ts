@@ -2026,6 +2026,75 @@ describe("session recordings", () => {
     };
   }
 
+  /**
+   * Holds one `select` after it returns. `recordingAfterPendingSplit` reads
+   * the recording with `getSessionForOwner`, which is the third select of a
+   * joining `session.info` once the placeholder session is already ended.
+   */
+  function holdSelect(
+    db: AppDatabase,
+    which: number,
+  ): {
+    db: AppDatabase;
+    arm: () => void;
+    held: Promise<void>;
+    release: () => void;
+  } {
+    const held = latch();
+    const gate = latch();
+    let armed = false;
+    let seen = 0;
+    const wrapped = new Proxy(db, {
+      get(target, property, receiver) {
+        const value = Reflect.get(target, property, receiver);
+        if (property !== "select" || typeof value !== "function") {
+          return typeof value === "function" ? value.bind(target) : value;
+        }
+        return (...args: unknown[]) => {
+          const builder = (
+            value as (...args: unknown[]) => {
+              from: (table: unknown) => {
+                where: (clause: unknown) => PromiseLike<unknown>;
+              };
+            }
+          ).apply(target, args);
+          return {
+            from(table: unknown) {
+              const afterFrom = builder.from(table);
+              return {
+                where(clause: unknown) {
+                  const query = afterFrom.where(clause);
+                  if (!armed) {
+                    return query;
+                  }
+                  seen += 1;
+                  if (seen !== which) {
+                    return query;
+                  }
+                  return Promise.resolve(query).then(async (result) => {
+                    held.open();
+                    await gate.wait;
+                    return result;
+                  });
+                },
+              };
+            },
+          };
+        };
+      },
+    });
+    return {
+      db: wrapped as AppDatabase,
+      arm() {
+        armed = true;
+      },
+      held: held.wait,
+      release() {
+        gate.open();
+      },
+    };
+  }
+
   async function waitForEndedDrain(
     ownerId: string,
     previousId: string,
@@ -2626,7 +2695,8 @@ describe("session recordings", () => {
     expect(recorder.socketCount()).toBe(0);
 
     // The same relay session sends session.info again after finish unmapped
-    // it. That remaps the ended recording while the drain is still writing.
+    // it. The ended recording is not mapped again. The new lines go to a
+    // fresh open recording.
     const again = infoMessage(session.id, 4, 4);
     recorder.accept(ingested(owner.id, device.id, again));
     recorder.accept(
@@ -2640,18 +2710,36 @@ describe("session recordings", () => {
     drainGate.open();
     await closing;
     await recorder.settled();
-    // The remapped socket still owns the recording, so finish must keep the
-    // buffer instead of freeing it under that socket.
     expect(recorder.socketCount()).toBe(1);
-    expect(recorder.bufferCount()).toBe(1);
     recorder.accept(
       ingested(owner.id, device.id, rawFrame(session.id, 7, 7, 87.5)),
     );
     await recorder.settled();
+    await recorder.flushAll();
     recorder.release(owner.id, session.id);
     await recorder.settled();
 
-    const lines = await linesOf(memory, prefix);
+    const rows = await listSessionsForOwner(database.db, owner.id);
+    const open = rows.filter(
+      (row) =>
+        row.iracingSessionKey === iracingSessionKey(sessionPayload(again)) &&
+        row.endedAt === null,
+    );
+    expect(open).toHaveLength(1);
+    expect(open[0]?.id).not.toBe(session.id);
+    const previous = await linesOf(memory, prefix);
+    expect(
+      previous.some((line) => line.type === "session.info" && line.seq === 4),
+    ).toBe(false);
+    expect(
+      previous
+        .filter((line) => line.type === "relay.raw_frame")
+        .map((line) => line.seq),
+    ).toEqual([1, 2, 3]);
+    const lines = await linesOf(
+      memory,
+      recordingPrefix(owner.id, open[0]?.id ?? ""),
+    );
     expect(
       lines.some((line) => line.type === "session.info" && line.seq === 4),
     ).toBe(true);
@@ -2659,11 +2747,9 @@ describe("session recordings", () => {
       lines
         .filter((line) => line.type === "relay.raw_frame")
         .map((line) => line.seq),
-    ).toEqual([1, 2, 3, 5, 6, 7]);
-    expect(await lapRowsOf(owner.id, session.id)).toEqual([
-      [6, 88.2],
-      [7, 87.5],
-    ]);
+    ).toEqual([5, 6, 7]);
+    expect(await lapRowsOf(owner.id, open[0]?.id ?? "")).toEqual([[7, 87.5]]);
+    expect(recorder.bufferCount()).toBe(0);
   });
 
   it("stores session.info when the last shared socket moves on and the drain fails", async () => {
@@ -3633,7 +3719,23 @@ describe("session recordings", () => {
       recorder.release(owner.id, session.id);
       await recorder.settled();
 
-      const lines = await linesOf(memory, prefix);
+      const rows = await listSessionsForOwner(database.db, owner.id);
+      const open = rows.filter(
+        (row) =>
+          row.iracingSessionKey ===
+            iracingSessionKey(sessionPayload(infoMessage(session.id, 3, 4))) &&
+          row.endedAt === null,
+      );
+      expect(open).toHaveLength(1);
+      expect(open[0]?.id).not.toBe(session.id);
+      const previous = await linesOf(memory, prefix);
+      expect(
+        previous.some((line) => line.type === "session.info" && line.seq === 3),
+      ).toBe(false);
+      const lines = await linesOf(
+        memory,
+        recordingPrefix(owner.id, open[0]?.id ?? ""),
+      );
       expect(
         lines.some((line) => line.type === "session.info" && line.seq === 3),
       ).toBe(true);
@@ -4258,6 +4360,159 @@ describe("session recordings", () => {
           line.seq === 2,
       ),
     ).toBe(false);
+    recorder.release(owner.id, session.id);
+    recorder.release(owner.id, other.id);
+    await recorder.settled();
+    expect(recorder.bufferCount()).toBe(0);
+  }, 15_000);
+
+  it("maps a session.info paused in the ended-recording lookup onto the winner", async () => {
+    const { owner, device, session, other } = await sharedRecording(
+      "clerk_split_lookup_pause",
+    );
+    const store = new MemoryObjectStore();
+    const heldLookup = holdSelect(database.db, 3);
+    const recorder = new SessionRecorder(
+      heldLookup.db,
+      store,
+      silentLog,
+      1024 * 1024,
+    );
+    recorder.accept(
+      ingested(owner.id, device.id, infoMessage(session.id, 0, 4)),
+    );
+    for (const [seq, lap, time] of [
+      [1, 1, -1],
+      [2, 2, 92],
+      [3, 3, 93],
+      [4, 4, 94],
+      [5, 5, 95],
+    ] as const) {
+      recorder.accept(
+        ingested(owner.id, device.id, rawFrame(session.id, seq, lap, time)),
+      );
+    }
+    await recorder.settled();
+    await endOwnedSession(database.db, owner.id, other.id, new Date());
+    recorder.accept(
+      ingested(owner.id, device.id, rawFrame(other.id, 1, 5, 95)),
+    );
+    await recorder.settled();
+
+    heldLookup.arm();
+    recorder.accept(ingested(owner.id, device.id, infoMessage(other.id, 0, 4)));
+    await heldLookup.held;
+    recorder.accept(
+      ingested(owner.id, device.id, rawFrame(session.id, 6, 1, -1)),
+    );
+    await waitForEndedDrain(owner.id, session.id, recorder);
+    heldLookup.release();
+    await recorder.settled();
+    await recorder.flushAll();
+
+    const winnerId = await openWinner(owner.id, session.id);
+    recorder.accept(
+      ingested(owner.id, device.id, rawFrame(other.id, 2, 5, 96)),
+    );
+    await recorder.settled();
+    await recorder.flushAll();
+    const winner = await linesOf(store, recordingPrefix(owner.id, winnerId));
+    const previous = await linesOf(
+      store,
+      recordingPrefix(owner.id, session.id),
+    );
+    expect(
+      winner.filter(
+        (line) => line.type === "session.info" && line.sessionId === other.id,
+      ),
+    ).toHaveLength(1);
+    expect(
+      winner.filter(
+        (line) =>
+          line.type === "relay.raw_frame" &&
+          line.sessionId === other.id &&
+          line.seq === 1,
+      ),
+    ).toHaveLength(1);
+    expect(
+      winner.filter(
+        (line) =>
+          line.type === "relay.raw_frame" &&
+          line.sessionId === other.id &&
+          line.seq === 2,
+      ),
+    ).toHaveLength(1);
+    expect(previous.some((line) => line.sessionId === other.id)).toBe(false);
+    recorder.release(owner.id, session.id);
+    recorder.release(owner.id, other.id);
+    await recorder.settled();
+    expect(recorder.bufferCount()).toBe(0);
+  }, 15_000);
+
+  it("stores a paused restart session.info on the winner", async () => {
+    const { owner, device, session, other } = await sharedRecording(
+      "clerk_split_lookup_restart",
+    );
+    const store = new MemoryObjectStore();
+    const heldLookup = holdSelect(database.db, 3);
+    const recorder = new SessionRecorder(
+      heldLookup.db,
+      store,
+      silentLog,
+      1024 * 1024,
+    );
+    recorder.accept(
+      ingested(owner.id, device.id, infoMessage(session.id, 0, 4)),
+    );
+    for (const [seq, lap, time] of [
+      [1, 1, -1],
+      [2, 2, 92],
+      [3, 3, 93],
+      [4, 4, 94],
+      [5, 5, 95],
+    ] as const) {
+      recorder.accept(
+        ingested(owner.id, device.id, rawFrame(session.id, seq, lap, time)),
+      );
+    }
+    await recorder.settled();
+    await endOwnedSession(database.db, owner.id, other.id, new Date());
+    recorder.accept(
+      ingested(owner.id, device.id, rawFrame(other.id, 1, 1, -1)),
+    );
+    await recorder.settled();
+
+    heldLookup.arm();
+    recorder.accept(ingested(owner.id, device.id, infoMessage(other.id, 0, 4)));
+    await heldLookup.held;
+    recorder.accept(
+      ingested(owner.id, device.id, rawFrame(session.id, 6, 1, -1)),
+    );
+    await waitForEndedDrain(owner.id, session.id, recorder);
+    heldLookup.release();
+    await recorder.settled();
+    await recorder.flushAll();
+
+    const winnerId = await openWinner(owner.id, session.id);
+    const winner = await linesOf(store, recordingPrefix(owner.id, winnerId));
+    const previous = await linesOf(
+      store,
+      recordingPrefix(owner.id, session.id),
+    );
+    expect(
+      winner.filter(
+        (line) => line.type === "session.info" && line.sessionId === other.id,
+      ),
+    ).toHaveLength(1);
+    expect(
+      winner.filter(
+        (line) =>
+          line.type === "relay.raw_frame" &&
+          line.sessionId === other.id &&
+          line.seq === 1,
+      ),
+    ).toHaveLength(1);
+    expect(previous.some((line) => line.sessionId === other.id)).toBe(false);
     recorder.release(owner.id, session.id);
     recorder.release(owner.id, other.id);
     await recorder.settled();

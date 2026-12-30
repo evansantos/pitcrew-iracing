@@ -544,7 +544,9 @@ export class SessionRecorder {
       );
     }
     const pending = this.buffers.get(`pending:${socketKey(message)}`);
-    const mappedId = recordingId;
+    // A split this socket starts stores its session.info. A split it joins
+    // stored the other socket's line, so this one still has to be written.
+    let storedSessionInfo = false;
     if (pending !== undefined) {
       for (const line of pending.lines) {
         const text = line.endsWith("\n") ? line.slice(0, -1) : line;
@@ -552,7 +554,11 @@ export class SessionRecorder {
         if (parsed.type === "relay.raw_frame" && parsed.payload !== undefined) {
           const buffer = await this.bufferFor(message.ownerUserId, recordingId);
           if (isLapRestart(buffer.laps.highestLap, parsed.payload.Lap)) {
+            const joining = this.splits.has(recordingId);
             recordingId = await this.beginCleanRecording(message, recordingId);
+            if (!joining) {
+              storedSessionInfo = true;
+            }
           }
         }
         await this.append(message.ownerUserId, recordingId, text);
@@ -562,8 +568,7 @@ export class SessionRecorder {
       }
       this.buffers.delete(`pending:${socketKey(message)}`);
     }
-    // A lap restart already stored this session.info on the new recording.
-    if (recordingId === mappedId) {
+    if (!storedSessionInfo) {
       await this.append(
         message.ownerUserId,
         recordingId,
@@ -689,36 +694,102 @@ export class SessionRecorder {
     key: string,
     recordingId: string,
   ): Promise<string> {
-    const inflight = this.splits.get(recordingId);
-    if (inflight !== undefined) {
-      const work = this.sessionInfoBySocket.get(socketKey(message));
-      const state =
-        work === undefined ? undefined : this.sessionInfoWork.get(work);
+    let currentId = recordingId;
+    for (;;) {
+      const inflight = this.splits.get(currentId);
+      if (inflight !== undefined) {
+        currentId = await this.waitForSplit(message, inflight);
+        continue;
+      }
+      const current = await getSessionForOwner(
+        this.db,
+        message.ownerUserId,
+        currentId,
+      );
+      // The lookup above can overlap a split that ends this recording.
+      if (this.splits.has(currentId)) {
+        continue;
+      }
+      if (current !== null && current.endedAt === null) {
+        return currentId;
+      }
+      const open = await findOwnedSessionByIracingKey(
+        this.db,
+        message.ownerUserId,
+        key,
+      );
+      if (this.splits.has(currentId)) {
+        continue;
+      }
+      if (open !== null) {
+        currentId = open.id;
+        continue;
+      }
+      if (this.splits.has(currentId)) {
+        continue;
+      }
+      // Ended, and no open recording has the key. Do not map the ended id.
+      currentId = await this.createRecordingForKey(message, key);
+    }
+  }
+
+  /** Releases this handler's phase, then waits for the split winner. */
+  private async waitForSplit(
+    message: IngestedMessage,
+    inflight: Promise<string>,
+  ): Promise<string> {
+    const work = this.sessionInfoBySocket.get(socketKey(message));
+    const state =
+      work === undefined ? undefined : this.sessionInfoWork.get(work);
+    if (state !== undefined) {
+      blockSessionInfo(state);
+    }
+    try {
+      return await inflight;
+    } finally {
       if (state !== undefined) {
-        blockSessionInfo(state);
-      }
-      try {
-        return await inflight;
-      } finally {
-        if (state !== undefined) {
-          unblockSessionInfo(state);
-        }
+        unblockSessionInfo(state);
       }
     }
-    const current = await getSessionForOwner(
-      this.db,
-      message.ownerUserId,
-      recordingId,
-    );
-    if (current === null || current.endedAt === null) {
-      return recordingId;
+  }
+
+  private async createRecordingForKey(
+    message: IngestedMessage,
+    key: string,
+  ): Promise<string> {
+    if (message.message.type !== "session.info") {
+      throw new Error("recording create needs session.info");
     }
-    const open = await findOwnedSessionByIracingKey(
-      this.db,
-      message.ownerUserId,
-      key,
-    );
-    return open?.id ?? recordingId;
+    const info = message.message.payload;
+    try {
+      const created = await createSession(this.db, {
+        ownerUserId: message.ownerUserId,
+        relayDeviceId: message.deviceId,
+        trackName: info.track.name,
+        carName: info.player.carScreenName,
+        sessionType: info.session.type,
+        startedAt: this.now(),
+        recordingObjectKey: null,
+        iracingSessionKey: key,
+      });
+      await markRecording(
+        this.db,
+        message.ownerUserId,
+        created.id,
+        recordingPrefix(message.ownerUserId, created.id),
+      );
+      return created.id;
+    } catch (error) {
+      const winner = await findOwnedSessionByIracingKey(
+        this.db,
+        message.ownerUserId,
+        key,
+      );
+      if (winner === null) {
+        throw error;
+      }
+      return winner.id;
+    }
   }
 
   private async append(
@@ -1080,13 +1151,6 @@ export class SessionRecorder {
     const inflight = this.splits.get(previousId);
     if (inflight !== undefined) {
       const socket = socketKey(message);
-      // Leave the ending recording before the split's finish waits again.
-      // A mapped socket keeps that buffer, and remapping later does not
-      // drain it (EVA-95).
-      if (this.socketRecording.get(socket) === previousId) {
-        this.socketRecording.delete(socket);
-        this.splitBySocket.set(socket, previousId);
-      }
       const work = this.sessionInfoBySocket.get(socket);
       const state =
         work === undefined ? undefined : this.sessionInfoWork.get(work);
