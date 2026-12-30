@@ -1217,12 +1217,17 @@ export function stepTracker(
   let cars = state.cars;
   let sawNonRacing = state.sawNonRacing;
   let sawNonRacingSessionNum = state.sawNonRacingSessionNum;
-  // Drop a formation observation only when its tag and this frame's
-  // SessionNum are both known and differ. Compare against the frame, not
-  // the preserved session: an omitted SessionNum is not session 1 just
-  // because the last valid frame was. Invalid frames never set `started`,
-  // so this also covers the first valid frame when SessionNum moved.
+  // Invalid frames never set `started`, so the first valid frame is not a
+  // session_change even when SessionNum moved. Drop a formation observation
+  // only before start, and only when its tag and this frame's SessionNum
+  // are both known and differ. Compare against the frame, not the
+  // preserved session: an omitted SessionNum is not session 1 just because
+  // the last valid frame was. After start, a later valid frame keeps the
+  // observation, including when an invalid frame retagged it and the next
+  // valid frame returns to the previous session. That is conservative for
+  // fuel.
   if (
+    !state.started &&
     sawNonRacing &&
     sessionTagsDiffer(sawNonRacingSessionNum, frameSessionNum)
   ) {
