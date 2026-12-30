@@ -420,6 +420,8 @@ function advanceCar(
       anchor: null,
       source: null,
       markers: EMPTY_MARKERS,
+      // Markers start over, so no hole before this sample can matter.
+      holeEndS: null,
       lapStartS: null,
       lapGreen: false,
       pitEntry: null,
