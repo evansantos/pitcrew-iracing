@@ -2936,8 +2936,9 @@ describe("checkered flag (EVA-67)", () => {
     // finishes them. The bit then drops and returns. Finish is recomputed
     // as first sight, and the saved leader-taken bit suppresses the late
     // path, so the player is unfinished with 1 lap. Keeping the saved
-    // finish would plan 0. The extra lap is intended: after a drop the
-    // tracker cannot tell this late P1 finish from an inherited P1.
+    // finish would plan 0. The extra lap is intended: the returning flag
+    // never reuses a saved finish, because other finishes save the same
+    // finished state, and one more lap is the safe plan.
     const at = (timeS: number, dist: number, flag: boolean): TrackerFrame => ({
       SessionTime: timeS,
       Lap: dist < 0.5 && timeS > 1 ? 10 : 9,

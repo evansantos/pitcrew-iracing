@@ -929,8 +929,9 @@ function nextCheckered(
   // un-finishes a P1 who late-finished under halfway before the drop:
   // the returning flag is first sight, the late path is suppressed, and
   // the plan keeps 1 lap until the next crossing. That extra lap is
-  // intended. After a drop the tracker cannot tell that late P1 finish
-  // from an inherited P1, and one more lap is the safe plan.
+  // intended. The returning flag never reuses a saved finish, because
+  // other finishes, such as tracking that started under the flag, save
+  // the same finished state, and one more lap is the safe plan.
   const lateLeaderFinish =
     !suppressLateFinish &&
     previous?.leaderTaken !== true &&
