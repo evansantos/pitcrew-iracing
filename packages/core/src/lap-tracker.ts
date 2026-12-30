@@ -925,7 +925,12 @@ function nextCheckered(
   // After a flag drop of any length, `suppressLateFinish` keeps that late
   // path from firing on the returning flag, so an inherited P1 under
   // halfway is not marked done. Finish itself is recomputed: a saved
-  // `finished: true` is not carried across the drop.
+  // `finished: true` is not carried across the drop. The same hold also
+  // un-finishes a P1 who late-finished under halfway before the drop:
+  // the returning flag is first sight, the late path is suppressed, and
+  // the plan keeps 1 lap until the next crossing. That extra lap is
+  // intended. After a drop the tracker cannot tell that late P1 finish
+  // from an inherited P1, and one more lap is the safe plan.
   const lateLeaderFinish =
     !suppressLateFinish &&
     previous?.leaderTaken !== true &&
@@ -1501,7 +1506,9 @@ export function stepTracker(
   // recompute `leaderTaken` false, so the saved bit keeps suppressing
   // the late finish on later frames too. Live `leaderTaken` stays
   // recomputed: feeding the saved bit into `checkered` would credit a
-  // non-leader crossing that v2 does not.
+  // non-leader crossing that v2 does not. Suppress only when that saved
+  // bit is true: a flag that showed before the leader took it must still
+  // be able to late-finish a P1 under halfway when it returns.
   checkered = nextCheckered(
     checkered,
     frame,
