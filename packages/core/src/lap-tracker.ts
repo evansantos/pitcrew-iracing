@@ -761,7 +761,9 @@ function validLapDist(dist: number): boolean {
 /**
  * Wrap the car clock accepts: 0 for forward progress on the same lap, 1 for
  * a line crossing. Null when the sample is out of range, late, backward, or
- * farther than `maxDistanceStep`.
+ * farther than `maxDistanceStep`. `updateCars` does not call this for a
+ * dt 0 sample; it keeps that clock's timing. `carCrossed` still asks, and
+ * a dt 0 wrap is not a crossing.
  */
 function acceptedWrap(
   previous: CarClock,
@@ -989,21 +991,64 @@ function markCarsOnCaution(
   );
 }
 
+/**
+ * Keep a clock's timing on a same-time sample, and latch caution or pit
+ * seen on that sample. Distance and lastCrossS stay put.
+ */
+function latchSameTimeClock(
+  previous: CarClock,
+  onPit: boolean,
+  onCaution: boolean,
+): CarClock {
+  const startedOnPit = previous.startedOnPit || onPit;
+  const startedOnCaution = previous.startedOnCaution || onCaution;
+  if (
+    startedOnPit === previous.startedOnPit &&
+    startedOnCaution === previous.startedOnCaution
+  ) {
+    return previous;
+  }
+  return { ...previous, startedOnPit, startedOnCaution };
+}
+
 function updateCars(
   cars: readonly (CarClock | null)[],
   frame: TrackerFrame,
   options: ResolvedOptions,
+  previousTimeS: number | null,
 ): readonly (CarClock | null)[] {
   const dists = frame.CarIdxLapDistPct;
   const onCaution = cautionShows(frame);
+  const time = frame.SessionTime;
+  // A global step back is a time gap even when a stale car clock still
+  // sits on this timestamp after -1 samples. v2 reset that clock.
+  const timeWentBack = previousTimeS !== null && time < previousTimeS;
   if (dists === undefined) {
+    // markCarsOnCaution never moves a timestamp or a crossing, so a
+    // same-time sample with no distances still latches caution.
     return onCaution ? markCarsOnCaution(cars) : cars;
   }
-  const time = frame.SessionTime;
   return dists.map((dist, carIdx): CarClock | null => {
     const previous = cars[carIdx] ?? null;
     const lapTimes = previous?.lapTimes ?? [];
     const onPit = carOnPitRoad(frame, options, carIdx);
+    const belowRacing =
+      frame.SessionState !== undefined &&
+      frame.SessionState < SESSION_STATE.RACING;
+    // Same SessionTime as the last accepted sample, and the session clock
+    // did not step back. Keep lastDist, lastTimeS, lastCrossS and lapTimes
+    // so the next real frame still sees the crossing. Latch caution and
+    // pit from this sample: those bits can change while SessionTime stays
+    // put. An identical repeat is a no-op. Below racing still falls
+    // through and drops the lap start, matching v2.
+    if (
+      previous !== null &&
+      time === previous.lastTimeS &&
+      !timeWentBack &&
+      !belowRacing
+    ) {
+      return latchSameTimeClock(previous, onPit, onCaution);
+    }
     if (!validLapDist(dist)) {
       // Ignore the sample. Clearing the clock would lose a finish the flag
       // has not caught up with yet. A caution bit still belongs to the lap
@@ -1025,10 +1070,7 @@ function updateCars(
     };
     // Below racing, do not carry a lap start. Green can arrive before the
     // line, and the next crossing would otherwise record the whole pace lap.
-    if (
-      frame.SessionState !== undefined &&
-      frame.SessionState < SESSION_STATE.RACING
-    ) {
+    if (belowRacing) {
       return fresh;
     }
     if (previous === null || previous.lastDist === null) {
@@ -1539,7 +1581,7 @@ export function stepTracker(
       fuelLiters: fuel,
       fuelMin,
       refuel,
-      cars: updateCars(cars, frame, options),
+      cars: updateCars(cars, frame, options, last?.timeS ?? null),
       sawNonRacing,
       sawNonRacingSessionNum,
       checkered,
