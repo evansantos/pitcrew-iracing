@@ -527,6 +527,11 @@ export class SessionRecorder {
     const info = message.message.payload;
     const key = iracingSessionKey(info);
     let recordingId = await this.recordingSession(message, info, key);
+    recordingId = await this.recordingAfterPendingSplit(
+      message,
+      key,
+      recordingId,
+    );
     const previous = this.socketRecording.get(socketKey(message));
     this.socketRecording.set(socketKey(message), recordingId);
     this.lastSessionInfo.set(socketKey(message), message);
@@ -671,6 +676,49 @@ export class SessionRecorder {
       );
       return winner.id;
     }
+  }
+
+  /**
+   * A session.info that looked up a recording while that recording is
+   * splitting waits for the winner instead of mapping to the ended id.
+   * Mapping first reopens the old buffer, and the split can then finish
+   * while this socket still holds it (EVA-95).
+   */
+  private async recordingAfterPendingSplit(
+    message: IngestedMessage,
+    key: string,
+    recordingId: string,
+  ): Promise<string> {
+    const inflight = this.splits.get(recordingId);
+    if (inflight !== undefined) {
+      const work = this.sessionInfoBySocket.get(socketKey(message));
+      const state =
+        work === undefined ? undefined : this.sessionInfoWork.get(work);
+      if (state !== undefined) {
+        blockSessionInfo(state);
+      }
+      try {
+        return await inflight;
+      } finally {
+        if (state !== undefined) {
+          unblockSessionInfo(state);
+        }
+      }
+    }
+    const current = await getSessionForOwner(
+      this.db,
+      message.ownerUserId,
+      recordingId,
+    );
+    if (current === null || current.endedAt === null) {
+      return recordingId;
+    }
+    const open = await findOwnedSessionByIracingKey(
+      this.db,
+      message.ownerUserId,
+      key,
+    );
+    return open?.id ?? recordingId;
   }
 
   private async append(
@@ -885,6 +933,11 @@ export class SessionRecorder {
     return this.socketRecording.size;
   }
 
+  /** How many sockets a finished split still lists as unmapped. */
+  splitSocketCount(): number {
+    return this.splitBySocket.size;
+  }
+
   private async finish(
     ownerUserId: string,
     sessionId: string,
@@ -1026,7 +1079,15 @@ export class SessionRecorder {
   ): Promise<string> {
     const inflight = this.splits.get(previousId);
     if (inflight !== undefined) {
-      const work = this.sessionInfoBySocket.get(socketKey(message));
+      const socket = socketKey(message);
+      // Leave the ending recording before the split's finish waits again.
+      // A mapped socket keeps that buffer, and remapping later does not
+      // drain it (EVA-95).
+      if (this.socketRecording.get(socket) === previousId) {
+        this.socketRecording.delete(socket);
+        this.splitBySocket.set(socket, previousId);
+      }
+      const work = this.sessionInfoBySocket.get(socket);
       const state =
         work === undefined ? undefined : this.sessionInfoWork.get(work);
       if (state !== undefined) {
@@ -1035,7 +1096,12 @@ export class SessionRecorder {
       try {
         const winner = await inflight;
         this.remapSplitSocket(message, previousId, winner);
-        return this.socketRecording.get(socketKey(message)) ?? winner;
+        if (!this.hasSocket(previousId)) {
+          await this.drain(message.ownerUserId, previousId, () =>
+            this.hasSocket(previousId),
+          );
+        }
+        return this.socketRecording.get(socket) ?? winner;
       } finally {
         if (state !== undefined) {
           unblockSessionInfo(state);
