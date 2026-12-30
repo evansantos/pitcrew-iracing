@@ -687,7 +687,10 @@ describe("chunk lap index", () => {
       }
     }
     expect(everyChunk.reads.count).toBeLessThan(plain.reads.count);
-  });
+    // About 0.7 s alone, but over 5 s on a busy CI runner while the other
+    // packages' suites run beside it. The work and every check stay the
+    // same; a hang still fails.
+  }, 30_000);
 
   it("counts frames per lap and refuses lines it cannot index", () => {
     const line = (payload: unknown) =>
