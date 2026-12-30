@@ -2939,9 +2939,14 @@ describe("checkered flag (EVA-67)", () => {
     // finish would plan 0. The extra lap is intended: the returning flag
     // never reuses a saved finish, because other finishes save the same
     // finished state, and one more lap is the safe plan.
-    const at = (timeS: number, dist: number, flag: boolean): TrackerFrame => ({
+    const at = (
+      timeS: number,
+      dist: number,
+      flag: boolean,
+      lap: number,
+    ): TrackerFrame => ({
       SessionTime: timeS,
-      Lap: dist < 0.5 && timeS > 1 ? 10 : 9,
+      Lap: lap,
       LapDistPct: dist,
       FuelLevel: 20,
       SessionState: SDK_STATE_RACING,
@@ -2952,14 +2957,14 @@ describe("checkered flag (EVA-67)", () => {
       CarIdxPosition: [1],
     });
     const frames = [
-      at(0, 0.96, false),
-      at(0.5, 0.99, false),
-      at(1, 0.02, false),
+      at(0, 0.96, false, 9),
+      at(0.5, 0.99, false, 9),
+      at(1, 0.02, false, 10),
     ];
     for (let timeS = 1.5; timeS < 8; timeS += 0.5) {
-      frames.push(at(timeS, 0.02 + (timeS - 1) * 0.01, false));
+      frames.push(at(timeS, 0.02 + (timeS - 1) * 0.01, false, 10));
     }
-    frames.push(at(8, 0.1, true));
+    frames.push(at(8, 0.1, true, 10));
     const late = trackLaps(frames, { playerCarIdx: PLAYER });
     expect(late.state.checkered).toEqual({ finished: true, leaderTaken: true });
     expect(
@@ -2969,7 +2974,7 @@ describe("checkered flag (EVA-67)", () => {
       lapsRemaining: 0,
       finished: true,
     });
-    frames.push(at(8.5, 0.12, false));
+    frames.push(at(8.5, 0.12, false, 10));
     const dropped = trackLaps(frames, { playerCarIdx: PLAYER });
     expect(dropped.state.checkered).toBeNull();
     expect(dropped.state.lastCheckered).toEqual({
@@ -2984,7 +2989,7 @@ describe("checkered flag (EVA-67)", () => {
       lapsRemaining: 0,
       finished: true,
     });
-    frames.push(at(9, 0.14, true));
+    frames.push(at(9, 0.14, true, 10));
     const returned = trackLaps(frames, { playerCarIdx: PLAYER });
     const returnFrame = frames[frames.length - 1] as TrackerFrame;
     expect(returnFrame.LapDistPct).toBeLessThan(0.5);
@@ -2997,8 +3002,20 @@ describe("checkered flag (EVA-67)", () => {
       lapsRemaining: 1,
       finished: false,
     });
-    // The next crossing finishes them again.
-    frames.push(at(9.5, 0.99, true), at(10, 0.02, true));
+    // The next crossing finishes them again. Drive the rest of the lap
+    // in small steps so the wrap is a real crossing, and keep Lap at 10
+    // until that crossing.
+    let dist = 0.14;
+    let timeS = 9;
+    while (dist < 0.96) {
+      dist = Math.min(0.96, Number((dist + 0.04).toFixed(2)));
+      timeS += 0.5;
+      frames.push(at(timeS, dist, true, 10));
+    }
+    timeS += 0.5;
+    frames.push(at(timeS, 0.99, true, 10));
+    timeS += 0.5;
+    frames.push(at(timeS, 0.02, true, 11));
     const done = trackLaps(frames, { playerCarIdx: PLAYER });
     expect(done.state.checkered).toEqual({ finished: true, leaderTaken: true });
     expect(
