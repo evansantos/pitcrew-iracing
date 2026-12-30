@@ -3,6 +3,96 @@ import { createTester } from "./helpers.js";
 
 const tester = createTester();
 
+const POLARITY_OPS = ["===", "!==", "==", "!=", "<", ">", "<=", ">="];
+const POLARITY_LITS = [-1, 0, 1];
+const POLARITY_SHAPES = [
+  [
+    "early exit on cond",
+    (cond) =>
+      `if (dist === undefined || ${cond}) return null; return wrapChange(prev, dist);`,
+  ],
+  [
+    "use when cond",
+    (cond) =>
+      `if (dist !== undefined && ${cond}) return wrapChange(prev, dist); return null;`,
+  ],
+  [
+    "use when !cond",
+    (cond) =>
+      `if (dist !== undefined && !(${cond})) return wrapChange(prev, dist); return null;`,
+  ],
+  [
+    "early exit on !cond",
+    (cond) =>
+      `if (dist === undefined || !(${cond})) return null; return wrapChange(prev, dist);`,
+  ],
+  [
+    "ternary use when cond",
+    (cond) =>
+      `return dist !== undefined && (${cond}) ? wrapChange(prev, dist) : null;`,
+  ],
+  [
+    "ternary use when !cond",
+    (cond) =>
+      `return dist !== undefined && (${cond}) ? null : wrapChange(prev, dist);`,
+  ],
+  [
+    "ternary early exit on cond",
+    (cond) =>
+      `if (dist === undefined) return null; return (${cond}) ? null : wrapChange(prev, dist);`,
+  ],
+  [
+    "ternary early exit on !cond",
+    (cond) =>
+      `if (dist === undefined) return null; return !(${cond}) ? null : wrapChange(prev, dist);`,
+  ],
+];
+
+function slotReachesUse(body, dist) {
+  let hit = false;
+  const wrapChange = (_prev, value) => {
+    hit = true;
+    return value;
+  };
+  new Function("prev", "dist", "wrapChange", "fallback", body)(
+    0,
+    dist,
+    wrapChange,
+    true,
+  );
+  return hit;
+}
+
+function polarityTableInvalid() {
+  const cases = [];
+  for (const op of POLARITY_OPS) {
+    for (const lit of POLARITY_LITS) {
+      for (const side of ["left", "right"]) {
+        const cond =
+          side === "left" ? `dist ${op} ${lit}` : `${lit} ${op} dist`;
+        for (const [shape, make] of POLARITY_SHAPES) {
+          const body = make(cond);
+          if (!slotReachesUse(body, -1)) {
+            continue;
+          }
+          cases.push({
+            name: `polarity unsafe: ${shape} with ${cond}`,
+            filename: "packages/core/src/lap-tracker.ts",
+            code: `
+              function carCrossed(prev, frame, i) {
+                const dist = frame.CarIdxLapDistPct?.[i];
+                ${body}
+              }
+            `,
+            errors: [{ messageId: "unguarded" }],
+          });
+        }
+      }
+    }
+  }
+  return cases;
+}
+
 tester.run("guard-car-idx-slot", rule, {
   valid: [
     {
@@ -162,6 +252,78 @@ tester.run("guard-car-idx-slot", rule, {
         }
       `,
     },
+    {
+      name: "negated >= 0 early return rejects -1",
+      filename: "packages/core/src/lap-tracker.ts",
+      code: `
+        function sample(frame, idx) {
+          const dist = frame.CarIdxLapDistPct[idx];
+          if (dist === undefined || !(dist >= 0)) {
+            return null;
+          }
+          return dist;
+        }
+      `,
+    },
+    {
+      name: "use only inside dist >= 0 branch",
+      filename: "packages/core/src/lap-tracker.ts",
+      code: `
+        function sample(frame, idx) {
+          const dist = frame.CarIdxLapDistPct[idx];
+          if (dist !== undefined && dist >= 0) {
+            return dist;
+          }
+          return null;
+        }
+      `,
+    },
+    {
+      name: "early return on dist <= -1 rejects the empty slot",
+      filename: "packages/core/src/lap-tracker.ts",
+      code: `
+        function sample(frame, idx) {
+          const dist = frame.CarIdxLapDistPct[idx];
+          if (dist === undefined || dist <= -1) {
+            return null;
+          }
+          return dist;
+        }
+      `,
+    },
+    {
+      name: "use only under dist >= 0 &&",
+      filename: "packages/core/src/lap-tracker.ts",
+      code: `
+        function sample(frame, idx) {
+          const dist = frame.CarIdxLapDistPct[idx];
+          return dist !== undefined && dist >= 0 && dist;
+        }
+      `,
+    },
+    {
+      name: "use only under dist > 0 &&",
+      filename: "packages/core/src/lap-tracker.ts",
+      code: `
+        function sample(frame, idx) {
+          const dist = frame.CarIdxLapDistPct[idx];
+          return dist !== undefined && dist > 0 && dist;
+        }
+      `,
+    },
+    {
+      name: "guarded destructured telemetry parameter",
+      filename: "packages/core/src/lap-tracker.ts",
+      code: `
+        function sample({ CarIdxLapDistPct }, i) {
+          const dist = CarIdxLapDistPct[i];
+          if (dist === undefined || dist < 0) {
+            return null;
+          }
+          return dist;
+        }
+      `,
+    },
   ],
   invalid: [
     {
@@ -282,5 +444,92 @@ tester.run("guard-car-idx-slot", rule, {
       `,
       errors: [{ messageId: "unguarded" }],
     },
+    {
+      name: "negated lower bound does not guard the fallthrough use",
+      filename: "packages/core/src/lap-tracker.ts",
+      code: `
+        function carCrossed(prev, frame, i) {
+          const dist = frame.CarIdxLapDistPct?.[i];
+          if (dist === undefined || !(dist < 0)) return null;
+          return wrapChange(prev, dist);
+        }
+      `,
+      errors: [{ messageId: "unguarded" }],
+    },
+    {
+      name: "or-fallback around >= 0 still uses -1",
+      filename: "packages/core/src/lap-tracker.ts",
+      code: `
+        function carCrossed(prev, frame, i) {
+          const dist = frame.CarIdxLapDistPct?.[i];
+          if (dist !== undefined && (dist >= 0 || fallback)) {
+            return wrapChange(prev, dist);
+          }
+        }
+      `,
+      errors: [{ messageId: "unguarded" }],
+    },
+    {
+      name: "ternary that uses the slot on the unsafe branch",
+      filename: "packages/core/src/lap-tracker.ts",
+      code: `
+        function carCrossed(prev, frame, i) {
+          const dist = frame.CarIdxLapDistPct?.[i];
+          return dist !== undefined && dist >= 0 ? null : wrapChange(prev, dist);
+        }
+      `,
+      errors: [{ messageId: "unguarded" }],
+    },
+    {
+      name: "destructured telemetry parameter keeps the array name",
+      filename: "packages/core/src/lap-tracker.ts",
+      code: `
+        function f({ CarIdxLapDistPct }, i) {
+          return CarIdxLapDistPct[i] + 1;
+        }
+      `,
+      errors: [{ messageId: "unguarded" }],
+    },
+    {
+      name: "renamed destructured telemetry parameter",
+      filename: "packages/core/src/lap-tracker.ts",
+      code: `
+        function f({ CarIdxLapDistPct: dists }, i) {
+          return dists[i] + 1;
+        }
+      `,
+      errors: [{ messageId: "unguarded" }],
+    },
+    {
+      name: "nested destructured telemetry parameter",
+      filename: "packages/core/src/lap-tracker.ts",
+      code: `
+        function f({ frame: { CarIdxLapDistPct } }, i) {
+          return CarIdxLapDistPct[i] + 1;
+        }
+      `,
+      errors: [{ messageId: "unguarded" }],
+    },
+    {
+      name: "defaulted destructured telemetry parameter",
+      filename: "packages/core/src/lap-tracker.ts",
+      code: `
+        function f({ CarIdxLapDistPct = [] }, i) {
+          return CarIdxLapDistPct[i] + 1;
+        }
+      `,
+      errors: [{ messageId: "unguarded" }],
+    },
+    {
+      name: "renamed defaulted destructured telemetry parameter",
+      filename: "packages/core/src/lap-tracker.ts",
+      code: `
+        function f({ CarIdxLapDistPct: dists = [] }, i) {
+          return dists[i] + 1;
+        }
+      `,
+      errors: [{ messageId: "unguarded" }],
+    },
+    ...polarityTableInvalid(),
   ],
 });

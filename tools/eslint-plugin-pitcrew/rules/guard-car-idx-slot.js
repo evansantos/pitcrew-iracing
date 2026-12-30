@@ -41,6 +41,7 @@ function unwrap(node) {
   while (
     current &&
     (current.type === "ChainExpression" ||
+      current.type === "ParenthesizedExpression" ||
       current.type === "TSNonNullExpression" ||
       current.type === "TSAsExpression" ||
       current.type === "TSTypeAssertion" ||
@@ -204,30 +205,127 @@ function comparisonAgainst(node, target) {
   };
 }
 
+function isNumericComparison(node, target) {
+  return comparisonAgainst(node, target) != null;
+}
+
+function comparisonAgainstName(node, name) {
+  const current = unwrap(node);
+  if (current == null || current.type !== "BinaryExpression") {
+    return null;
+  }
+  if (FLIPPED[current.operator] == null) {
+    return null;
+  }
+  const left = unwrap(current.left);
+  const right = unwrap(current.right);
+  const leftIsTarget = left?.type === "Identifier" && left.name === name;
+  const rightIsTarget = right?.type === "Identifier" && right.name === name;
+  if (!leftIsTarget && !rightIsTarget) {
+    return null;
+  }
+  const literal = numericLiteral(leftIsTarget ? right : left);
+  if (literal == null) {
+    return null;
+  }
+  return {
+    operator: leftIsTarget ? current.operator : FLIPPED[current.operator],
+    literal,
+  };
+}
+
+function comparisonHolds(operator, value, literal) {
+  switch (operator) {
+    case "<":
+      return value < literal;
+    case ">":
+      return value > literal;
+    case "<=":
+      return value <= literal;
+    case ">=":
+      return value >= literal;
+    case "===":
+    case "==":
+      return value === literal;
+    case "!==":
+    case "!=":
+      return value !== literal;
+    default:
+      return false;
+  }
+}
+
+function comparisonImpliesNotSentinel(operator, literal, polarity) {
+  const sentinelHolds = comparisonHolds(operator, -1, literal);
+  return polarity ? !sentinelHolds : sentinelHolds;
+}
+
+function isGuardCallNamed(node, name) {
+  const current = unwrap(node);
+  if (current == null || current.type !== "CallExpression") {
+    return false;
+  }
+  const callee = unwrap(current.callee);
+  if (callee?.type !== "Identifier" || !GUARD_CALLEES.has(callee.name)) {
+    return false;
+  }
+  return current.arguments.some((arg) => {
+    const value = unwrap(arg);
+    return value?.type === "Identifier" && value.name === name;
+  });
+}
+
 /**
- * True when the comparison can reject the -1 empty slot. An upper bound
- * such as `dist > 1` or `dist <= 1` does not: -1 still satisfies it or
- * falls through an early return that only checks the top of the range.
+ * True when knowing `expr` is `polarity` implies the named slot is not -1.
+ * Negation flips polarity. `&&` true needs any excluding conjunct; `&&`
+ * false needs every negated conjunct to exclude. `||` true needs every
+ * disjunct to exclude; `||` false needs any disjunct's falsity to exclude.
+ * Unknown sub-expressions do not exclude.
  */
-function excludesEmptySlot(node, target) {
-  const comparison = comparisonAgainst(node, target);
-  if (comparison == null) {
+function impliesNotSentinel(expr, name, polarity) {
+  const current = unwrap(expr);
+  if (current == null) {
     return false;
   }
-  const { operator, literal } = comparison;
-  if (literal === -1) {
-    return ["===", "!==", "==", "!=", "<=", ">"].includes(operator);
+  if (current.type === "UnaryExpression" && current.operator === "!") {
+    return impliesNotSentinel(current.argument, name, !polarity);
   }
-  if (literal > 0) {
-    return false;
+  if (current.type === "LogicalExpression") {
+    if (current.operator === "&&") {
+      if (polarity) {
+        return (
+          impliesNotSentinel(current.left, name, true) ||
+          impliesNotSentinel(current.right, name, true)
+        );
+      }
+      return (
+        impliesNotSentinel(current.left, name, false) &&
+        impliesNotSentinel(current.right, name, false)
+      );
+    }
+    if (current.operator === "||") {
+      if (polarity) {
+        return (
+          impliesNotSentinel(current.left, name, true) &&
+          impliesNotSentinel(current.right, name, true)
+        );
+      }
+      return (
+        impliesNotSentinel(current.left, name, false) ||
+        impliesNotSentinel(current.right, name, false)
+      );
+    }
   }
-  if (literal === 0) {
-    return ["<", "<=", ">", ">="].includes(operator);
+  if (isGuardCallNamed(current, name)) {
+    return polarity === true;
   }
-  // Thresholds in (-1, 0] still reject -1. Values <= -1 do not: an early
-  // return on `dist < -2` or `dist < -1` lets the empty slot through.
-  if (literal > -1 && literal <= 0) {
-    return ["<", "<=", ">", ">="].includes(operator);
+  const comparison = comparisonAgainstName(current, name);
+  if (comparison != null) {
+    return comparisonImpliesNotSentinel(
+      comparison.operator,
+      comparison.literal,
+      polarity,
+    );
   }
   return false;
 }
@@ -272,30 +370,157 @@ function walk(node, visit) {
   }
 }
 
-function identifierGuarded(scope, name) {
-  let guarded = false;
-  walk(scope.body ?? scope, (node) => {
-    if (guarded) {
-      return;
+function isInside(node, ancestor) {
+  let current = node;
+  while (current) {
+    if (current === ancestor) {
+      return true;
     }
-    if (node.type === "Identifier" && node.name === name) {
-      const parent = node.parent;
-      if (excludesEmptySlot(parent, node) || isGuardCall(parent, node)) {
-        guarded = true;
+    current = current.parent;
+  }
+  return false;
+}
+
+function statementAlwaysExits(node) {
+  if (node == null) {
+    return false;
+  }
+  if (
+    node.type === "ReturnStatement" ||
+    node.type === "ThrowStatement" ||
+    node.type === "ContinueStatement" ||
+    node.type === "BreakStatement"
+  ) {
+    return true;
+  }
+  if (node.type === "BlockStatement") {
+    return (
+      node.body.length > 0 &&
+      statementAlwaysExits(node.body[node.body.length - 1])
+    );
+  }
+  if (node.type === "IfStatement") {
+    return (
+      statementAlwaysExits(node.consequent) &&
+      statementAlwaysExits(node.alternate)
+    );
+  }
+  return false;
+}
+
+function useIsGuarded(use, name) {
+  let child = use;
+  let node = use.parent;
+  while (node) {
+    if (isGuardCall(node, use)) {
+      return true;
+    }
+    if (node.type === "IfStatement") {
+      if (
+        isInside(child, node.consequent) &&
+        impliesNotSentinel(node.test, name, true)
+      ) {
+        return true;
+      }
+      if (
+        node.alternate &&
+        isInside(child, node.alternate) &&
+        impliesNotSentinel(node.test, name, false)
+      ) {
+        return true;
       }
     }
-    if (node.type === "CallExpression") {
-      const callee = unwrap(node.callee);
-      if (callee?.type === "Identifier" && GUARD_CALLEES.has(callee.name)) {
+    if (node.type === "ConditionalExpression") {
+      if (
+        isInside(child, node.consequent) &&
+        impliesNotSentinel(node.test, name, true)
+      ) {
+        return true;
+      }
+      if (
+        isInside(child, node.alternate) &&
+        impliesNotSentinel(node.test, name, false)
+      ) {
+        return true;
+      }
+    }
+    if (
+      node.type === "LogicalExpression" &&
+      node.operator === "&&" &&
+      isInside(child, node.right) &&
+      impliesNotSentinel(node.left, name, true)
+    ) {
+      return true;
+    }
+    if (
+      node.type === "LogicalExpression" &&
+      node.operator === "||" &&
+      isInside(child, node.right) &&
+      impliesNotSentinel(node.left, name, false)
+    ) {
+      return true;
+    }
+    if (node.type === "BlockStatement" || node.type === "Program") {
+      const index = node.body.findIndex(
+        (stmt) => stmt === child || isInside(use, stmt),
+      );
+      for (let i = 0; i < index; i += 1) {
+        const stmt = node.body[i];
         if (
-          node.arguments.some(
-            (arg) =>
-              unwrap(arg)?.type === "Identifier" && unwrap(arg).name === name,
-          )
+          stmt.type === "IfStatement" &&
+          stmt.alternate == null &&
+          statementAlwaysExits(stmt.consequent) &&
+          impliesNotSentinel(stmt.test, name, false)
         ) {
-          guarded = true;
+          return true;
         }
       }
+    }
+    if (
+      node.type === "FunctionDeclaration" ||
+      node.type === "FunctionExpression" ||
+      node.type === "ArrowFunctionExpression"
+    ) {
+      break;
+    }
+    child = node;
+    node = node.parent;
+  }
+  return false;
+}
+
+function identifierUsesGuarded(scope, name, declId) {
+  let guarded = true;
+  walk(scope.body ?? scope, (node) => {
+    if (!guarded) {
+      return;
+    }
+    if (node.type !== "Identifier" || node.name !== name) {
+      return;
+    }
+    if (sameNode(node, declId)) {
+      return;
+    }
+    const parent = node.parent;
+    if (
+      isUndefinedCheck(parent, node) ||
+      isNumericComparison(parent, node) ||
+      isGuardCall(parent, node)
+    ) {
+      return;
+    }
+    if (
+      parent?.type === "CallExpression" &&
+      parent.callee?.type === "MemberExpression" &&
+      parent.callee.object?.name === "Number" &&
+      (parent.callee.property?.name === "isFinite" ||
+        parent.callee.property?.name === "isInteger") &&
+      parent.arguments.includes(node)
+    ) {
+      return;
+    }
+    if (!useIsGuarded(node, name)) {
+      guarded = false;
     }
   });
   return guarded;
@@ -316,7 +541,7 @@ function identifierUsedAsValue(scope, name, declId) {
     const parent = node.parent;
     if (
       isUndefinedCheck(parent, node) ||
-      excludesEmptySlot(parent, node) ||
+      isNumericComparison(parent, node) ||
       isGuardCall(parent, node)
     ) {
       return;
@@ -325,7 +550,8 @@ function identifierUsedAsValue(scope, name, declId) {
       parent?.type === "CallExpression" &&
       parent.callee?.type === "MemberExpression" &&
       parent.callee.object?.name === "Number" &&
-      parent.callee.property?.name === "isFinite" &&
+      (parent.callee.property?.name === "isFinite" ||
+        parent.callee.property?.name === "isInteger") &&
       parent.arguments.includes(node)
     ) {
       return;
@@ -391,6 +617,60 @@ function callbackParam(sourceCode, node, methods) {
   return null;
 }
 
+function bindingIdentifier(node) {
+  const current = unwrap(node);
+  if (current?.type === "Identifier") {
+    return current;
+  }
+  if (current?.type === "AssignmentPattern") {
+    return bindingIdentifier(current.left);
+  }
+  if (current?.type === "RestElement") {
+    return bindingIdentifier(current.argument);
+  }
+  return null;
+}
+
+function patternBindsSlotArray(pattern, name) {
+  if (pattern == null) {
+    return false;
+  }
+  if (pattern.type === "AssignmentPattern") {
+    return patternBindsSlotArray(pattern.left, name);
+  }
+  if (pattern.type === "RestElement") {
+    return patternBindsSlotArray(pattern.argument, name);
+  }
+  if (pattern.type === "ObjectPattern") {
+    for (const prop of pattern.properties) {
+      if (prop.type === "RestElement") {
+        if (patternBindsSlotArray(prop.argument, name)) {
+          return true;
+        }
+        continue;
+      }
+      if (prop.type !== "Property") {
+        continue;
+      }
+      const bound = bindingIdentifier(prop.value);
+      if (SLOT_ARRAYS.has(propertyName(prop.key)) && bound?.name === name) {
+        return true;
+      }
+      if (patternBindsSlotArray(prop.value, name)) {
+        return true;
+      }
+    }
+  }
+  if (pattern.type === "ArrayPattern") {
+    for (const element of pattern.elements) {
+      if (patternBindsSlotArray(element, name)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function aliasIsSlotArray(sourceCode, node, visited = new Set()) {
   const current = unwrap(node);
   if (current?.type !== "Identifier") {
@@ -402,6 +682,21 @@ function aliasIsSlotArray(sourceCode, node, visited = new Set()) {
   }
   visited.add(variable);
   for (const def of variable.defs) {
+    if (def.type === "Parameter") {
+      if (
+        def.name?.type === "Identifier" &&
+        def.name.name === current.name &&
+        SLOT_ARRAYS.has(def.name.name)
+      ) {
+        return true;
+      }
+      for (const param of def.node?.params ?? []) {
+        if (patternBindsSlotArray(param, current.name)) {
+          return true;
+        }
+      }
+      continue;
+    }
     const declarator = def.node;
     if (declarator?.type !== "VariableDeclarator") {
       continue;
@@ -412,17 +707,8 @@ function aliasIsSlotArray(sourceCode, node, visited = new Set()) {
     ) {
       return true;
     }
-    if (declarator.id.type === "ObjectPattern") {
-      for (const prop of declarator.id.properties) {
-        if (
-          prop.type === "Property" &&
-          SLOT_ARRAYS.has(propertyName(prop.key)) &&
-          prop.value.type === "Identifier" &&
-          prop.value.name === current.name
-        ) {
-          return true;
-        }
-      }
+    if (patternBindsSlotArray(declarator.id, current.name)) {
+      return true;
     }
   }
   return false;
@@ -513,8 +799,8 @@ const rule = {
         return;
       }
       if (
-        excludesEmptySlot(parent, subject) ||
-        excludesEmptySlot(parent, node)
+        isNumericComparison(parent, subject) ||
+        isNumericComparison(parent, node)
       ) {
         return;
       }
@@ -527,7 +813,7 @@ const rule = {
         if (!identifierUsedAsValue(scope, declared.name, declared)) {
           return;
         }
-        if (identifierGuarded(scope, declared.name)) {
+        if (identifierUsesGuarded(scope, declared.name, declared)) {
           return;
         }
         report(node, arrayNameOf(node));
@@ -543,7 +829,7 @@ const rule = {
       if (!identifierUsedAsValue(scope, param.name, param)) {
         return;
       }
-      if (identifierGuarded(scope, param.name)) {
+      if (identifierUsesGuarded(scope, param.name, param)) {
         return;
       }
       report(param, "CarIdx");
