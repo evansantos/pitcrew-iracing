@@ -48,6 +48,16 @@ export const selectDriverName = (s: LiveState) =>
 
 export const selectSessionInfo = (s: LiveState) => s.sessionInfo;
 export const selectStrategy = (s: LiveState) => s.strategy;
+/** The rivals block from the latest strategy message, or null before any. */
+export const selectRivals = (s: LiveState) => s.strategy?.rivals ?? null;
+export const selectLapDistPct = (s: LiveState) =>
+  s.snapshot?.lapDistPct ?? null;
+export const selectSnapshotOpponents = (s: LiveState) =>
+  s.snapshot?.opponents ?? null;
+export const selectPlayerCarNumber = (s: LiveState) =>
+  s.sessionInfo?.player.carNumber ?? null;
+export const selectPlayerOwnName = (s: LiveState) =>
+  s.sessionInfo?.player.displayName ?? s.snapshot?.player.displayName ?? null;
 /**
  * When the plan on screen was sent, on this viewer's clock. Null once the view
  * has ended: the status line says so, and no newer plan is due.

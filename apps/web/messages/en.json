@@ -130,6 +130,57 @@
       "unavailable": "The PitCrew server address isn't set, so live data can't load."
     }
   },
+  "opponents": {
+    "title": "Opponents",
+    "waiting": "No opponent data on this stream yet.",
+    "playerClassUnknown": "Rivals need your car class. This relay hasn't sent it yet.",
+    "empty": "No cars in this class.",
+    "classFilter": "Class",
+    "allClasses": "All",
+    "pos": "Pos",
+    "classPos": "Class",
+    "number": "#",
+    "driverCol": "Driver",
+    "driver": "Driver {carIdx}",
+    "you": "(You)",
+    "gap": "Gap",
+    "interval": "Int",
+    "lastLap": "Last",
+    "bestLap": "Best",
+    "pace": "Pace",
+    "pit": "Pit",
+    "inPit": "Pit",
+    "none": "—",
+    "noLap": "--:--.---",
+    "undercut": "Undercut",
+    "overcut": "Overcut",
+    "viable": "Viable",
+    "notViable": "Not viable",
+    "gain": "Gain {gain}",
+    "undercutPenalty": "Undercut: you pit this lap. The out-lap penalty is taken off your gain.",
+    "overcutPenalty": "Overcut: you stay out. The out-lap penalty is added to the car ahead's out lap.",
+    "maneuverReason": {
+      "player_not_classified": "You are not classified yet.",
+      "no_car_ahead": "No car ahead in class.",
+      "no_gap": "No gap to the car ahead yet.",
+      "no_degradation_model": "Not enough laps yet to model tyre drop-off.",
+      "no_pace": "Need recent pace for both cars.",
+      "stint_unknown": "The current stint start was not seen."
+    },
+    "lastUpdate": {
+      "second": "Last update {count, plural, one {# second} other {# seconds}} ago.",
+      "minute": "Last update {count, plural, one {# minute} other {# minutes}} ago.",
+      "hour": "Last update {count, plural, one {# hour} other {# hours}} ago."
+    },
+    "outOfDate": "The pit calls may be out of date."
+  },
+  "trackMap": {
+    "title": "Track map",
+    "waiting": "No track positions on this stream yet.",
+    "you": "You",
+    "others": "Opponents",
+    "schematic": "Schematic oval, not the real circuit."
+  },
   "glance": {
     "metaTitle": "Glance · PitCrew",
     "title": "Glance",
