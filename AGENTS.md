@@ -185,24 +185,27 @@ lookup matches only `endedAt` null, so a repeated key reuses a recording
 only while that session is still open. After the earlier recording ends,
 the same key gets a new one.
 
-A key change finishes only the relay connection's original session
-(`message.sessionId`, fixed by ingest for that connection), and only when
-that row already has a different non-null key (`recordingSession` in
-`apps/server/src/recording.ts`). On the first key change that original
-session is the recording the socket is writing to, so that recording is
-finished. It does not finish the recording the socket is currently
-writing to when that recording is different from the connection's
-original session. `onSessionInfo` drains the previous recording's buffer
-when the socket moves; drain does not set `endedAt`. Recordings opened
-later stay open: after a second key change on the same connection
-(practice, then qualifying, then race), after a reconnect that reused an
-open recording and then saw a new key, and after a key change that
-follows a Lap-restart split. A later `session.info` with that leftover
-key reuses the open recording. Retention ends leftover recordings that
-nothing reuses. A later connection that reuses a leftover key and drops
-`Lap` by more than two also ends that leftover recording in
-`splitRecording`. That leftover-open behaviour is a known gap; a ticket
-for the recorder will follow.
+A key change finishes the recording the socket was writing to, and any
+leftover open recording for that connection, when that row has a
+different non-null key and no socket still maps to it (`onSessionInfo`
+in `apps/server/src/recording.ts`). The check runs after the socket
+switches, so two sockets that both leave a shared recording end it once
+the last one departs, and the recording stays open while either still
+maps to it. The recording checked is the one `mapOpenSocket` replaced,
+which can differ from the mapping captured before a split remapped the
+socket. That includes a second key change on the same connection, a
+reconnect that reused an open recording and then saw a new key, and a
+key change after a Lap-restart split. The connection's original session
+is finished on that same rule when it is still open with a different
+non-null key and no socket maps to it, including when the socket had
+already moved to a later recording. `onSessionInfo` drains the previous
+recording's buffer when the socket moves; drain does not set `endedAt`.
+A disconnect only drains. The key lookup still matches only `endedAt`
+null, so a later `session.info` with a finished key opens a new
+recording. An ended row is not reused as the connection's current
+session. A `session.info` that already read an open row looks it up
+again if that recording ended before the socket was mapped. Ending a
+recording sets `endedAt` only while that column is still null.
 
 Separately, the first `session.info` on an unkeyed connection finishes
 that original placeholder when it reuses another open recording. That

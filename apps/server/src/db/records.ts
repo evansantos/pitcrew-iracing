@@ -186,7 +186,11 @@ export async function endOwnedSession(
     .update(sessions)
     .set({ endedAt })
     .where(
-      and(eq(sessions.ownerUserId, ownerUserId), eq(sessions.id, sessionId)),
+      and(
+        eq(sessions.ownerUserId, ownerUserId),
+        eq(sessions.id, sessionId),
+        isNull(sessions.endedAt),
+      ),
     );
 }
 
