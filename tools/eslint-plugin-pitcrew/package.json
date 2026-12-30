@@ -1,0 +1,6 @@
+{
+  "name": "eslint-plugin-pitcrew",
+  "private": true,
+  "type": "module",
+  "exports": "./index.js"
+}

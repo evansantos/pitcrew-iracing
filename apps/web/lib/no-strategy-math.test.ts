@@ -63,13 +63,13 @@ function sourceFiles(dir: string): string[] {
       found.push(...sourceFiles(path));
       continue;
     }
-    if (!/\.(ts|tsx)$/.test(name)) {
+    if (!/\.(ts|tsx|mts|cts)$/.test(name)) {
       continue;
     }
-    if (name.endsWith(".test.ts") || name.endsWith(".test.tsx")) {
+    if (/\.test\.(ts|tsx|mts|cts)$/.test(name)) {
       continue;
     }
-    if (name === "test-fixtures.ts") {
+    if (name === "test-fixtures.ts" || name === "test-fixtures.mts") {
       continue;
     }
     found.push(path);

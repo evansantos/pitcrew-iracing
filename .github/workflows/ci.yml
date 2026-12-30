@@ -143,10 +143,14 @@ jobs:
           docker exec pitcrew-postgres psql --username pitcrew --dbname pitcrew \
             --tuples-only --command "select to_regclass('public.relay_pairing_codes');" | grep relay_pairing_codes
 
-      - name: Biome is the only linter
+      - name: Biome formats; ESLint runs repo rules
         run: |
-          if git grep -nE '"eslint"|"prettier"' -- '*.json' ':!pnpm-lock.yaml'; then
-            echo "ESLint or Prettier is still a dependency."
+          if git grep -nE '"prettier"' -- '*.json' ':!pnpm-lock.yaml'; then
+            echo "Prettier is still a dependency."
+            exit 1
+          fi
+          if [ ! -f eslint.config.mjs ]; then
+            echo "eslint.config.mjs is required so pnpm lint runs the review rules."
             exit 1
           fi
           if git grep -nE 'ignoreBuildErrors|ignoreDuringBuilds' -- '*.ts' '*.mts' '*.mjs' '*.js'; then
