@@ -3886,6 +3886,66 @@ describe("session changes (EVA-66)", () => {
     ...extra,
   });
 
+  const pushFormationFrame = (
+    frames: TrackerFrame[],
+    timeS: number,
+    sessionNum: number | undefined,
+    player: number,
+    leader: number,
+    state: number,
+    leaderLastLap: number,
+  ) => {
+    const next: TrackerFrame = {
+      SessionTime: timeS,
+      Lap: 2,
+      LapDistPct: player,
+      FuelLevel: 40 - timeS / 30,
+      SessionState: state,
+      SessionFlags: GREEN_FLAGS,
+      SessionLapsRemainEx: 32767,
+      SessionTimeRemain: 3600 - timeS,
+      OnPitRoad: false,
+      CarIdxLapDistPct: [player < 0 ? 0.2 : player, leader],
+      CarIdxPosition: [2, 1],
+      CarIdxLastLapTime: [-1, leaderLastLap],
+      CarIdxOnPitRoad: [false, false],
+    };
+    if (sessionNum !== undefined) {
+      next.SessionNum = sessionNum;
+    }
+    frames.push(next);
+  };
+
+  const pushRacingLaps = (
+    frames: TrackerFrame[],
+    startS: number,
+    sessionNum: number | undefined,
+    leaderLastLap: number,
+    leaderAtStart = 0,
+  ) => {
+    const playerLap = 60 * HZ;
+    pushFormationFrame(
+      frames,
+      startS,
+      sessionNum,
+      0,
+      leaderAtStart,
+      SDK_STATE_RACING,
+      leaderLastLap,
+    );
+    for (let sample = 1; sample <= playerLap * 2; sample += 1) {
+      pushFormationFrame(
+        frames,
+        startS + sample / HZ,
+        sessionNum,
+        (sample % playerLap) / playerLap,
+        leaderAtStart + ((0.4 - leaderAtStart) * sample) / playerLap,
+        SDK_STATE_RACING,
+        leaderLastLap,
+      );
+    }
+  };
+
   it("sees a session change right after an invalid frame", () => {
     const tracked = trackLaps([
       at(0, 0.9, { SessionNum: 1 }),
@@ -4348,6 +4408,439 @@ describe("session changes (EVA-66)", () => {
       kind: "timed",
       leaderLapTimeS: 96,
       leaderLapTimeSource: "sdk_last_lap",
+    });
+  });
+
+  it("keeps a tagged formation observation when later frames omit SessionNum", () => {
+    // EVA-113: invalid formation with SessionNum 2, then invalid formation
+    // with no SessionNum, then valid racing frames with no SessionNum.
+    // Before #79 the observation stayed and lapsLeft was
+    // unknown_leader_lap_time. After #79 the tag 2 !== null drop used the
+    // 150 s pace LastLapTime. A missing SessionNum is not a different
+    // session.
+    const frames: TrackerFrame[] = [];
+    pushFormationFrame(frames, 0, 2, -1, 0.2, 3, -1);
+    const formed = trackLaps(frames, { playerCarIdx: PLAYER });
+    expect(formed.state.started).toBe(false);
+    expect(formed.state.sawNonRacing).toBe(true);
+    expect(formed.state.sawNonRacingSessionNum).toBe(2);
+
+    pushFormationFrame(frames, 1 / HZ, undefined, -1, 0.21, 3, -1);
+    const untaggedInvalid = trackLaps(frames, { playerCarIdx: PLAYER });
+    expect(untaggedInvalid.state.sawNonRacing).toBe(true);
+    expect(untaggedInvalid.state.sawNonRacingSessionNum).toBe(2);
+
+    const greenAt = 2 / HZ;
+    pushRacingLaps(frames, greenAt, undefined, 150);
+    const raced = trackLaps(frames, { playerCarIdx: PLAYER });
+    const last = frames[frames.length - 1] as TrackerFrame;
+    expect(raced.state.sawNonRacing).toBe(true);
+    expect(raced.state.sawNonRacingSessionNum).toBe(2);
+    expect(raced.state.cars[1]?.lapTimes).toEqual([]);
+    expect(playerLapTimeS(raced.state)).toBeCloseTo(60, 9);
+    expect(lapsLeft(raced.state, last)).toEqual({
+      status: "unknown",
+      reasons: ["unknown_leader_lap_time"],
+    });
+  });
+
+  it("keeps an untagged formation observation when later valid frames carry SessionNum", () => {
+    // Reverse mix of the EVA-113 sequence, and the order #79 already
+    // kept when invalid frames omitted SessionNum before tagged valid
+    // frames. A null tag is not a different session from SessionNum 2.
+    const frames: TrackerFrame[] = [];
+    pushFormationFrame(frames, 0, undefined, -1, 0.2, 3, -1);
+    const formed = trackLaps(frames, { playerCarIdx: PLAYER });
+    expect(formed.state.started).toBe(false);
+    expect(formed.state.sawNonRacing).toBe(true);
+    expect(formed.state.sawNonRacingSessionNum).toBeNull();
+
+    const greenAt = 1 / HZ;
+    pushRacingLaps(frames, greenAt, 2, 150);
+    const raced = trackLaps(frames, { playerCarIdx: PLAYER });
+    const last = frames[frames.length - 1] as TrackerFrame;
+    expect(raced.state.sessionNum).toBe(2);
+    expect(raced.state.sawNonRacing).toBe(true);
+    expect(raced.state.cars[1]?.lapTimes).toEqual([]);
+    expect(playerLapTimeS(raced.state)).toBeCloseTo(60, 9);
+    expect(lapsLeft(raced.state, last)).toEqual({
+      status: "unknown",
+      reasons: ["unknown_leader_lap_time"],
+    });
+  });
+
+  it("does not treat a missing SessionNum as a session change after a tagged start", () => {
+    // Direct callers can omit SessionNum. After a tagged formation start,
+    // an untagged valid racing frame must keep the observation and must
+    // not reset the session. A later tagged frame of another session
+    // still drops the observation.
+    const frames: TrackerFrame[] = [];
+    pushFormationFrame(frames, 0, 2, 0.2, 0.2, 3, -1);
+    const formed = trackLaps(frames, { playerCarIdx: PLAYER });
+    expect(formed.state.started).toBe(true);
+    expect(formed.state.sessionNum).toBe(2);
+    expect(formed.state.sawNonRacing).toBe(true);
+    expect(formed.state.sawNonRacingSessionNum).toBe(2);
+
+    pushFormationFrame(
+      frames,
+      0.1,
+      undefined,
+      0.21,
+      0.21,
+      SDK_STATE_RACING,
+      150,
+    );
+    const untagged = trackLaps(frames, { playerCarIdx: PLAYER });
+    expect(untagged.state.sessionNum).toBe(2);
+    expect(untagged.state.sawNonRacing).toBe(true);
+    expect(untagged.state.sawNonRacingSessionNum).toBe(2);
+    expect(untagged.state.lap.reasons).not.toContain("session_change");
+
+    const greenAt = 0.2;
+    pushRacingLaps(frames, greenAt, undefined, 150);
+    const raced = trackLaps(frames, { playerCarIdx: PLAYER });
+    const last = frames[frames.length - 1] as TrackerFrame;
+    expect(raced.state.sawNonRacing).toBe(true);
+    expect(lapsLeft(raced.state, last)).toEqual({
+      status: "unknown",
+      reasons: ["unknown_leader_lap_time"],
+    });
+
+    const nextSessionAt = greenAt + (60 * HZ * 2 + 1) / HZ;
+    pushFormationFrame(frames, nextSessionAt, 3, 0, 0.4, SDK_STATE_RACING, 96);
+    const playerLap = 60 * HZ;
+    for (let sample = 1; sample <= playerLap * 2; sample += 1) {
+      pushFormationFrame(
+        frames,
+        nextSessionAt + sample / HZ,
+        3,
+        (sample % playerLap) / playerLap,
+        0.4 + (0.15 * sample) / playerLap,
+        SDK_STATE_RACING,
+        96,
+      );
+    }
+    const nextSession = trackLaps(frames, { playerCarIdx: PLAYER });
+    const nextLast = frames[frames.length - 1] as TrackerFrame;
+    expect(nextSession.state.sessionNum).toBe(3);
+    expect(nextSession.state.sawNonRacing).toBe(false);
+    expect(lapsLeft(nextSession.state, nextLast)).toMatchObject({
+      status: "ok",
+      kind: "timed",
+      leaderLapTimeS: 96,
+      leaderLapTimeSource: "sdk_last_lap",
+    });
+  });
+
+  it("does not treat the first tagged SessionNum as a session change after an untagged start", () => {
+    // Reverse of the started mixed-tag case: formation with no SessionNum,
+    // then valid racing frames with SessionNum 2. The first known tag is
+    // not a different session, so the pace observation stays.
+    const frames: TrackerFrame[] = [];
+    pushFormationFrame(frames, 0, undefined, 0.2, 0.2, 3, -1);
+    const formed = trackLaps(frames, { playerCarIdx: PLAYER });
+    expect(formed.state.started).toBe(true);
+    expect(formed.state.sessionNum).toBeNull();
+    expect(formed.state.sawNonRacing).toBe(true);
+    expect(formed.state.sawNonRacingSessionNum).toBeNull();
+
+    const greenAt = 0.1;
+    pushFormationFrame(frames, greenAt, 2, 0.21, 0.21, SDK_STATE_RACING, 150);
+    const firstTagged = trackLaps(frames, { playerCarIdx: PLAYER });
+    expect(firstTagged.state.sessionNum).toBe(2);
+    expect(firstTagged.state.sawNonRacing).toBe(true);
+    expect(firstTagged.state.lap.reasons).not.toContain("session_change");
+
+    const playerLap = 60 * HZ;
+    for (let sample = 1; sample <= playerLap * 2; sample += 1) {
+      pushFormationFrame(
+        frames,
+        greenAt + sample / HZ,
+        2,
+        (sample % playerLap) / playerLap,
+        (0.4 * sample) / playerLap,
+        SDK_STATE_RACING,
+        150,
+      );
+    }
+    const raced = trackLaps(frames, { playerCarIdx: PLAYER });
+    const last = frames[frames.length - 1] as TrackerFrame;
+    expect(raced.state.sawNonRacing).toBe(true);
+    expect(raced.state.sawNonRacingSessionNum).toBe(2);
+    expect(lapsLeft(raced.state, last)).toEqual({
+      status: "unknown",
+      reasons: ["unknown_leader_lap_time"],
+    });
+  });
+
+  it("keeps a session-2 formation observation when the next valid frame omits SessionNum", () => {
+    // Last valid session is 1, then invalid session-2 formation. The next
+    // valid frame omits SessionNum. Comparing the tag 2 with the preserved
+    // session 1 would drop the observation and use the 150 s pace lap.
+    const frames: TrackerFrame[] = [];
+    pushFormationFrame(frames, 0, 1, 0.2, 0.2, SDK_STATE_RACING, 96);
+    pushFormationFrame(frames, 0.1, 2, -1, 0.21, 3, -1);
+    const formed = trackLaps(frames, { playerCarIdx: PLAYER });
+    expect(formed.state.sessionNum).toBe(1);
+    expect(formed.state.sawNonRacing).toBe(true);
+    expect(formed.state.sawNonRacingSessionNum).toBe(2);
+
+    const greenAt = 0.2;
+    pushFormationFrame(
+      frames,
+      greenAt,
+      undefined,
+      0.22,
+      0.22,
+      SDK_STATE_RACING,
+      150,
+    );
+    const untagged = trackLaps(frames, { playerCarIdx: PLAYER });
+    expect(untagged.state.sawNonRacing).toBe(true);
+    expect(untagged.state.sawNonRacingSessionNum).toBe(2);
+    expect(untagged.state.lap.reasons).not.toContain("session_change");
+
+    const playerLap = 60 * HZ;
+    for (let sample = 1; sample <= playerLap * 2; sample += 1) {
+      pushFormationFrame(
+        frames,
+        greenAt + sample / HZ,
+        undefined,
+        (sample % playerLap) / playerLap,
+        (0.4 * sample) / playerLap,
+        SDK_STATE_RACING,
+        150,
+      );
+    }
+    const raced = trackLaps(frames, { playerCarIdx: PLAYER });
+    const last = frames[frames.length - 1] as TrackerFrame;
+    expect(raced.state.sawNonRacing).toBe(true);
+    expect(lapsLeft(raced.state, last)).toEqual({
+      status: "unknown",
+      reasons: ["unknown_leader_lap_time"],
+    });
+  });
+
+  it("drops a kept mixed-tag formation observation on a later different SessionNum", () => {
+    // After the EVA-113 sequence the observation is still tagged 2 while
+    // valid frames omitted SessionNum. The first valid frame of session 3
+    // must drop that observation so LastLapTime 96 s can be used.
+    const frames: TrackerFrame[] = [];
+    pushFormationFrame(frames, 0, 2, -1, 0.2, 3, -1);
+    pushFormationFrame(frames, 1 / HZ, undefined, -1, 0.21, 3, -1);
+    pushFormationFrame(
+      frames,
+      2 / HZ,
+      undefined,
+      0.22,
+      0.22,
+      SDK_STATE_RACING,
+      150,
+    );
+    const mixed = trackLaps(frames, { playerCarIdx: PLAYER });
+    expect(mixed.state.started).toBe(true);
+    expect(mixed.state.sawNonRacing).toBe(true);
+    expect(mixed.state.sawNonRacingSessionNum).toBe(2);
+
+    const raceStart = 1;
+    pushFormationFrame(frames, raceStart, 3, 0, 0.4, SDK_STATE_RACING, 96);
+    const playerLap = 60 * HZ;
+    for (let sample = 1; sample <= playerLap * 2; sample += 1) {
+      pushFormationFrame(
+        frames,
+        raceStart + sample / HZ,
+        3,
+        (sample % playerLap) / playerLap,
+        0.4 + (0.15 * sample) / playerLap,
+        SDK_STATE_RACING,
+        96,
+      );
+    }
+    const raced = trackLaps(frames, { playerCarIdx: PLAYER });
+    const last = frames[frames.length - 1] as TrackerFrame;
+    expect(raced.state.sessionNum).toBe(3);
+    expect(raced.state.sawNonRacing).toBe(false);
+    expect(playerLapTimeS(raced.state)).toBeCloseTo(60, 9);
+    expect(lapsLeft(raced.state, last)).toMatchObject({
+      status: "ok",
+      kind: "timed",
+      leaderLapTimeS: 96,
+      leaderLapTimeSource: "sdk_last_lap",
+    });
+  });
+
+  it("keeps a session-2 formation tag when a later valid formation frame omits SessionNum", () => {
+    // Valid session 1, invalid session-2 formation, then a valid formation
+    // frame with no SessionNum. Tagging that frame with the preserved last
+    // valid session would retag 2 to 1. Explicit session-2 racing would
+    // then drop the observation and use the 150 s pace LastLapTime.
+    const frames: TrackerFrame[] = [];
+    pushFormationFrame(frames, 0, 1, 0.2, 0.2, SDK_STATE_RACING, 96);
+    pushFormationFrame(frames, 0.1, 2, -1, 0.21, 3, -1);
+    const formed = trackLaps(frames, { playerCarIdx: PLAYER });
+    expect(formed.state.sessionNum).toBe(1);
+    expect(formed.state.sawNonRacing).toBe(true);
+    expect(formed.state.sawNonRacingSessionNum).toBe(2);
+
+    pushFormationFrame(frames, 0.2, undefined, 0.22, 0.22, 3, -1);
+    const untaggedFormation = trackLaps(frames, { playerCarIdx: PLAYER });
+    expect(untaggedFormation.state.sawNonRacing).toBe(true);
+    expect(untaggedFormation.state.sawNonRacingSessionNum).toBe(2);
+
+    const greenAt = 0.3;
+    pushRacingLaps(frames, greenAt, 2, 150);
+    const raced = trackLaps(frames, { playerCarIdx: PLAYER });
+    const last = frames[frames.length - 1] as TrackerFrame;
+    expect(raced.state.sessionNum).toBe(2);
+    expect(raced.state.sawNonRacing).toBe(true);
+    expect(raced.state.sawNonRacingSessionNum).toBe(2);
+    expect(raced.state.cars[1]?.lapTimes).toEqual([]);
+    expect(playerLapTimeS(raced.state)).toBeCloseTo(60, 9);
+    expect(lapsLeft(raced.state, last)).toEqual({
+      status: "unknown",
+      reasons: ["unknown_leader_lap_time"],
+    });
+  });
+
+  it("keeps a session-2 formation observation when session 1 resumes after an untagged valid formation", () => {
+    // Same prefix as the retained-tag case, then session 1 racing resumes.
+    // The tracker had already started, so v2 keeps the formation
+    // observation and lapsLeft stays unknown_leader_lap_time.
+    const frames: TrackerFrame[] = [];
+    pushFormationFrame(frames, 0, 1, 0.2, 0.2, SDK_STATE_RACING, 96);
+    pushFormationFrame(frames, 0.1, 2, -1, 0.21, 3, -1);
+    pushFormationFrame(frames, 0.2, undefined, 0.22, 0.22, 3, -1);
+    const untaggedFormation = trackLaps(frames, { playerCarIdx: PLAYER });
+    expect(untaggedFormation.state.sawNonRacing).toBe(true);
+    expect(untaggedFormation.state.sawNonRacingSessionNum).toBe(2);
+
+    const raceStart = 1;
+    pushFormationFrame(frames, raceStart, 1, 0, 0.4, SDK_STATE_RACING, 96);
+    const playerLap = 60 * HZ;
+    for (let sample = 1; sample <= playerLap * 2; sample += 1) {
+      pushFormationFrame(
+        frames,
+        raceStart + sample / HZ,
+        1,
+        (sample % playerLap) / playerLap,
+        0.4 + (0.15 * sample) / playerLap,
+        SDK_STATE_RACING,
+        96,
+      );
+    }
+    const raced = trackLaps(frames, { playerCarIdx: PLAYER });
+    const last = frames[frames.length - 1] as TrackerFrame;
+    expect(raced.state.sessionNum).toBe(1);
+    expect(raced.state.sawNonRacing).toBe(true);
+    expect(playerLapTimeS(raced.state)).toBeCloseTo(60, 9);
+    expect(lapsLeft(raced.state, last)).toEqual({
+      status: "unknown",
+      reasons: ["unknown_leader_lap_time"],
+    });
+  });
+
+  it.each([3, 0])(
+    "keeps a started session-2 formation observation after an invalid session-%s formation",
+    (interveningSession) => {
+      // (a) valid s2 formation starts the tracker, then an invalid
+      // formation retags the observation. Returning to valid s2 racing
+      // must keep the observation, including when the invalid tag is 0.
+      const frames: TrackerFrame[] = [];
+      pushFormationFrame(frames, 0, 2, 0.2, 0.2, 3, -1);
+      const started = trackLaps(frames, { playerCarIdx: PLAYER });
+      expect(started.state.started).toBe(true);
+      expect(started.state.sawNonRacing).toBe(true);
+      expect(started.state.sawNonRacingSessionNum).toBe(2);
+
+      pushFormationFrame(frames, 0.1, interveningSession, -1, 0.21, 3, -1);
+      const retagged = trackLaps(frames, { playerCarIdx: PLAYER });
+      expect(retagged.state.sawNonRacing).toBe(true);
+      expect(retagged.state.sawNonRacingSessionNum).toBe(interveningSession);
+
+      const greenAt = 0.2;
+      pushRacingLaps(frames, greenAt, 2, 150);
+      const raced = trackLaps(frames, { playerCarIdx: PLAYER });
+      const last = frames[frames.length - 1] as TrackerFrame;
+      expect(raced.state.sessionNum).toBe(2);
+      expect(raced.state.sawNonRacing).toBe(true);
+      expect(raced.state.cars[1]?.lapTimes).toEqual([]);
+      expect(playerLapTimeS(raced.state)).toBeCloseTo(60, 9);
+      expect(lapsLeft(raced.state, last)).toEqual({
+        status: "unknown",
+        reasons: ["unknown_leader_lap_time"],
+      });
+    },
+  );
+
+  it("keeps a started session-2 formation observation when session 3 racing follows an invalid retag", () => {
+    // (b) continue (a) with valid s3 racing. v2 keeps the observation
+    // because the tracker had started, even though the invalid frame
+    // retagged it.
+    const frames: TrackerFrame[] = [];
+    pushFormationFrame(frames, 0, 2, 0.2, 0.2, 3, -1);
+    pushFormationFrame(frames, 0.1, 3, -1, 0.21, 3, -1);
+    const greenAt = 0.2;
+    pushRacingLaps(frames, greenAt, 2, 150);
+    const afterReturn = trackLaps(frames, { playerCarIdx: PLAYER });
+    expect(afterReturn.state.sessionNum).toBe(2);
+    expect(afterReturn.state.sawNonRacing).toBe(true);
+
+    const session3At = greenAt + (60 * HZ * 2 + 1) / HZ;
+    pushFormationFrame(frames, session3At, 3, 0, 0.4, SDK_STATE_RACING, 150);
+    const playerLap = 60 * HZ;
+    for (let sample = 1; sample <= playerLap * 2; sample += 1) {
+      pushFormationFrame(
+        frames,
+        session3At + sample / HZ,
+        3,
+        (sample % playerLap) / playerLap,
+        0.4 + (0.15 * sample) / playerLap,
+        SDK_STATE_RACING,
+        150,
+      );
+    }
+    const raced = trackLaps(frames, { playerCarIdx: PLAYER });
+    const last = frames[frames.length - 1] as TrackerFrame;
+    expect(raced.state.sessionNum).toBe(3);
+    expect(raced.state.sawNonRacing).toBe(true);
+    expect(playerLapTimeS(raced.state)).toBeCloseTo(60, 9);
+    expect(lapsLeft(raced.state, last)).toEqual({
+      status: "unknown",
+      reasons: ["unknown_leader_lap_time"],
+    });
+  });
+
+  it("keeps a session-1 formation observation after an invalid session-2 formation", () => {
+    // (c) valid s1 racing, valid s1 formation, invalid s2 formation, then
+    // valid s1 racing. The tracker had started, so v2 keeps the
+    // observation and lapsLeft stays unknown_leader_lap_time.
+    const frames: TrackerFrame[] = [];
+    pushFormationFrame(frames, 0, 1, 0.2, 0.2, SDK_STATE_RACING, 96);
+    const racing = trackLaps(frames, { playerCarIdx: PLAYER });
+    expect(racing.state.started).toBe(true);
+    expect(racing.state.sessionNum).toBe(1);
+
+    pushFormationFrame(frames, 0.1, 1, 0.21, 0.21, 3, -1);
+    const formed = trackLaps(frames, { playerCarIdx: PLAYER });
+    expect(formed.state.sawNonRacing).toBe(true);
+    expect(formed.state.sawNonRacingSessionNum).toBe(1);
+
+    pushFormationFrame(frames, 0.2, 2, -1, 0.22, 3, -1);
+    const retagged = trackLaps(frames, { playerCarIdx: PLAYER });
+    expect(retagged.state.sawNonRacing).toBe(true);
+    expect(retagged.state.sawNonRacingSessionNum).toBe(2);
+
+    const greenAt = 0.3;
+    pushRacingLaps(frames, greenAt, 1, 96);
+    const raced = trackLaps(frames, { playerCarIdx: PLAYER });
+    const last = frames[frames.length - 1] as TrackerFrame;
+    expect(raced.state.sessionNum).toBe(1);
+    expect(raced.state.sawNonRacing).toBe(true);
+    expect(playerLapTimeS(raced.state)).toBeCloseTo(60, 9);
+    expect(lapsLeft(raced.state, last)).toEqual({
+      status: "unknown",
+      reasons: ["unknown_leader_lap_time"],
     });
   });
 
