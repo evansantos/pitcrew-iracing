@@ -1106,9 +1106,11 @@ export function stepTracker(
     // SessionState below racing still counts: if every formation frame is
     // invalid (LapDistPct -1), sawNonRacing would otherwise stay false and
     // the pace-lap LastLapTime would be used after green.
-    // Invalid frames do not move sessionNum. Keep any formation observation
-    // until the next valid frame of a new session, which keeps it only when
-    // it belongs to that SessionNum.
+    // Invalid frames do not move sessionNum. Only the next valid frame of a
+    // new session resolves a pending formation observation, keeping it only
+    // when it belongs to that SessionNum. If the next valid frame returns to
+    // the previous session, an observation from intervening invalid frames
+    // can stay. That is conservative for fuel.
     // SessionNum is optional on TrackerFrame. When it is missing, tag a
     // formation observation with the session already recorded so it cannot
     // move onto the last valid frame's session. If nothing is pending, use
