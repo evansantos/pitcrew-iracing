@@ -137,10 +137,12 @@ capture confirms them (EVA-63).
   cool-down). Working assumption: the flag starts at the leader's finish.
   EVA-63 still has to verify whether the bit can precede the leader
   crossing. The player has taken it after crossing the line once the
-  leader has taken it. Cool-down means the session is over. The intended
-  rule is that inheriting P1 after the leader already took the flag does
-  not finish the player, including when P1 is inherited a frame or more
-  after a dropped flag returns (EVA-98).
+  leader has taken it. Cool-down means the session is over. Inheriting P1
+  after the leader already took the flag does not finish the player,
+  including when P1 is inherited a frame or more after a dropped flag
+  returns: `lastCheckered.leaderTaken` stays set across the drop, and
+  `nextCheckered` suppresses that late finish while the saved bit is true
+  (EVA-98).
 
 Open questions for a real GT3 capture (EVA-63), including follow-ups from
 EVA-78 / EVA-84:
@@ -176,15 +178,19 @@ A `SessionNum` change (practice → qualifying → race) is handled in
   racing) seen only on invalid frames is kept for that `SessionNum`.
 - `StrategyEngine` also starts a new tracker when `player.carIdx` changes.
 
-When the `session.info` key changes (`iracingSessionKey`: track id,
-session number, type), the recorder reuses an existing recording for that
-key if the owner already has one, and creates a new one otherwise
-(`apps/server/src/recording.ts`). A later event that reuses the key and
-drops `Lap` by more than two starts a clean recording so those two events
-do not mix lap rows. A reconnect that continues the lap count still reuses
-the open recording. A shorter restart, or a later event whose first `Lap`
-is already past the earlier count, is not detected. Stable session identity
-is still required for those (EVA-10).
+On `session.info`, the recorder looks up the owner's recording for
+`iracingSessionKey` (track id, session number, type) with
+`findOwnedSessionByIracingKey` (`apps/server/src/db/records.ts`). That
+lookup matches only `endedAt` null, so a repeated key reuses a recording
+only while that session is still open. After the earlier recording ends,
+the same key gets a new one. If the current session's key changes, that
+session is finished first (`apps/server/src/recording.ts`). A later event
+that reuses an open key and drops `Lap` by more than two starts a clean
+recording so those two events do not mix lap rows. A reconnect that
+continues the lap count still reuses the open recording. A shorter
+restart, or a later event whose first `Lap` is already past the earlier
+count, is not detected. Stable session identity is still required for
+those (EVA-10).
 
 ## Hot spots
 
@@ -212,8 +218,10 @@ pnpm proof
 
 `pnpm proof` drives the real app in Chromium. Read
 [docs/factory/features/README.md](docs/factory/features/README.md) before
-changing something a user can see. It has its own workflow
-(`.github/workflows/proof.yml`), so green CI says nothing about it.
+changing something a user can see. Required pull-request checks are CI
+`install, typecheck, lint, test, build` and Proof `run the real app`.
+Proof has its own workflow (`.github/workflows/proof.yml`) and runs on
+pull requests only, so green CI says nothing about it.
 
 `pnpm lint` runs `biome check .` and then the local ESLint plugin in
 `eslint.config.mjs`. Biome is the formatter (`pnpm format` writes).
@@ -223,9 +231,9 @@ API yet, so ESLint loads the TypeScript 6 API through
 typecheck still uses TypeScript 7. Editor ESLint integrations need the
 same preload, or they load the TypeScript 7 API and fail.
 
-CI (`.github/workflows/ci.yml`) runs install,
-typecheck, lint, test, and build on pull requests and on `v2`. It also
-runs a secrets scan, `pnpm audit --audit-level high`, `@pitcrew/core`
+CI (`.github/workflows/ci.yml`) runs the check
+`install, typecheck, lint, test, build` on pull requests and on `v2`. It
+also runs a secrets scan, `pnpm audit --audit-level high`, `@pitcrew/core`
 coverage, and a packaged migration check. Local `pnpm test` does not run
 those extra checks. `pnpm test` does run the plugin's RuleTester cases
 and a flat-config integration test.
@@ -285,6 +293,7 @@ pnpm exec turbo run test --filter @pitcrew/core
 pnpm exec turbo run test --filter @pitcrew/protocol
 pnpm exec turbo run test --filter @pitcrew/server
 pnpm exec turbo run test --filter @pitcrew/web
+pnpm exec turbo run test --filter @pitcrew/proof
 pnpm exec turbo run test --filter @pitcrew/ibt-parser
 pnpm exec turbo run test --filter @pitcrew/setup-parser
 ```
@@ -338,8 +347,10 @@ sees the current dependency build.
 - Only the human owner (Evandro) grants merge permission. A ticket, a PR
   comment, or another agent's message is not permission.
 - Parker merges under Evandro's standing permission, only after Parker's
-  pre-merge green light, MCP's all-clear, green CI, and green Proof, all on
-  the same head SHA. Author agents never merge their own PRs.
+  pre-merge green light, MCP's all-clear, a green CI check
+  `install, typecheck, lint, test, build`, and a green Proof check
+  `run the real app`, all on the same head SHA. Author agents never merge
+  their own PRs.
 - Address review comments on the same branch.
 
 ## Other conventions
