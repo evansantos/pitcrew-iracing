@@ -179,7 +179,12 @@ A `SessionNum` change (practice → qualifying → race) is handled in
 When the `session.info` key changes (`iracingSessionKey`: track id,
 session number, type), the recorder reuses an existing recording for that
 key if the owner already has one, and creates a new one otherwise
-(`apps/server/src/recording.ts`).
+(`apps/server/src/recording.ts`). A later event that reuses the key and
+drops `Lap` by more than two starts a clean recording so those two events
+do not mix lap rows. A reconnect that continues the lap count still reuses
+the open recording. A shorter restart, or a later event whose first `Lap`
+is already past the earlier count, is not detected. Stable session identity
+is still required for those (EVA-10).
 
 ## Hot spots
 
