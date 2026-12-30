@@ -139,10 +139,11 @@ capture confirms them (EVA-63).
   that car's last accepted timestamp, which can be older than the
   previous input sample after `-1` slots. A car returning from `-1` can
   therefore update its clock on a racing frame whose timestamp equals
-  the previous sample. Outside that branch, a missing `CarIdxLapDistPct`
-  array or an invalid car distance also leaves that clock's timing in
-  place. The sample can still latch caution and per-car pit marks on
-  those clocks.
+  the previous sample. That same-time branch can still latch caution
+  and per-car pit marks on those clocks. Outside that branch, a missing
+  `CarIdxLapDistPct` array or an invalid car distance also leaves that
+  clock's timing in place, and a later-time sample on those paths
+  latches caution only.
   A same-time sample whose `SessionState` is below racing skips that
   keep. On a valid tracker frame with a valid car distance it builds a
   fresh clock, drops `lastCrossS`, and retains that car's `lapTimes`.
