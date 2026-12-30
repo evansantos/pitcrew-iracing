@@ -19,7 +19,10 @@
  * Generated races keep the player behind the leader so the flag can be
  * out while the player still has to cross. Before the flag, the
  * lap-limited reference follows the leader's count. Pit and tow are
- * chaos-only and feed the no-throw property.
+ * chaos-only and feed the no-throw property. EVA-106 spreads event
+ * times, slows cars under caution, and asserts coverage of the #61
+ * late-finish hold, same-time flag changes, and session changes that
+ * clear a checkered plan.
  */
 
 import * as fc from "fast-check";
@@ -37,9 +40,10 @@ import {
   type TrackerFrame,
 } from "./lap-tracker.js";
 import {
-  eva98RaceArb,
+  eva98SpecArb,
   type GeneratedRace,
   GREEN_FLAGS,
+  generateEva98Race,
   generateRace,
   independentLeaderFinishS,
   independentPlayerLapsToFlag,
@@ -85,10 +89,12 @@ function assertFiniteNonNegative(value: number, label: string): void {
 function walkRace(race: GeneratedRace): {
   left: LapsLeft[];
   finished: boolean[];
+  planOk: number;
 } {
   let state = initialTrackerState({ playerCarIdx: race.playerCarIdx });
   const left: LapsLeft[] = [];
   const finished: boolean[] = [];
+  let planOk = 0;
   let prevSession = race.frames[0]?.SessionNum;
   for (const frame of race.frames) {
     const step = stepTracker(state, frame);
@@ -145,6 +151,7 @@ function walkRace(race: GeneratedRace): {
         distance: result.distance,
       });
       if (plan.status === "ok") {
+        planOk += 1;
         assertFiniteNonNegative(plan.lapsRemaining, "plan.lapsRemaining");
         assertFiniteNonNegative(plan.distanceLaps, "plan.distanceLaps");
         assertFiniteNonNegative(plan.fuelToFinishLiters, "plan.fuelToFinish");
@@ -157,7 +164,7 @@ function walkRace(race: GeneratedRace): {
       expect(Number.isFinite(median.liters)).toBe(true);
     }
   }
-  return { left, finished };
+  return { left, finished, planOk };
 }
 
 function monotonicityAllowed(
@@ -236,10 +243,24 @@ describe("lap tracker properties (EVA-101)", () => {
       let seen = 0;
       let postFlagFrames = 0;
       let followerFrames = 0;
+      let lateFinishHoldRuns = 0;
+      let dropAfterCrossing = 0;
+      let dt0AfterCrossing = 0;
+      let dt0NearCrossing = 0;
+      let sameTimeFlagChanges = 0;
+      let sessionChangeWithPlan = 0;
+      let planOkRuns = 0;
       await fc.assert(
         fc.property(raceSpecArb, (spec) => {
           const race = generateRace(spec);
-          const { left, finished } = walkRace(race);
+          const { left, finished, planOk } = walkRace(race);
+          if (planOk > 0) {
+            planOkRuns += 1;
+          }
+          let sawCrossing = false;
+          let sawCheckeredPlan = false;
+          let inheritBeforeCross = false;
+          let sessionClearedPlan = false;
           for (let i = 0; i < race.frames.length; i += 1) {
             const frame = race.frames[i];
             const truth = race.truth[i];
@@ -252,6 +273,50 @@ describe("lap tracker properties (EVA-101)", () => {
               continue;
             }
             seen += 1;
+            if (truth.playerCrossed || truth.leaderTookFlag) {
+              sawCrossing = true;
+            }
+            if (i > 0 && truth.timeGap && sawCrossing) {
+              dropAfterCrossing += 1;
+            }
+            if (truth.dt === 0) {
+              if (sawCrossing) {
+                dt0AfterCrossing += 1;
+              }
+              const nearPlayer =
+                truth.playerDist >= 0.9 || truth.playerDist <= 0.1;
+              const nearLeader =
+                truth.leaderDist >= 0.9 || truth.leaderDist <= 0.1;
+              if (nearPlayer || nearLeader) {
+                dt0NearCrossing += 1;
+              }
+              const prevDt0 = race.frames[i - 1];
+              if (
+                prevDt0 !== undefined &&
+                ((frame.SessionFlags ?? 0) !== (prevDt0.SessionFlags ?? 0) ||
+                  frame.OnPitRoad !== prevDt0.OnPitRoad)
+              ) {
+                sameTimeFlagChanges += 1;
+              }
+            }
+            const prevFrame = i > 0 ? race.frames[i - 1] : undefined;
+            if (
+              prevFrame !== undefined &&
+              frame.CarIdxPosition?.[0] === 1 &&
+              prevFrame.CarIdxPosition?.[0] !== 1 &&
+              !truth.playerTookFlag
+            ) {
+              inheritBeforeCross = true;
+            }
+            if (
+              frame.SessionNum !== race.frames[0]?.SessionNum &&
+              sawCheckeredPlan
+            ) {
+              sessionClearedPlan = true;
+            }
+            if (finished[i] === true || truth.leaderTookFlag) {
+              sawCheckeredPlan = true;
+            }
             if (frame.CarIdxPosition?.[0] !== 1) {
               followerFrames += 1;
             }
@@ -285,6 +350,12 @@ describe("lap tracker properties (EVA-101)", () => {
               }
             }
           }
+          if (inheritBeforeCross) {
+            lateFinishHoldRuns += 1;
+          }
+          if (sessionClearedPlan) {
+            sessionChangeWithPlan += 1;
+          }
         }),
         fcParams(),
       );
@@ -292,6 +363,19 @@ describe("lap tracker properties (EVA-101)", () => {
       expect(checked / seen).toBeGreaterThan(0.5);
       expect(followerFrames).toBeGreaterThan(0);
       expect(postFlagFrames).toBeGreaterThan(0);
+      expect(lateFinishHoldRuns).toBeGreaterThanOrEqual(
+        Math.max(4, Math.floor(numRuns / 12)),
+      );
+      expect(dropAfterCrossing).toBeGreaterThan(0);
+      expect(dt0AfterCrossing).toBeGreaterThan(0);
+      expect(dt0NearCrossing).toBeGreaterThan(0);
+      expect(sameTimeFlagChanges).toBeGreaterThan(0);
+      expect(sessionChangeWithPlan).toBeGreaterThan(0);
+      // Across seeds 1, 7, 42, 2026 and the CI seed, at least 47 of 48
+      // runs reached planFuel ok. Keep a floor well below that.
+      expect(planOkRuns).toBeGreaterThanOrEqual(
+        Math.max(16, Math.floor(numRuns * 0.7)),
+      );
     },
     walkTimeoutMs,
   );
@@ -301,7 +385,13 @@ describe("lap tracker properties (EVA-101)", () => {
     async () => {
       await fc.assert(
         fc.property(raceSpecArb, (spec) => {
-          const race = generateRace({ ...spec, pit: true, tow: true });
+          const race = generateRace({
+            ...spec,
+            pit: true,
+            pitWithTow: true,
+            tow: true,
+            lateFinishHold: false,
+          });
           expect(() => walkRace(race)).not.toThrow();
         }),
         fcParams(),
@@ -642,7 +732,8 @@ describe("known open bugs pinned for later fixes", () => {
 
   it("EVA-98 setup: generated races inherit P1 after the flag returns", async () => {
     await fc.assert(
-      fc.property(eva98RaceArb, (race) => {
+      fc.property(eva98SpecArb, (spec) => {
+        const race = generateEva98Race(spec);
         expect(race.frames.length).toBe(race.truth.length);
         expect(() => walkRace(race)).not.toThrow();
         const returnedAt = race.frames.findIndex((frame, index) => {
@@ -672,10 +763,11 @@ describe("known open bugs pinned for later fixes", () => {
   });
 
   it("EVA-98: generated inherit-after-return races keep the player unfinished", async () => {
-    let sawInherit = false;
     await fc.assert(
-      fc.property(eva98RaceArb, (race) => {
+      fc.property(eva98SpecArb, (spec) => {
+        const race = generateEva98Race(spec);
         const { left, finished } = walkRace(race);
+        let sawInherit = false;
         for (let i = 0; i < race.frames.length; i += 1) {
           const frame = race.frames[i];
           const truth = race.truth[i];
@@ -699,10 +791,10 @@ describe("known open bugs pinned for later fixes", () => {
             }
           }
         }
+        expect(sawInherit).toBe(true);
       }),
       { seed, numRuns: Math.min(numRuns, 12) },
     );
-    expect(sawInherit).toBe(true);
   });
 
   it("EVA-99 setup: a crossing is recorded before the dt 0 sample", () => {
