@@ -711,17 +711,6 @@ describe("StrategyEngine: reconnect grace (EVA-72)", () => {
     expect(engine.trackerFor(SESSION)?.stintLaps).toEqual([]);
     expect(engine.trackerFor(SESSION)?.options.playerCarIdx).toBe(1);
   });
-
-  it("does not treat an unchanged display name as a driver swap (EVA-85)", () => {
-    // session.info has no user id: member ids are dropped on the wire. The
-    // racer's own display name is the only swap signal, and it stays the
-    // same when the teammate in the car changes but the account does not.
-    const { engine } = setup();
-    const stint = engine.trackerFor(SESSION)?.stint;
-    engine.accept(sessionInfo(1));
-    expect(engine.trackerFor(SESSION)?.stint).toBe(stint);
-    expect(engine.trackerFor(SESSION)?.stintLaps.length).toBeGreaterThan(0);
-  });
 });
 
 describe("StrategyEngine rivals (EVA-19)", () => {

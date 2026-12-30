@@ -19,8 +19,10 @@
  * frozen on track, so any change in matching channels across a gap is a
  * stop. A change of 0.02 or less, or a new set that reads identically to
  * the old one, cannot be seen here; that live-vs-stall check is for EVA-63.
- * If wear moves while the car stays on track, later gap changes are treated
- * as live wear, not a missed stop. The median keeps the last
+ * If wear moves while the car stays on track and stays moved, later gap
+ * changes are treated as live wear, not a missed stop. A transient
+ * on-track reading that later returns to the baseline does not keep that
+ * live-wear flag. The median keeps the last
  * stint's laps while the car is in the pits, so a fill can still be planned
  * there, and starts empty when the next stint starts. It needs no fuel
  * density.
@@ -98,9 +100,9 @@ export interface TrackerFrame {
    * Tread remaining, 0 to 1, 1 is new. Optional: a time gap with no wear
    * cannot show a tyre-only stop. Wear is measured in the pit stall and
    * held on track (`nextTireMeasurement`). Any change in matching channels
-   * across a gap is a stop, unless wear already moved on track. A change
-   * of 0.02 or less, or a new set that reads the same as the old one, is
-   * undetectable (EVA-63).
+   * across a gap is a stop, unless wear already moved on track and stayed
+   * moved. A change of 0.02 or less, or a new set that reads the same as
+   * the old one, is undetectable (EVA-63).
    */
   LFwearL?: number;
   LFwearM?: number;
@@ -398,7 +400,11 @@ interface CheckeredState {
 
 export interface LapTrackerState {
   readonly options: ResolvedOptions;
-  /** Last frame's `SessionTime` and distance. Null before the first frame and after a bad one. */
+  /**
+   * Last valid frame's `SessionTime` and distance. Null before the first
+   * valid frame. Invalid frames keep the previous value so a gap that
+   * starts or ends on a bad frame is still a time gap.
+   */
   readonly last: {
     timeS: number;
     dist: number;
@@ -476,10 +482,20 @@ export interface LapTrackerState {
    */
   readonly tireWearOnTrack: TireWearSample | null;
   /**
-   * True once on-track wear has moved by more than `TIRE_CHANGE_WEAR_JUMP`.
-   * A later gap wear change is then live wear, not a missed stop.
+   * True while on-track wear is away from the first on-track sample by
+   * more than `TIRE_CHANGE_WEAR_JUMP`. A later gap wear change is then
+   * live wear, not a missed stop. Cleared when wear returns to that
+   * baseline, so one transient reading does not disable tyre-only gap
+   * stops for the rest of the stint.
    */
   readonly wearLiveOnTrack: boolean;
+  /**
+   * True after a time-gap reconnect that sent no wear channels. The first
+   * later frame that does send wear is treated as the gap's wear sample,
+   * so a tyre change hidden behind that reconnect still starts
+   * `missed_stop`.
+   */
+  readonly wearPendingAfterGap: boolean;
 }
 
 /** Valid wear channels from one frame. Missing keys were not sent. */
@@ -561,6 +577,7 @@ export function initialTrackerState(
     driverSwapPending: false,
     tireWearOnTrack: null,
     wearLiveOnTrack: false,
+    wearPendingAfterGap: false,
   };
 }
 
@@ -1148,6 +1165,7 @@ export function stepTracker(
   let driverSwapPending = state.driverSwapPending;
   let tireWearOnTrack = state.tireWearOnTrack;
   let wearLiveOnTrack = state.wearLiveOnTrack;
+  let wearPendingAfterGap = state.wearPendingAfterGap;
   let crossed = false;
   const wear = readTireWear(frame);
 
@@ -1223,6 +1241,7 @@ export function stepTracker(
       driverSwapPending = false;
       tireWearOnTrack = null;
       wearLiveOnTrack = false;
+      wearPendingAfterGap = false;
     } else if (
       breakReason === "time_gap" &&
       last !== null &&
@@ -1388,9 +1407,13 @@ export function stepTracker(
   // matching channels is a visit to the stall. A fuel jump or a driver
   // swap already started a new stint; do not start a second. A new set
   // that reads identically, or a change of 0.02 or less, is undetectable
-  // (EVA-63). Live wear that already moved on track is not a stop.
+  // (EVA-63). Live wear that already moved on track and stayed moved is
+  // not a stop. A reconnect with no wear channels defers this check to
+  // the first later frame that sends wear.
+  const gapWearSample =
+    wear !== null && (breakReason === "time_gap" || wearPendingAfterGap);
   if (
-    breakReason === "time_gap" &&
+    gapWearSample &&
     stint !== null &&
     onPit !== true &&
     stintCount === stintCountBeforePits &&
@@ -1404,6 +1427,11 @@ export function stepTracker(
     wearLiveOnTrack = false;
   }
   tireWear = mergeTireWear(tireWear, wear);
+  if (wear !== null) {
+    wearPendingAfterGap = false;
+  } else if (breakReason === "time_gap") {
+    wearPendingAfterGap = true;
+  }
   // A known stop in this gap (refuel or driver swap) starts a new stint
   // and must rebaseline. Otherwise the next on-track frame compares fresh
   // wear with the pre-stop reading and wrongly marks wear as live.
@@ -1415,11 +1443,15 @@ export function stepTracker(
   } else if (knownStop) {
     tireWearOnTrack = tireWear;
     wearLiveOnTrack = false;
-  } else if (breakReason !== "time_gap") {
+  } else if (breakReason !== "time_gap" && !gapWearSample) {
     if (tireWearOnTrack === null) {
       tireWearOnTrack = tireWear;
     } else if (tireWearChanged(tireWearOnTrack, tireWear)) {
       wearLiveOnTrack = true;
+    } else {
+      // A transient reading that later matches the baseline is not live
+      // wear. Keep tyre-only gap-stop detection for the rest of the stint.
+      wearLiveOnTrack = false;
     }
   } else if (tireWearOnTrack === null) {
     tireWearOnTrack = tireWear;
@@ -1482,6 +1514,7 @@ export function stepTracker(
       driverSwapPending,
       tireWearOnTrack,
       wearLiveOnTrack,
+      wearPendingAfterGap,
     },
     events,
   };
