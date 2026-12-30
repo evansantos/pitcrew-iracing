@@ -1943,10 +1943,17 @@ describe("leader clocks", () => {
       afterGreen.state.cars[1]?.lastDist,
     );
     expect(afterCaution.state.cars[1]?.startedOnCaution).toBe(true);
+    const greenAgain = stepTracker(
+      afterCaution.state,
+      greenPrefix[greenPrefix.length - 1] as TrackerFrame,
+    ).state;
+    expect(greenAgain.cars[1]?.lastCrossS).toBe(crossedAt);
+    expect(greenAgain.cars[1]?.startedOnCaution).toBe(true);
     const throughCautionLap = trackLaps(
       [
         ...greenPrefix,
         cautionSample,
+        greenPrefix[greenPrefix.length - 1] as TrackerFrame,
         ...frames.slice(cautionAt + 1, thirdCross + 1),
       ],
       { playerCarIdx: PLAYER },
@@ -2007,6 +2014,9 @@ describe("leader clocks", () => {
     }).state;
     expect(missing.cars[0]?.lastCrossS).toBe(crossedAt);
     expect(missing.cars[0]?.startedOnPit).toBe(true);
+    state = stepTracker(state, frame(1.5, 0.04, false)).state;
+    expect(state.cars[0]?.lastCrossS).toBe(crossedAt);
+    expect(state.cars[0]?.startedOnPit).toBe(true);
     let timeS = 2;
     let dist = 0.08;
     while (dist <= 0.96 + 1e-9) {
