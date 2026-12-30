@@ -723,3 +723,211 @@ describe("StrategyEngine: reconnect grace (EVA-72)", () => {
     expect(engine.trackerFor(SESSION)?.stintLaps.length).toBeGreaterThan(0);
   });
 });
+
+describe("StrategyEngine rivals (EVA-19)", () => {
+  /**
+   * Player is car 2 (GT3). Session info lists the other drivers out of
+   * CarIdx order, so a lookup by drivers-list index would mix them up.
+   * Car 0 (#12) gave no consent; car 1 (#3) did; car 3 (#40) is GT4.
+   */
+  function rivalInfo(
+    player: Partial<SessionInfoMessage["payload"]["player"]> = {},
+    drivers?: SessionInfoMessage["payload"]["drivers"],
+  ): SessionInfoMessage {
+    const base = canonical.sessionInfo;
+    return {
+      ...base,
+      sessionId: SESSION,
+      payload: {
+        ...base.payload,
+        player: {
+          ...base.payload.player,
+          carIdx: 2,
+          carClass: "GT3",
+          ...player,
+        },
+        drivers: drivers ?? [
+          {
+            carIdx: 3,
+            carNumber: "40",
+            carClass: "GT4",
+            carScreenName: "Test GT4",
+            consent: false,
+            displayName: null,
+          },
+          {
+            carIdx: 1,
+            carNumber: "3",
+            carClass: "GT3",
+            carScreenName: "Test GT3",
+            consent: true,
+            displayName: "Consented Driver",
+          },
+          {
+            carIdx: 0,
+            carNumber: "12",
+            carClass: "GT3",
+            carScreenName: "Test GT3",
+            consent: false,
+            displayName: null,
+          },
+        ],
+      },
+    };
+  }
+
+  /** Four cars, all lapping in 10 s; car 1 leads, then 0, the player, 3. */
+  function rivalFrame(i: number, extra: Partial<RawSdkFrame> = {}) {
+    const base = canonical.relayRawFrame;
+    const t = i * 0.25;
+    const at = (start: number) => (start + t / 10) % 1;
+    return {
+      ...base,
+      sessionId: SESSION,
+      seq: i,
+      payload: {
+        ...base.payload,
+        SessionTime: 100 + t,
+        SessionNum: 2,
+        SessionFlags: 0,
+        CarIdxLapDistPct: [at(0.5), at(0.6), at(0.4), at(0.1)],
+        CarIdxPosition: [2, 1, 3, 4],
+        CarIdxOnPitRoad: [false, false, false, false],
+        CarIdxLastLapTime: [10, 10, 10, 10],
+        ...extra,
+      },
+    } satisfies RelayRawFrameMessage;
+  }
+
+  function lastRivals(engine: StrategyEngine, frames = 120) {
+    let message: StrategyMessage | null = null;
+    for (let i = 0; i < frames; i += 1) {
+      message = engine.accept(rivalFrame(i));
+    }
+    expect(strategyMessageSchema.safeParse(message).success).toBe(true);
+    return message?.payload.rivals;
+  }
+
+  it("says no_session_info before session info arrives", () => {
+    const engine = new StrategyEngine();
+    expect(engine.accept(rivalFrame(0))?.payload.rivals).toEqual({
+      status: "insufficient_data",
+      reason: "no_session_info",
+    });
+  });
+
+  it("sends rivals keyed by CarIdx, labelled by car number, named only with consent", () => {
+    const engine = new StrategyEngine();
+    engine.accept(rivalInfo());
+    const rivals = lastRivals(engine);
+    if (rivals?.status !== "ok") {
+      throw new Error("expected a rivals block");
+    }
+    expect(rivals.playerClass).toBe("GT3");
+    expect(rivals.player).toMatchObject({ carIdx: 2, classPosition: 3 });
+    expect(rivals.rivals.map((r) => r.carIdx)).toEqual([1, 0, 3]);
+    const [leader, ahead, gt4] = rivals.rivals;
+    expect(leader).toMatchObject({
+      carIdx: 1,
+      carNumber: "3",
+      label: "#3",
+      carClass: "GT3",
+      classPosition: 1,
+      consent: true,
+      displayName: "Consented Driver",
+    });
+    expect(ahead).toMatchObject({
+      carIdx: 0,
+      carNumber: "12",
+      label: "#12",
+      classPosition: 2,
+      consent: false,
+      displayName: null,
+    });
+    expect(gt4).toMatchObject({
+      carIdx: 3,
+      label: "#40",
+      carClass: "GT4",
+      classPosition: 1,
+      consent: false,
+      displayName: null,
+    });
+    // 0.1 lap at 10 s a lap: one second, from the server.
+    expect(ahead?.gapToPlayerS).toBeCloseTo(1, 6);
+    expect(rivals.player?.intervalToCarAheadS).toBeCloseTo(1, 6);
+    expect(JSON.stringify(rivals)).not.toMatch(/member/i);
+    // The undercut looks at car 0, directly ahead in class, not the leader.
+    expect(rivals.undercut).toMatchObject({ targetCarIdx: 0 });
+  });
+
+  it("says player_class_unknown whenever session info has no player class", () => {
+    const gt4 = (carIdx: number, carNumber: string, carClass = "GT4") => ({
+      carIdx,
+      carNumber,
+      carClass,
+      carScreenName: "Test GT4",
+      consent: false as const,
+      displayName: null,
+    });
+    const unknown = {
+      status: "insufficient_data",
+      reason: "player_class_unknown",
+    };
+    const cases: [string, SessionInfoMessage][] = [
+      // Every other driver shares the player's car model and class.
+      [
+        "all other drivers share one class",
+        rivalInfo(
+          { carIdx: 0, carClass: undefined },
+          canonical.sessionInfo.payload.drivers,
+        ),
+      ],
+      // Parker's case: the player (car 2) is the only GT3 and every other
+      // driver is GT4. `drivers` holds only the other cars.
+      [
+        "the player is alone in their class",
+        rivalInfo({ carClass: undefined }, [
+          gt4(0, "12"),
+          gt4(1, "3"),
+          gt4(3, "40"),
+        ]),
+      ],
+      // MCP's case: the player is the only GT4 Amateur, and every other car
+      // of the same model is GT4 Pro.
+      [
+        "same car model, other class only",
+        rivalInfo({ carClass: undefined, carScreenName: "Test GT4" }, [
+          gt4(0, "12", "GT4 Pro"),
+          gt4(1, "3", "GT4 Pro"),
+        ]),
+      ],
+    ];
+    for (const [name, info] of cases) {
+      const engine = new StrategyEngine();
+      engine.accept(info);
+      expect(lastRivals(engine, 4), name).toEqual(unknown);
+    }
+
+    // With the class sent, it is used as is.
+    const sent = new StrategyEngine();
+    sent.accept(
+      rivalInfo({ carClass: "GT4 Amateur", carScreenName: "Test GT4" }, [
+        gt4(0, "12", "GT4 Pro"),
+        gt4(1, "3", "GT4 Amateur"),
+      ]),
+    );
+    expect(lastRivals(sent, 4)).toMatchObject({
+      status: "ok",
+      playerClass: "GT4 Amateur",
+    });
+  });
+
+  it("starts the rival state over when the player's car changes", () => {
+    const engine = new StrategyEngine();
+    engine.accept(rivalInfo());
+    lastRivals(engine, 40);
+    expect(engine.rivalsFor(SESSION)?.cars.length).toBe(4);
+    engine.accept(rivalInfo({ carIdx: 1 }));
+    expect(engine.rivalsFor(SESSION)?.cars).toEqual([]);
+  });
+});

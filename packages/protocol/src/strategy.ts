@@ -1,4 +1,5 @@
 import * as z from "zod";
+import { withDriverConsent } from "./consent.js";
 import { withEnvelope } from "./envelope.js";
 
 const litersRemaining = z.number().nonnegative();
@@ -42,6 +43,180 @@ const fuelSchema = z.discriminatedUnion("status", [
   }),
 ]);
 
+const count = z.number().int().nonnegative();
+const carIdx = z.number().int().nonnegative();
+const position = z.number().int().positive();
+
+const pitStatusSchema = z.strictObject({
+  stops: count.describe(
+    "Pit-lane entries seen this session, including one first seen after a gap in the data. A stop wholly inside a gap is not seen.",
+  ),
+  lastStopLap: z
+    .number()
+    .int()
+    .nullable()
+    .describe(
+      "Lap in progress at the last pit entry, 1-based. Counted from the first lap seen when lapCountSource is inferred. Null when the car may have crossed the line unseen before the entry.",
+    ),
+  inPitLane: z.boolean(),
+  lastPitLaneTimeS: z
+    .number()
+    .positive()
+    .nullable()
+    .describe(
+      "Seconds from pit-road entry to exit on the last stop seen. Null when its entry or exit fell in a gap in the data.",
+    ),
+  stintLaps: count
+    .nullable()
+    .describe(
+      "Laps on the current tyres before the lap in progress: 0 on the out lap, and on lap 1 from a race start. Null when the stint start was not seen.",
+    ),
+});
+
+/** Class standing, shared by the player and every rival. */
+const standingShape = {
+  carIdx,
+  carClass: z.string().min(1),
+  overallPosition: position,
+  classPosition: position,
+  lapCountSource: z
+    .enum(["sdk", "inferred"])
+    .nullable()
+    .describe(
+      "sdk: CarIdxLapCompleted. inferred: from position order, solved again from positions fresh at each line crossing; a car more than a lap behind every car it was seen behind reads as within a lap of them.",
+    ),
+  gapToClassLeaderS: z
+    .number()
+    .nullable()
+    .describe(
+      "Timing-loop gap, laps included. 0 for the class leader. Read only at a marker both cars crossed between frames at most 2 s apart: null across a gap in the data until they have.",
+    ),
+  intervalToCarAheadS: z
+    .number()
+    .nullable()
+    .describe(
+      "Gap to the car directly ahead in class, read like gapToClassLeaderS. Null for the leader.",
+    ),
+  lapsToClassLeader: count.nullable(),
+  recentPaceS: z
+    .number()
+    .positive()
+    .nullable()
+    .describe("Median of the last three green laps."),
+  pit: pitStatusSchema,
+};
+
+/**
+ * Other drivers go by label ("#" + car number). A display name is sent
+ * only where session info says the driver consents. No member ids.
+ */
+const rivalSchema = withDriverConsent({
+  ...standingShape,
+  carNumber: z.string().min(1),
+  label: z.string().min(1),
+  gapToPlayerS: z
+    .number()
+    .nullable()
+    .describe(
+      "Timing-loop gap, read like gapToClassLeaderS. Positive when the rival is ahead of the player, negative behind.",
+    ),
+  lapsAheadOfPlayer: count.nullable(),
+  lapsBehindPlayer: count.nullable(),
+  gapTrend: z
+    .strictObject({
+      trend: z.enum(["closing", "opening", "stable"]),
+      rateSPerLap: z
+        .number()
+        .describe(
+          "Slope of |gap to the player|, seconds per lap. Negative is closing.",
+        ),
+    })
+    .describe(
+      "Trend of |gap to the player| over the rival's last laps. Closing means the cars are getting closer, whether the rival is ahead or behind. Samples start over when the rival and the player swap places.",
+    ),
+});
+
+const maneuverSchema = z.discriminatedUnion("status", [
+  z.strictObject({
+    status: z.literal("ok"),
+    targetCarIdx: carIdx.describe(
+      "The car directly ahead in the player's class.",
+    ),
+    laps: position.describe("Laps the second car stays out: k."),
+    gainS: z.number(),
+    intervalS: z.number(),
+    deficitAfterS: z
+      .number()
+      .describe(
+        "intervalS minus gainS. Negative means the player comes out ahead.",
+      ),
+    viable: z.boolean().describe("gainS > intervalS + marginS."),
+    smallestViableLaps: position.nullable(),
+    sameLap: z.boolean(),
+    outLapPenaltyS: z.number().nonnegative(),
+    marginS: z.number().nonnegative(),
+    assumptions: z.array(
+      z.enum([
+        "equal_pit_loss",
+        "linear_degradation",
+        "out_lap_penalty_input",
+        "no_traffic",
+        "inferred_lap_count",
+        "not_same_lap",
+      ]),
+    ),
+  }),
+  z.strictObject({
+    status: z.literal("insufficient_data"),
+    reason: z.enum([
+      "player_not_classified",
+      "no_car_ahead",
+      "no_gap",
+      "no_degradation_model",
+      "no_pace",
+      "stint_unknown",
+    ]),
+    targetCarIdx: carIdx.nullable(),
+  }),
+]);
+
+/**
+ * Opponent analysis (EVA-19), computed on the server by `rivalReport` in
+ * `@pitcrew/core`. Optional so older recordings and fixtures stay valid.
+ */
+const rivalsSchema = z
+  .discriminatedUnion("status", [
+    z.strictObject({
+      status: z.literal("insufficient_data"),
+      reason: z.enum(["no_session_info", "player_class_unknown"]),
+    }),
+    z.strictObject({
+      status: z.literal("ok"),
+      playerClass: z.string().min(1),
+      player: z
+        .strictObject(standingShape)
+        .nullable()
+        .describe("Null while the player's car is not classified."),
+      rivals: z.array(rivalSchema).max(64),
+      pitLoss: z
+        .strictObject({
+          valueS: z.number(),
+          source: z.enum(["observed", "override"]),
+          stops: count,
+        })
+        .nullable(),
+      degradation: z
+        .strictObject({
+          sPerLap: z.number(),
+          laps: position,
+        })
+        .nullable(),
+      undercut: maneuverSchema,
+      overcut: maneuverSchema,
+    }),
+  ])
+  .optional();
+
 /**
  * Fuel is the first playable recommendation. Tire and pit-window blocks stay
  * null until those engines exist. Values are SI.
@@ -62,6 +237,7 @@ export const strategyPayloadSchema = z.strictObject({
       status: z.enum(["early", "optimal", "late", "critical"]),
     })
     .nullable(),
+  rivals: rivalsSchema,
 });
 
 export const strategyMessageSchema = withEnvelope(

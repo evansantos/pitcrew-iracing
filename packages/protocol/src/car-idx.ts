@@ -3,6 +3,8 @@ export interface CarIdxArrays {
   CarIdxPosition: readonly unknown[];
   CarIdxOnPitRoad: readonly unknown[];
   CarIdxLastLapTime: readonly unknown[];
+  /** Optional until the relay sends it; checked only when present. */
+  CarIdxLapCompleted?: readonly unknown[] | undefined;
 }
 
 /**
@@ -10,12 +12,15 @@ export interface CarIdxArrays {
  * The ingest path calls this before a frame is routed.
  */
 export function carIdxLengthMismatch(frame: CarIdxArrays): string | null {
-  const lengths = {
+  const lengths: Record<string, number> = {
     CarIdxLapDistPct: frame.CarIdxLapDistPct.length,
     CarIdxPosition: frame.CarIdxPosition.length,
     CarIdxOnPitRoad: frame.CarIdxOnPitRoad.length,
     CarIdxLastLapTime: frame.CarIdxLastLapTime.length,
   };
+  if (frame.CarIdxLapCompleted !== undefined) {
+    lengths.CarIdxLapCompleted = frame.CarIdxLapCompleted.length;
+  }
   const values = Object.values(lengths);
   const expected = values[0];
   if (values.every((length) => length === expected)) {
