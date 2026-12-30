@@ -5042,4 +5042,124 @@ describe("reconnect gaps (EVA-82)", () => {
       cause: "missed_stop",
     });
   });
+
+  it("a refuel and tyre change behind a no-wear reconnect start only one new stint (EVA-93)", () => {
+    // The reconnect shows the fuel jump and no wear. Fresh wear on the next
+    // frame is the same stop, not a second missed_stop. A later tyre-only
+    // gap stop must still count.
+    const drive = new Drive({ lap: 1, dist: 0.5, fuel: 60 });
+    drive.lap_(90, 2.4).lap_(90, 2.4).drive(0.5, 90, 2.4);
+    const before = withWear(drive.frames, worn);
+    const tracked = trackLaps(before, { playerCarIdx: PLAYER });
+    const last = before[before.length - 1] as TrackerFrame;
+    const reconnect = withoutWear({
+      ...last,
+      SessionTime: last.SessionTime + 30,
+      LapDistPct: last.LapDistPct + 0.01,
+      FuelLevel: last.FuelLevel + 20,
+    });
+    const afterGap = stepTracker(tracked.state, reconnect);
+    expect(afterGap.state.stint).toBe(2);
+    expect(ofType(afterGap.events, "stint_started").at(-1)).toMatchObject({
+      cause: "refuel",
+    });
+    const wearReturns = stepTracker(afterGap.state, {
+      ...last,
+      SessionTime: last.SessionTime + 30.5,
+      LapDistPct: last.LapDistPct + 0.02,
+      FuelLevel: last.FuelLevel + 19.95,
+      ...fresh,
+    });
+    expect(wearReturns.state.stint).toBe(2);
+    expect(ofType(wearReturns.events, "stint_started")).toEqual([]);
+    expect(wearReturns.state.wearLiveOnTrack).toBe(false);
+    const laterStop = stepTracker(wearReturns.state, {
+      ...last,
+      SessionTime: last.SessionTime + 60.5,
+      LapDistPct: last.LapDistPct + 0.03,
+      FuelLevel: last.FuelLevel + 19.9,
+      ...worn,
+    });
+    expect(laterStop.state.stint).toBe(3);
+    expect(ofType(laterStop.events, "stint_started").at(-1)).toMatchObject({
+      cause: "missed_stop",
+    });
+  });
+
+  it("a driver swap before a no-wear reconnect does not start a second stint when wear returns (EVA-93)", () => {
+    const drive = new Drive({ lap: 1, dist: 0.5, fuel: 60 });
+    drive.lap_(90, 2.4).lap_(90, 2.4).drive(0.5, 90, 2.4);
+    const before = withWear(drive.frames, worn);
+    const tracked = trackLaps(before, { playerCarIdx: PLAYER });
+    const swapped = noteDriverChange(tracked.state);
+    const last = before[before.length - 1] as TrackerFrame;
+    const afterGap = stepTracker(
+      swapped.state,
+      withoutWear({
+        ...last,
+        SessionTime: last.SessionTime + 30,
+        LapDistPct: last.LapDistPct + 0.01,
+        FuelLevel: last.FuelLevel - 0.05,
+      }),
+    );
+    expect(afterGap.state.stint).toBe(2);
+    const wearReturns = stepTracker(afterGap.state, {
+      ...last,
+      SessionTime: last.SessionTime + 30.5,
+      LapDistPct: last.LapDistPct + 0.02,
+      FuelLevel: last.FuelLevel - 0.1,
+      ...fresh,
+    });
+    expect(wearReturns.state.stint).toBe(2);
+    expect(ofType(wearReturns.events, "stint_started")).toEqual([]);
+    expect(wearReturns.state.wearLiveOnTrack).toBe(false);
+  });
+
+  it("a pit stop before delayed wear returns does not start a second stint (EVA-93)", () => {
+    const drive = new Drive({ lap: 1, dist: 0.5, fuel: 60 });
+    drive.lap_(90, 2.4).lap_(90, 2.4).drive(0.5, 90, 2.4);
+    const before = withWear(drive.frames, worn);
+    const tracked = trackLaps(before, { playerCarIdx: PLAYER });
+    const last = before[before.length - 1] as TrackerFrame;
+    const afterGap = stepTracker(
+      tracked.state,
+      withoutWear({
+        ...last,
+        SessionTime: last.SessionTime + 30,
+        LapDistPct: last.LapDistPct + 0.01,
+        FuelLevel: last.FuelLevel - 0.05,
+      }),
+    );
+    const pitIn = stepTracker(
+      afterGap.state,
+      withoutWear({
+        ...last,
+        SessionTime: last.SessionTime + 30.5,
+        LapDistPct: last.LapDistPct + 0.02,
+        FuelLevel: last.FuelLevel - 0.1,
+        OnPitRoad: true,
+      }),
+    );
+    const pitOut = stepTracker(
+      pitIn.state,
+      withoutWear({
+        ...last,
+        SessionTime: last.SessionTime + 31,
+        LapDistPct: last.LapDistPct + 0.03,
+        FuelLevel: last.FuelLevel - 0.15,
+        OnPitRoad: false,
+      }),
+    );
+    expect(pitOut.state.stint).toBe(2);
+    const wearReturns = stepTracker(pitOut.state, {
+      ...last,
+      SessionTime: last.SessionTime + 31.5,
+      LapDistPct: last.LapDistPct + 0.04,
+      FuelLevel: last.FuelLevel - 0.2,
+      ...fresh,
+    });
+    expect(wearReturns.state.stint).toBe(2);
+    expect(ofType(wearReturns.events, "stint_started")).toEqual([]);
+    expect(wearReturns.state.wearLiveOnTrack).toBe(false);
+  });
 });

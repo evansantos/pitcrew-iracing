@@ -496,6 +496,12 @@ export interface LapTrackerState {
    * `missed_stop`.
    */
   readonly wearPendingAfterGap: boolean;
+  /**
+   * True when a new stint already started after a no-wear gap reconnect
+   * and before wear returned. The delayed wear sample then only
+   * rebaselines; it does not start a second stint.
+   */
+  readonly stintStartedWhileWearPending: boolean;
 }
 
 /** Valid wear channels from one frame. Missing keys were not sent. */
@@ -578,6 +584,7 @@ export function initialTrackerState(
     tireWearOnTrack: null,
     wearLiveOnTrack: false,
     wearPendingAfterGap: false,
+    stintStartedWhileWearPending: false,
   };
 }
 
@@ -1166,6 +1173,7 @@ export function stepTracker(
   let tireWearOnTrack = state.tireWearOnTrack;
   let wearLiveOnTrack = state.wearLiveOnTrack;
   let wearPendingAfterGap = state.wearPendingAfterGap;
+  let stintStartedWhileWearPending = state.stintStartedWhileWearPending;
   let crossed = false;
   const wear = readTireWear(frame);
 
@@ -1242,6 +1250,7 @@ export function stepTracker(
       tireWearOnTrack = null;
       wearLiveOnTrack = false;
       wearPendingAfterGap = false;
+      stintStartedWhileWearPending = false;
     } else if (
       breakReason === "time_gap" &&
       last !== null &&
@@ -1409,7 +1418,9 @@ export function stepTracker(
   // that reads identically, or a change of 0.02 or less, is undetectable
   // (EVA-63). Live wear that already moved on track and stayed moved is
   // not a stop. A reconnect with no wear channels defers this check to
-  // the first later frame that sends wear.
+  // the first later frame that sends wear. If a refuel, driver swap or
+  // pit stop already started a new stint in that window, the delayed
+  // wear sample only rebaselines.
   const gapWearSample =
     wear !== null && (breakReason === "time_gap" || wearPendingAfterGap);
   if (
@@ -1418,6 +1429,7 @@ export function stepTracker(
     onPit !== true &&
     stintCount === stintCountBeforePits &&
     !driverSwapPending &&
+    !stintStartedWhileWearPending &&
     !wearLiveOnTrack &&
     tireWearChanged(tireWear, wear)
   ) {
@@ -1427,20 +1439,31 @@ export function stepTracker(
     wearLiveOnTrack = false;
   }
   tireWear = mergeTireWear(tireWear, wear);
+  const stopAlreadyCounted =
+    driverSwapPending || stintCount !== state.stintCount;
   if (wear !== null) {
     wearPendingAfterGap = false;
+    stintStartedWhileWearPending = false;
   } else if (breakReason === "time_gap") {
     wearPendingAfterGap = true;
+    stintStartedWhileWearPending = stopAlreadyCounted;
+  } else if (wearPendingAfterGap && stopAlreadyCounted) {
+    stintStartedWhileWearPending = true;
   }
   // A known stop in this gap (refuel or driver swap) starts a new stint
   // and must rebaseline. Otherwise the next on-track frame compares fresh
   // wear with the pre-stop reading and wrongly marks wear as live.
-  const knownStop = driverSwapPending || stintCount !== state.stintCount;
+  const knownStop = stopAlreadyCounted;
   driverSwapPending = false;
   if (onPit === true) {
     tireWearOnTrack = null;
     wearLiveOnTrack = false;
   } else if (knownStop) {
+    tireWearOnTrack = tireWear;
+    wearLiveOnTrack = false;
+  } else if (gapWearSample && state.stintStartedWhileWearPending) {
+    // Delayed wear after a stop that already started a stint: rebaseline
+    // so the fresh reading is not treated as live wear.
     tireWearOnTrack = tireWear;
     wearLiveOnTrack = false;
   } else if (breakReason !== "time_gap" && !gapWearSample) {
@@ -1515,6 +1538,7 @@ export function stepTracker(
       tireWearOnTrack,
       wearLiveOnTrack,
       wearPendingAfterGap,
+      stintStartedWhileWearPending,
     },
     events,
   };
