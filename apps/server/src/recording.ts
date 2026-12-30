@@ -418,6 +418,20 @@ export class SessionRecorder {
    */
   private readonly finishing = new Map<string, Promise<void>>();
   /**
+   * Bumped when a recording ends and its sockets are unmapped. A
+   * session.info that already resolved an open-row lookup can resume after
+   * the finishing marker is gone; the epoch change makes that read stale
+   * so the handler looks the row up again instead of mapping to it
+   * (EVA-118).
+   */
+  private readonly recordingEpoch = new Map<string, number>();
+  /**
+   * Recording this socket was mapped to immediately before `mapOpenSocket`
+   * switched it. A split can remap the socket after `onSessionInfo` captured
+   * `previous`, so the departure check uses this id as well (EVA-118).
+   */
+  private readonly departedBySocket = new Map<string, string>();
+  /**
    * Sockets a split has taken off the old recording. A frame that arrives
    * before the winner is mapped waits for that split instead of going into
    * the pending buffer.
@@ -542,17 +556,22 @@ export class SessionRecorder {
     // The map happened inside the helper. A split can still start before this
     // continuation runs, so follow the socket instead of the returned id.
     recordingId = await this.recordingForSocket(message, recordingId);
+    const socket = socketKey(message);
+    const departed = this.departedBySocket.get(socket);
+    this.departedBySocket.delete(socket);
     // Finish after the switch, and only when no socket still maps to the
     // old recording. Two sockets that both leave on a key change each see
-    // the other still mapped if this runs before the switch (EVA-118).
-    await this.finishDepartedOnKeyChange(message, key, previous);
-    if (previous !== undefined && previous !== recordingId) {
-      // This socket moved on. Its old recording's buffer goes with the last
-      // socket that used it. A failed drain is logged and retried so this
-      // session.info line is still stored (EVA-83).
-      await this.drain(message.ownerUserId, previous, () =>
-        this.hasSocket(previous),
-      );
+    // the other still mapped if this runs before the switch. `departed` is
+    // the mapping `mapOpenSocket` replaced, which can differ from the
+    // `previous` captured before a split remapped this socket (EVA-118).
+    await this.finishDepartedOnKeyChange(message, key, previous, departed);
+    for (const left of [previous, departed]) {
+      if (left !== undefined && left !== recordingId) {
+        // This socket moved on. Its old recording's buffer goes with the last
+        // socket that used it. A failed drain is logged and retried so this
+        // session.info line is still stored (EVA-83).
+        await this.drain(message.ownerUserId, left, () => this.hasSocket(left));
+      }
     }
     const pending = this.buffers.get(`pending:${socketKey(message)}`);
     // A split this socket starts stores its session.info. A split it joins
@@ -707,13 +726,13 @@ export class SessionRecorder {
     message: IngestedMessage,
     key: string,
     previous: string | undefined,
+    departed: string | undefined,
   ): Promise<void> {
     const ids: string[] = [];
-    if (previous !== undefined) {
-      ids.push(previous);
-    }
-    if (message.sessionId !== previous) {
-      ids.push(message.sessionId);
+    for (const id of [previous, departed, message.sessionId]) {
+      if (id !== undefined && !ids.includes(id)) {
+        ids.push(id);
+      }
     }
     for (const id of ids) {
       await this.finishIfDeparted(message, key, id);
@@ -790,6 +809,7 @@ export class SessionRecorder {
   ): Promise<string> {
     let currentId = recordingId;
     for (;;) {
+      await this.waitForSocketSplit(message);
       const ending = this.finishing.get(currentId);
       if (ending !== undefined) {
         await this.waitForFinish(message, ending);
@@ -800,13 +820,21 @@ export class SessionRecorder {
         currentId = await this.waitForSplit(message, inflight);
         continue;
       }
+      const epoch = this.recordingEpoch.get(currentId) ?? 0;
       const current = await getSessionForOwner(
         this.db,
         message.ownerUserId,
         currentId,
       );
-      // The lookup above can overlap a split or a finish that ends this recording.
-      if (this.splits.has(currentId) || this.finishing.has(currentId)) {
+      // The lookup above can overlap a split or a finish that ends this
+      // recording. The epoch still changes after the finishing marker is
+      // released, so a lookup that resolved while the row was open cannot
+      // map onto the ended id (EVA-118).
+      if (
+        this.splits.has(currentId) ||
+        this.finishing.has(currentId) ||
+        (this.recordingEpoch.get(currentId) ?? 0) !== epoch
+      ) {
         continue;
       }
       if (current !== null && current.endedAt === null) {
@@ -822,18 +850,51 @@ export class SessionRecorder {
         message.ownerUserId,
         key,
       );
-      if (this.splits.has(currentId) || this.finishing.has(currentId)) {
+      if (
+        this.splits.has(currentId) ||
+        this.finishing.has(currentId) ||
+        (this.recordingEpoch.get(currentId) ?? 0) !== epoch
+      ) {
         continue;
       }
       if (open !== null) {
         currentId = open.id;
         continue;
       }
-      if (this.splits.has(currentId) || this.finishing.has(currentId)) {
+      if (
+        this.splits.has(currentId) ||
+        this.finishing.has(currentId) ||
+        (this.recordingEpoch.get(currentId) ?? 0) !== epoch
+      ) {
         continue;
       }
       // Ended, and no open recording has the key. Do not map the ended id.
       currentId = await this.createRecordingForKey(message, key);
+    }
+  }
+
+  /**
+   * A split can unmap this socket and remap it onto the winner while
+   * `recordingSession` is still running. Wait for that winner before
+   * mapping, so `mapOpenSocket` replaces the split recording rather than
+   * a mapping the split already left (EVA-118).
+   */
+  private async waitForSocketSplit(message: IngestedMessage): Promise<void> {
+    const socket = socketKey(message);
+    for (;;) {
+      const mapped = this.socketRecording.get(socket);
+      const splitFrom = this.splitBySocket.get(socket);
+      const watch = mapped ?? splitFrom;
+      if (watch === undefined) {
+        return;
+      }
+      const inflight =
+        this.splits.get(watch) ??
+        (splitFrom === undefined ? undefined : this.splits.get(splitFrom));
+      if (inflight === undefined) {
+        return;
+      }
+      await this.waitForSplit(message, inflight);
     }
   }
 
@@ -849,6 +910,12 @@ export class SessionRecorder {
       return false;
     }
     const socket = socketKey(message);
+    const departed = this.socketRecording.get(socket);
+    if (departed !== undefined && departed !== recordingId) {
+      this.departedBySocket.set(socket, departed);
+    } else {
+      this.departedBySocket.delete(socket);
+    }
     this.socketRecording.set(socket, recordingId);
     this.lastSessionInfo.set(socket, message);
     return true;
@@ -1157,6 +1224,7 @@ export class SessionRecorder {
       .then(async () => {
         const recordingId = this.socketRecording.get(key);
         this.socketRecording.delete(key);
+        this.departedBySocket.delete(key);
         this.lastSessionInfo.delete(key);
         this.buffers.delete(`pending:${key}`);
         if (recordingId !== undefined) {
@@ -1258,6 +1326,10 @@ export class SessionRecorder {
         this.socketRecording.delete(key);
       }
     }
+    this.recordingEpoch.set(
+      sessionId,
+      (this.recordingEpoch.get(sessionId) ?? 0) + 1,
+    );
     onEnded?.();
     await this.drain(ownerUserId, sessionId, () => this.hasSocket(sessionId));
     // A session.info that started during the drain can reopen the buffer

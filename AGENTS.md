@@ -191,7 +191,9 @@ different non-null key and no socket still maps to it (`onSessionInfo`
 in `apps/server/src/recording.ts`). The check runs after the socket
 switches, so two sockets that both leave a shared recording end it once
 the last one departs, and the recording stays open while either still
-maps to it. That includes a second key change on the same connection, a
+maps to it. The recording checked is the one `mapOpenSocket` replaced,
+which can differ from the mapping captured before a split remapped the
+socket. That includes a second key change on the same connection, a
 reconnect that reused an open recording and then saw a new key, and a
 key change after a Lap-restart split. The connection's original session
 is finished on that same rule when it is still open with a different
@@ -201,7 +203,8 @@ recording's buffer when the socket moves; drain does not set `endedAt`.
 A disconnect only drains. The key lookup still matches only `endedAt`
 null, so a later `session.info` with a finished key opens a new
 recording. An ended row is not reused as the connection's current
-session.
+session. A `session.info` that already read an open row looks it up
+again if that recording ended before the socket was mapped.
 
 Separately, the first `session.info` on an unkeyed connection finishes
 that original placeholder when it reuses another open recording. That
