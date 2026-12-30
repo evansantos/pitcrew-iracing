@@ -23,6 +23,10 @@
  * times, slows cars under caution, and asserts coverage of the #61
  * late-finish hold, same-time flag changes, and session changes that
  * clear a checkered plan.
+ *
+ * Coverage floors apply only when FC_NUM_RUNS is at least the CI count
+ * (48). Smaller manual runs still check the race invariants, but they
+ * are not required to hit every rare generated event.
  */
 
 import * as fc from "fast-check";
@@ -99,7 +103,8 @@ function walkRace(race: GeneratedRace): {
   let sessionChangeWithPlan = false;
   let prevSession = race.frames[0]?.SessionNum;
   for (const frame of race.frames) {
-    const hadCheckeredPlan = state.lastCheckered !== null;
+    const hadCheckeredPlan =
+      state.checkered !== null || state.lastCheckered !== null;
     const step = stepTracker(state, frame);
     state = step.state;
     if (
@@ -273,6 +278,9 @@ describe("lap tracker properties (EVA-101)", () => {
           }
           let sawCrossing = false;
           let inheritBeforeCross = false;
+          let flagDropped = false;
+          let flagReturned = false;
+          let sessionNum = race.truth[0]?.sessionNum;
           for (let i = 0; i < race.frames.length; i += 1) {
             const frame = race.frames[i];
             const truth = race.truth[i];
@@ -285,8 +293,11 @@ describe("lap tracker properties (EVA-101)", () => {
               continue;
             }
             seen += 1;
-            if (truth.playerCrossed || truth.leaderTookFlag) {
-              sawCrossing = true;
+            if (truth.sessionNum !== sessionNum) {
+              sawCrossing = false;
+              flagDropped = false;
+              flagReturned = false;
+              sessionNum = truth.sessionNum;
             }
             if (i > 0 && truth.timeGap && sawCrossing) {
               dropAfterCrossing += 1;
@@ -312,13 +323,25 @@ describe("lap tracker properties (EVA-101)", () => {
               }
             }
             const prevFrame = i > 0 ? race.frames[i - 1] : undefined;
+            const prevTruth = i > 0 ? race.truth[i - 1] : undefined;
+            if (prevTruth?.flagShowing && !truth.flagShowing) {
+              flagDropped = true;
+            }
+            if (flagDropped && truth.flagShowing) {
+              flagReturned = true;
+            }
             if (
               prevFrame !== undefined &&
+              truth.leaderTookFlag &&
+              flagReturned &&
               frame.CarIdxPosition?.[0] === 1 &&
               prevFrame.CarIdxPosition?.[0] !== 1 &&
               !truth.playerTookFlag
             ) {
               inheritBeforeCross = true;
+            }
+            if (truth.anyCrossed) {
+              sawCrossing = true;
             }
             if (frame.CarIdxPosition?.[0] !== 1) {
               followerFrames += 1;
@@ -363,8 +386,8 @@ describe("lap tracker properties (EVA-101)", () => {
       expect(checked / seen).toBeGreaterThan(0.5);
       expect(followerFrames).toBeGreaterThan(0);
       expect(postFlagFrames).toBeGreaterThan(0);
-      // Coverage floors need the CI sample. Smaller manual FC_NUM_RUNS
-      // values can miss a rare event even when the generators are healthy.
+      // Small-run policy: apply coverage floors only at the CI run count
+      // or above. A short FC_NUM_RUNS sample can miss a rare event.
       if (numRuns >= CI_RUNS) {
         expect(lateFinishHoldRuns).toBeGreaterThanOrEqual(
           Math.max(1, Math.floor(numRuns / 12)),

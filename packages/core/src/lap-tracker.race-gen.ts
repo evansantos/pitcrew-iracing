@@ -49,6 +49,7 @@ export interface FrameTruth {
   sessionNum: number;
   playerCompletedLaps: number;
   playerCrossed: boolean;
+  anyCrossed: boolean;
   leaderTookFlag: boolean;
   playerTookFlag: boolean;
   coolDown: boolean;
@@ -465,6 +466,7 @@ export function generateRace(input: RaceSpec): GeneratedRace {
     dtUsed: number | null;
     playerCrossed: boolean;
     leaderCrossed: boolean;
+    anyCrossed: boolean;
     hideLeader: boolean;
   }): void => {
     const positions = positionsOf(cars);
@@ -607,6 +609,7 @@ export function generateRace(input: RaceSpec): GeneratedRace {
       sessionNum,
       playerCompletedLaps: player.completed,
       playerCrossed: opts.playerCrossed,
+      anyCrossed: opts.anyCrossed,
       leaderTookFlag,
       playerTookFlag,
       coolDown,
@@ -639,6 +642,7 @@ export function generateRace(input: RaceSpec): GeneratedRace {
     dtUsed: null,
     playerCrossed: false,
     leaderCrossed: false,
+    anyCrossed: false,
     hideLeader: false,
   });
 
@@ -738,6 +742,7 @@ export function generateRace(input: RaceSpec): GeneratedRace {
         dtUsed: 0,
         playerCrossed: false,
         leaderCrossed: false,
+        anyCrossed: false,
         hideLeader: false,
       });
       dt0Done = true;
@@ -746,6 +751,7 @@ export function generateRace(input: RaceSpec): GeneratedRace {
     timeS = emitTime;
     let playerCrossed = false;
     let leaderCrossed = false;
+    let anyCrossed = false;
     const leaderBefore = leaderIndex(positionsOf(cars));
     for (let c = 0; c < cars.length; c += 1) {
       const car = cars[c];
@@ -756,6 +762,9 @@ export function generateRace(input: RaceSpec): GeneratedRace {
         continue;
       }
       const crossed = advance(car, stepDt);
+      if (crossed) {
+        anyCrossed = true;
+      }
       if (c === 0 && crossed) {
         playerCrossed = true;
         playerLap += 1;
@@ -796,6 +805,7 @@ export function generateRace(input: RaceSpec): GeneratedRace {
       dtUsed: stepDt,
       playerCrossed,
       leaderCrossed,
+      anyCrossed,
       hideLeader,
     });
   }
