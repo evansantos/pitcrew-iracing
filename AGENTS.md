@@ -131,15 +131,18 @@ capture confirms them (EVA-63).
   `YELLOW_WAVING` (`0x0100`) are usually local yellows. Whether they
   should count as caution is EVA-99 item 1, tracked separately in EVA-63.
   On a frame with no session change, when `SessionState` is missing, or
-  is racing, checkered, or cool-down, `updateCars` keeps a car clock's
-  timing (`lastDist`, `lastTimeS`, `lastCrossS`, `lapTimes`) only when
-  that car already has a clock, `frame.SessionTime` equals that clock's
-  `lastTimeS`, and the session clock did not step back from the previous
-  valid frame. The compare is against that car's last accepted
-  timestamp, which can be older than the previous input sample after
-  `-1` slots. A car returning from `-1` can therefore update its clock
-  on a racing frame whose timestamp equals the previous sample. The
-  sample can still latch caution and per-car pit marks on those clocks.
+  is racing, checkered, or cool-down, `updateCars` takes its same-time
+  keep branch when that car already has a clock, `frame.SessionTime`
+  equals that clock's `lastTimeS`, and the session clock did not step
+  back from the previous valid frame. That branch keeps `lastDist`,
+  `lastTimeS`, `lastCrossS`, and `lapTimes`. The compare is against
+  that car's last accepted timestamp, which can be older than the
+  previous input sample after `-1` slots. A car returning from `-1` can
+  therefore update its clock on a racing frame whose timestamp equals
+  the previous sample. Outside that branch, a missing `CarIdxLapDistPct`
+  array or an invalid car distance also leaves that clock's timing in
+  place. The sample can still latch caution and per-car pit marks on
+  those clocks.
   A same-time sample whose `SessionState` is below racing skips that
   keep. On a valid tracker frame with a valid car distance it builds a
   fresh clock, drops `lastCrossS`, and retains that car's `lapTimes`.
@@ -154,8 +157,8 @@ capture confirms them (EVA-63).
   last valid `SessionNum`, or, when that is still unknown, the pending
   formation tag. A missing `SessionNum` keeps the last known session
   and is not a change. The first tagged `SessionNum` after untagged
-  frames is not a change only if no prior session tag, including a
-  pending formation tag, is known.
+  frames is not a change if no prior session tag is known, or if it
+  matches the pending formation tag.
 - **Checkered** (`CHECKERED_FLAG` `0x0001`, or `SessionState` checkered /
   cool-down). Working assumption: the flag starts at the leader's finish.
   EVA-63 still has to verify whether the bit can precede the leader
