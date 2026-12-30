@@ -130,6 +130,49 @@
       "unavailable": "O endereço do servidor PitCrew não está definido, então os dados ao vivo não carregam."
     }
   },
+  "opponents": {
+    "title": "Adversários",
+    "waiting": "Ainda não há dados de adversários neste fluxo.",
+    "playerClassUnknown": "Os rivais precisam da sua classe. Este relay ainda não a enviou.",
+    "empty": "Nenhum carro nesta classe.",
+    "classFilter": "Classe",
+    "allClasses": "Todas",
+    "pos": "Pos",
+    "classPos": "Classe",
+    "number": "#",
+    "driverCol": "Piloto",
+    "driver": "Piloto {carIdx}",
+    "you": "(Você)",
+    "gap": "Gap",
+    "interval": "Int",
+    "lastLap": "Última",
+    "bestLap": "Melhor",
+    "pit": "Box",
+    "inPit": "Box",
+    "none": "—",
+    "noLap": "--:--.---",
+    "undercut": "Undercut",
+    "overcut": "Overcut",
+    "viable": "Viável",
+    "notViable": "Não viável",
+    "gain": "Ganho {gain}",
+    "undercutPenalty": "Undercut: você para nesta volta. A penalidade da volta de saída é descontada do seu ganho.",
+    "overcutPenalty": "Overcut: você permanece na pista. A penalidade da volta de saída é somada à volta de saída do carro à frente.",
+    "maneuverReason": {
+      "player_not_classified": "Você ainda não está classificado.",
+      "no_car_ahead": "Não há carro à frente na classe.",
+      "no_gap": "Ainda não há gap para o carro à frente.",
+      "no_degradation_model": "Ainda não há voltas suficientes para modelar o desgaste.",
+      "no_pace": "É preciso o ritmo recente dos dois carros.",
+      "stint_unknown": "O início do stint atual não foi visto."
+    }
+  },
+  "trackMap": {
+    "title": "Mapa da pista",
+    "waiting": "Ainda não há posições na pista neste fluxo.",
+    "you": "Você",
+    "others": "Adversários"
+  },
   "glance": {
     "metaTitle": "Relance · PitCrew",
     "title": "Relance",

@@ -13,7 +13,9 @@ import { DamageIndicator } from "./damage-indicator";
 import { FuelCard } from "./fuel-card";
 import { LapTimes } from "./lap-times";
 import { LiveGauges } from "./live-gauges";
+import { OpponentsTable } from "./opponents-table";
 import { SessionInfo } from "./session-info";
+import { TrackMap } from "./track-map";
 
 export interface LiveDashboardProps {
   units: UnitSystem;
@@ -39,6 +41,10 @@ export function LiveDashboard({
         <SessionInfo units={units} />
       </div>
       <FuelCard units={units} />
+      <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(16rem,24rem)]">
+        <OpponentsTable />
+        <TrackMap />
+      </div>
     </div>
   );
 }
