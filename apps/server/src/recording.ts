@@ -248,11 +248,11 @@ function parseLapCounts(encoded: string): Map<number, number> | null {
  * a lap, and null when every chunk has an index.
  *
  * The recording key is track, session number and type, so a later event can
- * reuse the same recording and `Lap` restarts. Rows from the two events then
- * mix, and the later event's early laps are dropped because those lap numbers
- * already have rows. That waits on a stabler session id (EVA-10). The
- * unindexed bound still only treats a lap as recorded when a later indexed
- * chunk reached it (EVA-83).
+ * land on the same open recording and `Lap` restarts. That restart starts a
+ * clean recording (EVA-95) so the two events do not mix lap rows. A reconnect
+ * that continues the lap count still reuses the open recording. The unindexed
+ * bound still only treats a lap as recorded when a later indexed chunk
+ * reached it (EVA-83).
  */
 function recordedLaps(
   prefix: string,
@@ -365,6 +365,20 @@ export function nextLapRow(
   };
 }
 
+/**
+ * `Lap` never goes down inside one iRacing session, apart from a frame or
+ * two stamped late at the line. A larger drop is a later event that reused
+ * the recording key (EVA-95).
+ */
+function isLapRestart(highestLap: number | null, lap: unknown): boolean {
+  return (
+    highestLap !== null &&
+    typeof lap === "number" &&
+    Number.isSafeInteger(lap) &&
+    lap + 2 < highestLap
+  );
+}
+
 export function redactForViewer(message: unknown): unknown {
   return redactValue(structuredClone(message));
 }
@@ -379,6 +393,14 @@ export class SessionRecorder {
    */
   private readonly opening = new Map<string, Promise<ChunkBuffer>>();
   private readonly socketRecording = new Map<string, string>();
+  /** Last session.info accepted on each relay socket, for a lap-restart split. */
+  private readonly lastSessionInfo = new Map<string, IngestedMessage>();
+  /**
+   * session.info handlers still running. finish() waits for these so a
+   * remap cannot reopen the buffer after the drain and before finish returns.
+   */
+  private readonly sessionInfoWork = new Set<Promise<void>>();
+  private readonly sessionInfoBySocket = new Map<string, Promise<void>>();
 
   constructor(
     private readonly db: AppDatabase,
@@ -416,13 +438,24 @@ export class SessionRecorder {
 
   private async handle(message: IngestedMessage): Promise<void> {
     if (message.message.type === "session.info") {
-      await this.onSessionInfo(message);
+      const key = socketKey(message);
+      const work = this.onSessionInfo(message);
+      this.sessionInfoWork.add(work);
+      this.sessionInfoBySocket.set(key, work);
+      try {
+        await work;
+      } finally {
+        this.sessionInfoWork.delete(work);
+        if (this.sessionInfoBySocket.get(key) === work) {
+          this.sessionInfoBySocket.delete(key);
+        }
+      }
       return;
     }
     if (message.message.type !== "relay.raw_frame") {
       return;
     }
-    const recordingId = this.socketRecording.get(socketKey(message));
+    let recordingId = this.socketRecording.get(socketKey(message));
     if (recordingId === undefined) {
       const pendingKey = `pending:${socketKey(message)}`;
       const buffer = this.buffers.get(pendingKey) ?? emptyBuffer();
@@ -448,6 +481,10 @@ export class SessionRecorder {
       pushLine(buffer, line);
       return;
     }
+    const buffer = await this.bufferFor(message.ownerUserId, recordingId);
+    if (isLapRestart(buffer.laps.highestLap, message.message.payload.Lap)) {
+      recordingId = await this.beginCleanRecording(message, recordingId);
+    }
     const line = JSON.stringify(message.message);
     await this.append(message.ownerUserId, recordingId, line);
     await this.noteLap(
@@ -463,9 +500,10 @@ export class SessionRecorder {
     }
     const info = message.message.payload;
     const key = iracingSessionKey(info);
-    const recordingId = await this.recordingSession(message, info, key);
+    let recordingId = await this.recordingSession(message, info, key);
     const previous = this.socketRecording.get(socketKey(message));
     this.socketRecording.set(socketKey(message), recordingId);
+    this.lastSessionInfo.set(socketKey(message), message);
     if (previous !== undefined && previous !== recordingId) {
       // This socket moved on. Its old recording's buffer goes with the last
       // socket that used it. A failed drain is logged and retried so this
@@ -475,22 +513,32 @@ export class SessionRecorder {
       );
     }
     const pending = this.buffers.get(`pending:${socketKey(message)}`);
+    const mappedId = recordingId;
     if (pending !== undefined) {
       for (const line of pending.lines) {
         const text = line.endsWith("\n") ? line.slice(0, -1) : line;
-        await this.append(message.ownerUserId, recordingId, text);
         const parsed = JSON.parse(text) as { type?: string; payload?: RawLap };
+        if (parsed.type === "relay.raw_frame" && parsed.payload !== undefined) {
+          const buffer = await this.bufferFor(message.ownerUserId, recordingId);
+          if (isLapRestart(buffer.laps.highestLap, parsed.payload.Lap)) {
+            recordingId = await this.beginCleanRecording(message, recordingId);
+          }
+        }
+        await this.append(message.ownerUserId, recordingId, text);
         if (parsed.type === "relay.raw_frame" && parsed.payload !== undefined) {
           await this.noteLap(message.ownerUserId, recordingId, parsed.payload);
         }
       }
       this.buffers.delete(`pending:${socketKey(message)}`);
     }
-    await this.append(
-      message.ownerUserId,
-      recordingId,
-      JSON.stringify(message.message),
-    );
+    // A lap restart already stored this session.info on the new recording.
+    if (recordingId === mappedId) {
+      await this.append(
+        message.ownerUserId,
+        recordingId,
+        JSON.stringify(message.message),
+      );
+    }
   }
 
   private async recordingSession(
@@ -508,7 +556,11 @@ export class SessionRecorder {
       current.iracingSessionKey !== null &&
       current.iracingSessionKey !== key
     ) {
-      await this.finish(message.ownerUserId, current.id);
+      await this.finish(
+        message.ownerUserId,
+        current.id,
+        this.sessionInfoBySocket.get(socketKey(message)),
+      );
     }
 
     const existing = await findOwnedSessionByIracingKey(
@@ -523,7 +575,11 @@ export class SessionRecorder {
         current.endedAt === null &&
         current.iracingSessionKey === null
       ) {
-        await this.finish(message.ownerUserId, current.id);
+        await this.finish(
+          message.ownerUserId,
+          current.id,
+          this.sessionInfoBySocket.get(socketKey(message)),
+        );
       }
       await markRecording(
         this.db,
@@ -782,6 +838,7 @@ export class SessionRecorder {
       .then(async () => {
         const recordingId = this.socketRecording.get(key);
         this.socketRecording.delete(key);
+        this.lastSessionInfo.delete(key);
         this.buffers.delete(`pending:${key}`);
         if (recordingId !== undefined) {
           await this.drop(ownerUserId, recordingId, () =>
@@ -802,7 +859,11 @@ export class SessionRecorder {
     return this.socketRecording.size;
   }
 
-  private async finish(ownerUserId: string, sessionId: string): Promise<void> {
+  private async finish(
+    ownerUserId: string,
+    sessionId: string,
+    exceptWork?: Promise<void>,
+  ): Promise<void> {
     // An append waiting on an open goes first, so its line is in the flush.
     await this.waitForOpen(sessionId);
     await this.flushOrLog(ownerUserId, sessionId);
@@ -816,14 +877,103 @@ export class SessionRecorder {
       }
     }
     await this.drain(ownerUserId, sessionId, () => this.hasSocket(sessionId));
-    // A socket that started opening this recording during `endOwnedSession`
-    // can reopen the buffer after the drain. Write that leftover now rather
-    // than leaving it until shutdown (EVA-83). A socket that maps again
-    // during the drain keeps the buffer, the same way release and move-on do.
-    await this.waitForOpen(sessionId);
-    if (this.buffers.get(sessionId) !== undefined) {
-      await this.drain(ownerUserId, sessionId, () => this.hasSocket(sessionId));
+    // A session.info that started during the drain can reopen the buffer
+    // after it. Wait for that work and for the open, then drain again if
+    // the buffer came back with no socket (EVA-95).
+    for (;;) {
+      await this.waitForSessionInfo(exceptWork);
+      await this.waitForOpen(sessionId);
+      if (this.buffers.get(sessionId) !== undefined) {
+        await this.drain(ownerUserId, sessionId, () =>
+          this.hasSocket(sessionId),
+        );
+        if (
+          this.hasSocket(sessionId) ||
+          this.buffers.get(sessionId) !== undefined
+        ) {
+          // A mapped socket keeps the buffer. A failed drain leaves the
+          // lines in memory; retrying that forever is out of scope (EVA-43).
+          return;
+        }
+        continue;
+      }
+      if (
+        !this.opening.has(sessionId) &&
+        !this.hasSessionInfoWork(exceptWork)
+      ) {
+        return;
+      }
     }
+  }
+
+  private hasSessionInfoWork(exceptWork?: Promise<void>): boolean {
+    for (const work of this.sessionInfoWork) {
+      if (work !== exceptWork) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private async waitForSessionInfo(exceptWork?: Promise<void>): Promise<void> {
+    const pending = [...this.sessionInfoWork].filter(
+      (work) => work !== exceptWork,
+    );
+    await Promise.all(pending.map((work) => work.catch(() => undefined)));
+  }
+
+  /**
+   * Ends the reused recording and opens a new one for the same key. A later
+   * event is kept apart from the earlier one instead of mixing lap rows.
+   * Reconnects that continue the lap count never take this path.
+   */
+  private async beginCleanRecording(
+    message: IngestedMessage,
+    previousId: string,
+  ): Promise<string> {
+    const mapped = [...this.socketRecording.entries()]
+      .filter(([, recordingId]) => recordingId === previousId)
+      .map(([key]) => key);
+    const infoMessage = this.lastSessionInfo.get(socketKey(message));
+    if (
+      infoMessage === undefined ||
+      infoMessage.message.type !== "session.info"
+    ) {
+      throw new Error("recording has no session.info for a lap restart");
+    }
+    const info = infoMessage.message.payload;
+    const key = iracingSessionKey(info);
+    await this.finish(
+      message.ownerUserId,
+      previousId,
+      this.sessionInfoBySocket.get(socketKey(message)),
+    );
+    const created = await createSession(this.db, {
+      ownerUserId: message.ownerUserId,
+      relayDeviceId: message.deviceId,
+      trackName: info.track.name,
+      carName: info.player.carScreenName,
+      sessionType: info.session.type,
+      startedAt: this.now(),
+      recordingObjectKey: null,
+      iracingSessionKey: key,
+    });
+    await markRecording(
+      this.db,
+      message.ownerUserId,
+      created.id,
+      recordingPrefix(message.ownerUserId, created.id),
+    );
+    for (const socket of mapped) {
+      this.socketRecording.set(socket, created.id);
+    }
+    this.socketRecording.set(socketKey(message), created.id);
+    await this.append(
+      message.ownerUserId,
+      created.id,
+      JSON.stringify(infoMessage.message),
+    );
+    return created.id;
   }
 
   private async waitForOpen(sessionId: string): Promise<void> {
