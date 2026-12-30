@@ -128,11 +128,21 @@ capture confirms them (EVA-63).
   clock's in-progress lap (`markCarsOnCaution`). The player's own lap is
   excluded as `invalid_frame`, not as `caution`. Debris, blue, and
   start-light bits are not caution. `YELLOW` (`0x0008`) and
-  `YELLOW_WAVING` (`0x0100`) are usually local yellows; whether they should
-  count as caution is open under EVA-63. A frame whose `SessionTime`
-  matches the previous sample does not move per-car timing (`lastDist`,
-  `lastTimeS`, `lastCrossS`, `lapTimes`), but it can latch caution and
-  per-car pit marks on those clocks.
+  `YELLOW_WAVING` (`0x0100`) are usually local yellows. Whether they
+  should count as caution is EVA-99 item 1, tracked separately in EVA-63.
+  When `SessionState` is missing, or is racing, checkered, or cool-down,
+  a frame whose `SessionTime` matches the previous sample does not move
+  per-car timing (`lastDist`, `lastTimeS`, `lastCrossS`, `lapTimes`), but
+  it can latch caution and per-car pit marks on those clocks. A
+  same-timestamp sample whose `SessionState` is below racing still builds
+  a fresh clock and drops `lastCrossS`. A same-timestamp sample whose
+  `SessionNum` changed also resets the clocks: `stepTracker` clears every
+  car clock on a session change before `updateCars` runs. A session
+  change requires both tags to be present and different. A missing
+  `SessionNum` keeps the last known session and is not a change, so a
+  same-timestamp sample that omits `SessionNum` still keeps the clocks
+  when `SessionState` is missing or is not below racing. The first tagged
+  `SessionNum` after untagged frames is also not a change.
 - **Checkered** (`CHECKERED_FLAG` `0x0001`, or `SessionState` checkered /
   cool-down). Working assumption: the flag starts at the leader's finish.
   EVA-63 still has to verify whether the bit can precede the leader
@@ -174,6 +184,9 @@ A `SessionNum` change (practice → qualifying → race) is handled in
 
 - Ends the stint and clears fuel median, lap times, car clocks, checkered
   state, and the retained checkered plan.
+- A missing `SessionNum` keeps the last known session. A change is seen
+  only when both the frame tag and the last known tag are present and
+  different (`sessionTagsDiffer`).
 - Invalid frames do not move `sessionNum`. Formation (`SessionState` below
   racing) seen only on invalid frames is kept for that `SessionNum`.
 - `StrategyEngine` also starts a new tracker when `player.carIdx` changes.
