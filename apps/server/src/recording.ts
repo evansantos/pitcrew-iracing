@@ -248,11 +248,14 @@ function parseLapCounts(encoded: string): Map<number, number> | null {
  * a lap, and null when every chunk has an index.
  *
  * The recording key is track, session number and type, so a later event can
- * land on the same open recording and `Lap` restarts. That restart starts a
- * clean recording (EVA-95) so the two events do not mix lap rows. A reconnect
- * that continues the lap count still reuses the open recording. The unindexed
- * bound still only treats a lap as recorded when a later indexed chunk
- * reached it (EVA-83).
+ * land on the same open recording and `Lap` restarts. A drop of more than two
+ * laps starts a clean recording (EVA-95) so those two events do not mix lap
+ * rows. A reconnect that continues the lap count still reuses the open
+ * recording. The heuristic does not see a restart of two laps or fewer, or a
+ * later event whose first `Lap` is already past the earlier count. Stable
+ * session identity is still required for those (EVA-10). The unindexed bound
+ * still only treats a lap as recorded when a later indexed chunk reached it
+ * (EVA-83).
  */
 function recordedLaps(
   prefix: string,
@@ -368,13 +371,16 @@ export function nextLapRow(
 /**
  * `Lap` never goes down inside one iRacing session, apart from a frame or
  * two stamped late at the line. A larger drop is a later event that reused
- * the recording key (EVA-95).
+ * the recording key (EVA-95). A negative or non-integer `Lap` is ignored,
+ * the same way `nextLapRow` ignores it. A drop of two laps or fewer, and a
+ * later event that joins already past the earlier count, are not detected.
  */
 function isLapRestart(highestLap: number | null, lap: unknown): boolean {
   return (
     highestLap !== null &&
     typeof lap === "number" &&
     Number.isSafeInteger(lap) &&
+    lap >= 0 &&
     lap + 2 < highestLap
   );
 }
@@ -396,11 +402,18 @@ export class SessionRecorder {
   /** Last session.info accepted on each relay socket, for a lap-restart split. */
   private readonly lastSessionInfo = new Map<string, IngestedMessage>();
   /**
-   * session.info handlers still running. finish() waits for these so a
-   * remap cannot reopen the buffer after the drain and before finish returns.
+   * session.info handlers still running. finish() waits for same-owner
+   * handlers that are not themselves inside finish, so a remap cannot reopen
+   * the buffer after the drain. Handlers already in finish are skipped:
+   * waiting for them deadlocks two key changes (EVA-95).
    */
-  private readonly sessionInfoWork = new Set<Promise<void>>();
+  private readonly sessionInfoWork = new Map<
+    Promise<void>,
+    { ownerUserId: string; blockedOnFinish: boolean }
+  >();
   private readonly sessionInfoBySocket = new Map<string, Promise<void>>();
+  /** One lap-restart split per recording, so a second socket joins the winner. */
+  private readonly splits = new Map<string, Promise<string>>();
 
   constructor(
     private readonly db: AppDatabase,
@@ -440,7 +453,10 @@ export class SessionRecorder {
     if (message.message.type === "session.info") {
       const key = socketKey(message);
       const work = this.onSessionInfo(message);
-      this.sessionInfoWork.add(work);
+      this.sessionInfoWork.set(work, {
+        ownerUserId: message.ownerUserId,
+        blockedOnFinish: false,
+      });
       this.sessionInfoBySocket.set(key, work);
       try {
         await work;
@@ -864,6 +880,27 @@ export class SessionRecorder {
     sessionId: string,
     exceptWork?: Promise<void>,
   ): Promise<void> {
+    const state =
+      exceptWork === undefined
+        ? undefined
+        : this.sessionInfoWork.get(exceptWork);
+    if (state !== undefined) {
+      state.blockedOnFinish = true;
+    }
+    try {
+      await this.finishNow(ownerUserId, sessionId, exceptWork);
+    } finally {
+      if (state !== undefined) {
+        state.blockedOnFinish = false;
+      }
+    }
+  }
+
+  private async finishNow(
+    ownerUserId: string,
+    sessionId: string,
+    exceptWork?: Promise<void>,
+  ): Promise<void> {
     // An append waiting on an open goes first, so its line is in the flush.
     await this.waitForOpen(sessionId);
     await this.flushOrLog(ownerUserId, sessionId);
@@ -881,7 +918,7 @@ export class SessionRecorder {
     // after it. Wait for that work and for the open, then drain again if
     // the buffer came back with no socket (EVA-95).
     for (;;) {
-      await this.waitForSessionInfo(exceptWork);
+      await this.waitForSessionInfo(ownerUserId, exceptWork);
       await this.waitForOpen(sessionId);
       if (this.buffers.get(sessionId) !== undefined) {
         await this.drain(ownerUserId, sessionId, () =>
@@ -899,26 +936,43 @@ export class SessionRecorder {
       }
       if (
         !this.opening.has(sessionId) &&
-        !this.hasSessionInfoWork(exceptWork)
+        !this.hasSessionInfoWork(ownerUserId, exceptWork)
       ) {
         return;
       }
     }
   }
 
-  private hasSessionInfoWork(exceptWork?: Promise<void>): boolean {
-    for (const work of this.sessionInfoWork) {
-      if (work !== exceptWork) {
+  private hasSessionInfoWork(
+    ownerUserId: string,
+    exceptWork?: Promise<void>,
+  ): boolean {
+    for (const [work, state] of this.sessionInfoWork) {
+      if (
+        work !== exceptWork &&
+        state.ownerUserId === ownerUserId &&
+        !state.blockedOnFinish
+      ) {
         return true;
       }
     }
     return false;
   }
 
-  private async waitForSessionInfo(exceptWork?: Promise<void>): Promise<void> {
-    const pending = [...this.sessionInfoWork].filter(
-      (work) => work !== exceptWork,
-    );
+  private async waitForSessionInfo(
+    ownerUserId: string,
+    exceptWork?: Promise<void>,
+  ): Promise<void> {
+    const pending: Promise<void>[] = [];
+    for (const [work, state] of this.sessionInfoWork) {
+      if (
+        work !== exceptWork &&
+        state.ownerUserId === ownerUserId &&
+        !state.blockedOnFinish
+      ) {
+        pending.push(work);
+      }
+    }
     await Promise.all(pending.map((work) => work.catch(() => undefined)));
   }
 
@@ -928,6 +982,39 @@ export class SessionRecorder {
    * Reconnects that continue the lap count never take this path.
    */
   private async beginCleanRecording(
+    message: IngestedMessage,
+    previousId: string,
+  ): Promise<string> {
+    const inflight = this.splits.get(previousId);
+    if (inflight !== undefined) {
+      const work = this.sessionInfoBySocket.get(socketKey(message));
+      const state =
+        work === undefined ? undefined : this.sessionInfoWork.get(work);
+      if (state !== undefined) {
+        state.blockedOnFinish = true;
+      }
+      try {
+        const winner = await inflight;
+        this.remapSplitSocket(message, previousId, winner);
+        return this.socketRecording.get(socketKey(message)) ?? winner;
+      } finally {
+        if (state !== undefined) {
+          state.blockedOnFinish = false;
+        }
+      }
+    }
+    const run = this.splitRecording(message, previousId);
+    this.splits.set(previousId, run);
+    try {
+      return await run;
+    } finally {
+      if (this.splits.get(previousId) === run) {
+        this.splits.delete(previousId);
+      }
+    }
+  }
+
+  private async splitRecording(
     message: IngestedMessage,
     previousId: string,
   ): Promise<string> {
@@ -943,6 +1030,22 @@ export class SessionRecorder {
     }
     const info = infoMessage.message.payload;
     const key = iracingSessionKey(info);
+    const previous = await getSessionForOwner(
+      this.db,
+      message.ownerUserId,
+      previousId,
+    );
+    if (previous !== null && previous.endedAt !== null) {
+      const open = await findOwnedSessionByIracingKey(
+        this.db,
+        message.ownerUserId,
+        key,
+      );
+      if (open !== null) {
+        this.remapSplitSocket(message, previousId, open.id);
+        return open.id;
+      }
+    }
     await this.finish(
       message.ownerUserId,
       previousId,
@@ -965,15 +1068,39 @@ export class SessionRecorder {
       recordingPrefix(message.ownerUserId, created.id),
     );
     for (const socket of mapped) {
+      if (!this.lastSessionInfo.has(socket)) {
+        continue;
+      }
+      const current = this.socketRecording.get(socket);
+      if (current !== undefined && current !== previousId) {
+        continue;
+      }
       this.socketRecording.set(socket, created.id);
     }
-    this.socketRecording.set(socketKey(message), created.id);
+    this.remapSplitSocket(message, previousId, created.id);
     await this.append(
       message.ownerUserId,
       created.id,
       JSON.stringify(infoMessage.message),
     );
     return created.id;
+  }
+
+  /** Maps this socket to the split recording unless it released or moved on. */
+  private remapSplitSocket(
+    message: IngestedMessage,
+    previousId: string,
+    nextId: string,
+  ): void {
+    const socket = socketKey(message);
+    if (!this.lastSessionInfo.has(socket)) {
+      return;
+    }
+    const current = this.socketRecording.get(socket);
+    if (current !== undefined && current !== previousId && current !== nextId) {
+      return;
+    }
+    this.socketRecording.set(socket, nextId);
   }
 
   private async waitForOpen(sessionId: string): Promise<void> {

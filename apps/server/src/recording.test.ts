@@ -3543,4 +3543,424 @@ describe("session recordings", () => {
       await observer.end();
     }
   });
+
+  it("does not split a recording when Lap is negative", async () => {
+    const { owner, device, session } = await recordingFor("clerk_neg_lap");
+    const store = new MemoryObjectStore();
+    const recorder = new SessionRecorder(database.db, store, silentLog);
+    await recorder.accept(
+      ingested(owner.id, device.id, infoMessage(session.id, 0, 4)),
+    );
+    for (const [seq, lap, time] of [
+      [1, 4, 88.1],
+      [2, 5, 87.2],
+      [3, -1, 87.2],
+      [4, 6, 86.3],
+    ] as const) {
+      await recorder.accept(
+        ingested(owner.id, device.id, rawFrame(session.id, seq, lap, time)),
+      );
+    }
+    await recorder.settled();
+    const rows = await listSessionsForOwner(database.db, owner.id);
+    expect(
+      rows.filter(
+        (row) => row.iracingSessionKey !== null && row.endedAt === null,
+      ),
+    ).toHaveLength(1);
+    expect(await lapRowsOf(owner.id, session.id)).toEqual([
+      [5, 87.2],
+      [6, 86.3],
+    ]);
+  });
+
+  it("finishes two recordings that change keys at the same time", async () => {
+    const firstOwner = await createUser(database.db, "clerk_dual_finish_a");
+    const secondOwner = await createUser(database.db, "clerk_dual_finish_b");
+    const firstDevice = await createRelayDevice(
+      database.db,
+      firstOwner.id,
+      "rig",
+    );
+    const secondDevice = await createRelayDevice(
+      database.db,
+      secondOwner.id,
+      "rig",
+    );
+    const first = await createSession(database.db, {
+      ownerUserId: firstOwner.id,
+      relayDeviceId: firstDevice.id,
+      trackName: "Spa",
+      carName: "GT3",
+      sessionType: "race",
+      startedAt: new Date("2026-06-01T12:00:00.000Z"),
+      recordingObjectKey: null,
+    });
+    const second = await createSession(database.db, {
+      ownerUserId: secondOwner.id,
+      relayDeviceId: secondDevice.id,
+      trackName: "Spa",
+      carName: "GT3",
+      sessionType: "race",
+      startedAt: new Date("2026-06-01T12:00:00.000Z"),
+      recordingObjectKey: null,
+    });
+    const memory = new MemoryObjectStore();
+    const prefixes = new Set([
+      recordingPrefix(firstOwner.id, first.id),
+      recordingPrefix(secondOwner.id, second.id),
+    ]);
+    const bothFlushing = latch();
+    const releaseFlush = latch();
+    const started = new Set<string>();
+    const store: ObjectStore = {
+      get: (key) => memory.get(key),
+      delete: (key) => memory.delete(key),
+      list: (keyPrefix) => memory.list(keyPrefix),
+      async put(key, body, contentType) {
+        const prefix = [...prefixes].find((item) =>
+          key.startsWith(`${item}chunks/`),
+        );
+        if (prefix !== undefined && !started.has(prefix)) {
+          started.add(prefix);
+          if (started.size === 2) {
+            bothFlushing.open();
+          }
+          await releaseFlush.wait;
+        }
+        await memory.put(key, body, contentType);
+      },
+    };
+    const recorder = new SessionRecorder(
+      database.db,
+      store,
+      silentLog,
+      1024 * 1024,
+    );
+    recorder.accept(
+      ingested(firstOwner.id, firstDevice.id, infoMessage(first.id, 0, 1)),
+    );
+    recorder.accept(
+      ingested(firstOwner.id, firstDevice.id, rawFrame(first.id, 1, 1, -1)),
+    );
+    recorder.accept(
+      ingested(secondOwner.id, secondDevice.id, infoMessage(second.id, 0, 1)),
+    );
+    recorder.accept(
+      ingested(secondOwner.id, secondDevice.id, rawFrame(second.id, 1, 1, -1)),
+    );
+    await recorder.settled();
+
+    recorder.accept(
+      ingested(firstOwner.id, firstDevice.id, infoMessage(first.id, 2, 2)),
+    );
+    recorder.accept(
+      ingested(secondOwner.id, secondDevice.id, infoMessage(second.id, 2, 2)),
+    );
+    await bothFlushing.wait;
+    releaseFlush.open();
+    await recorder.settled();
+
+    const firstRows = await listSessionsForOwner(database.db, firstOwner.id);
+    const secondRows = await listSessionsForOwner(database.db, secondOwner.id);
+    expect(
+      firstRows.find((row) => row.id === first.id)?.endedAt,
+    ).not.toBeNull();
+    expect(
+      secondRows.find((row) => row.id === second.id)?.endedAt,
+    ).not.toBeNull();
+    expect(firstRows.filter((row) => row.endedAt === null)).toHaveLength(1);
+    expect(secondRows.filter((row) => row.endedAt === null)).toHaveLength(1);
+  });
+
+  it("finishes two recordings of one owner that change keys at the same time", async () => {
+    const owner = await createUser(database.db, "clerk_dual_finish_same");
+    const device = await createRelayDevice(database.db, owner.id, "rig");
+    const base = {
+      ownerUserId: owner.id,
+      relayDeviceId: device.id,
+      trackName: "Spa",
+      carName: "GT3",
+      sessionType: "race",
+      startedAt: new Date("2026-06-01T12:00:00.000Z"),
+      recordingObjectKey: null,
+    };
+    const first = await createSession(database.db, base);
+    const second = await createSession(database.db, base);
+    const memory = new MemoryObjectStore();
+    const prefixes = new Set([
+      recordingPrefix(owner.id, first.id),
+      recordingPrefix(owner.id, second.id),
+    ]);
+    const bothFlushing = latch();
+    const releaseFlush = latch();
+    const started = new Set<string>();
+    const store: ObjectStore = {
+      get: (key) => memory.get(key),
+      delete: (key) => memory.delete(key),
+      list: (keyPrefix) => memory.list(keyPrefix),
+      async put(key, body, contentType) {
+        const prefix = [...prefixes].find((item) =>
+          key.startsWith(`${item}chunks/`),
+        );
+        if (prefix !== undefined && !started.has(prefix)) {
+          started.add(prefix);
+          if (started.size === 2) {
+            bothFlushing.open();
+          }
+          await releaseFlush.wait;
+        }
+        await memory.put(key, body, contentType);
+      },
+    };
+    const recorder = new SessionRecorder(
+      database.db,
+      store,
+      silentLog,
+      1024 * 1024,
+    );
+    recorder.accept(ingested(owner.id, device.id, infoMessage(first.id, 0, 1)));
+    recorder.accept(
+      ingested(owner.id, device.id, rawFrame(first.id, 1, 1, -1)),
+    );
+    recorder.accept(
+      ingested(owner.id, device.id, infoMessage(second.id, 0, 4)),
+    );
+    recorder.accept(
+      ingested(owner.id, device.id, rawFrame(second.id, 1, 1, -1)),
+    );
+    await recorder.settled();
+
+    recorder.accept(ingested(owner.id, device.id, infoMessage(first.id, 2, 2)));
+    recorder.accept(
+      ingested(owner.id, device.id, infoMessage(second.id, 2, 3)),
+    );
+    await bothFlushing.wait;
+    releaseFlush.open();
+    await recorder.settled();
+
+    const rows = await listSessionsForOwner(database.db, owner.id);
+    expect(rows.find((row) => row.id === first.id)?.endedAt).not.toBeNull();
+    expect(rows.find((row) => row.id === second.id)?.endedAt).not.toBeNull();
+    expect(
+      rows.filter(
+        (row) =>
+          row.endedAt === null &&
+          row.iracingSessionKey ===
+            iracingSessionKey(sessionPayload(infoMessage(first.id, 2, 2))),
+      ),
+    ).toHaveLength(1);
+    expect(
+      rows.filter(
+        (row) =>
+          row.endedAt === null &&
+          row.iracingSessionKey ===
+            iracingSessionKey(sessionPayload(infoMessage(second.id, 2, 3))),
+      ),
+    ).toHaveLength(1);
+  });
+
+  it("does not remap a socket that released during a shared split", async () => {
+    const { owner, device, session, other } = await sharedRecording(
+      "clerk_split_release",
+    );
+    const memory = new MemoryObjectStore();
+    const prefix = recordingPrefix(owner.id, session.id);
+    const flushStarted = latch();
+    const flushGate = latch();
+    let armed = false;
+    const store: ObjectStore = {
+      get: (key) => memory.get(key),
+      delete: (key) => memory.delete(key),
+      list: (keyPrefix) => memory.list(keyPrefix),
+      async put(key, body, contentType) {
+        if (armed && key.startsWith(`${prefix}chunks/`)) {
+          flushStarted.open();
+          await flushGate.wait;
+        }
+        await memory.put(key, body, contentType);
+      },
+    };
+    const recorder = new SessionRecorder(
+      database.db,
+      store,
+      silentLog,
+      1024 * 1024,
+    );
+    recorder.accept(
+      ingested(owner.id, device.id, infoMessage(session.id, 0, 4)),
+    );
+    recorder.accept(ingested(owner.id, device.id, infoMessage(other.id, 0, 4)));
+    for (const [seq, lap, time] of [
+      [1, 1, -1],
+      [2, 2, 92],
+      [3, 3, 93],
+      [4, 4, 94],
+      [5, 5, 95],
+    ] as const) {
+      recorder.accept(
+        ingested(owner.id, device.id, rawFrame(session.id, seq, lap, time)),
+      );
+    }
+    await recorder.settled();
+    armed = true;
+    recorder.accept(
+      ingested(owner.id, device.id, rawFrame(session.id, 6, 1, -1)),
+    );
+    await flushStarted.wait;
+    recorder.release(owner.id, other.id);
+    flushGate.open();
+    await recorder.settled();
+    expect(recorder.socketCount()).toBe(1);
+    recorder.release(owner.id, session.id);
+    await recorder.settled();
+    expect(recorder.socketCount()).toBe(0);
+    expect(recorder.bufferCount()).toBe(0);
+  });
+
+  it("does not remap a socket that moved on during a shared split", async () => {
+    const { owner, device, session, other } =
+      await sharedRecording("clerk_split_move");
+    const memory = new MemoryObjectStore();
+    const prefix = recordingPrefix(owner.id, session.id);
+    const flushStarted = latch();
+    const flushGate = latch();
+    let armed = false;
+    const store: ObjectStore = {
+      get: (key) => memory.get(key),
+      delete: (key) => memory.delete(key),
+      list: (keyPrefix) => memory.list(keyPrefix),
+      async put(key, body, contentType) {
+        if (armed && key.startsWith(`${prefix}chunks/`)) {
+          flushStarted.open();
+          await flushGate.wait;
+        }
+        await memory.put(key, body, contentType);
+      },
+    };
+    const recorder = new SessionRecorder(
+      database.db,
+      store,
+      silentLog,
+      1024 * 1024,
+    );
+    recorder.accept(
+      ingested(owner.id, device.id, infoMessage(session.id, 0, 4)),
+    );
+    recorder.accept(ingested(owner.id, device.id, infoMessage(other.id, 0, 4)));
+    for (const [seq, lap, time] of [
+      [1, 1, -1],
+      [2, 2, 92],
+      [3, 3, 93],
+      [4, 4, 94],
+      [5, 5, 95],
+    ] as const) {
+      recorder.accept(
+        ingested(owner.id, device.id, rawFrame(session.id, seq, lap, time)),
+      );
+    }
+    await recorder.settled();
+    armed = true;
+    recorder.accept(
+      ingested(owner.id, device.id, rawFrame(session.id, 6, 1, -1)),
+    );
+    await flushStarted.wait;
+    const moved = infoMessage(other.id, 1, 1);
+    recorder.accept(ingested(owner.id, device.id, moved));
+    flushGate.open();
+    await recorder.settled();
+    await recorder.flushAll();
+
+    const rows = await listSessionsForOwner(database.db, owner.id);
+    const movedKey = iracingSessionKey(sessionPayload(moved));
+    const movedRow = rows.find((row) => row.iracingSessionKey === movedKey);
+    const clean = rows.find(
+      (row) =>
+        row.iracingSessionKey ===
+          iracingSessionKey(sessionPayload(infoMessage(session.id, 0, 4))) &&
+        row.endedAt === null,
+    );
+    expect(movedRow).toBeDefined();
+    expect(clean).toBeDefined();
+    const movedLines = await linesOf(
+      memory,
+      recordingPrefix(owner.id, movedRow?.id ?? ""),
+    );
+    const cleanLines = await linesOf(
+      memory,
+      recordingPrefix(owner.id, clean?.id ?? ""),
+    );
+    expect(
+      movedLines.some((line) => line.type === "session.info" && line.seq === 1),
+    ).toBe(true);
+    expect(
+      cleanLines.some((line) => line.type === "session.info" && line.seq === 1),
+    ).toBe(false);
+    recorder.accept(
+      ingested(owner.id, device.id, rawFrame(other.id, 2, 2, 80)),
+    );
+    await recorder.settled();
+    await recorder.flushAll();
+    const movedAfter = await linesOf(
+      memory,
+      recordingPrefix(owner.id, movedRow?.id ?? ""),
+    );
+    const cleanAfter = await linesOf(
+      memory,
+      recordingPrefix(owner.id, clean?.id ?? ""),
+    );
+    expect(
+      movedAfter.some(
+        (line) => line.type === "relay.raw_frame" && line.seq === 2,
+      ),
+    ).toBe(true);
+    expect(
+      cleanAfter.some(
+        (line) => line.type === "relay.raw_frame" && line.seq === 2,
+      ),
+    ).toBe(false);
+    recorder.release(owner.id, session.id);
+    recorder.release(owner.id, other.id);
+    await recorder.settled();
+    expect(recorder.bufferCount()).toBe(0);
+  });
+
+  it("opens one clean recording when two sockets restart together", async () => {
+    const { owner, device, session, other } =
+      await sharedRecording("clerk_split_once");
+    const store = new MemoryObjectStore();
+    const recorder = new SessionRecorder(database.db, store, silentLog);
+    recorder.accept(
+      ingested(owner.id, device.id, infoMessage(session.id, 0, 4)),
+    );
+    recorder.accept(ingested(owner.id, device.id, infoMessage(other.id, 0, 4)));
+    for (const [seq, lap, time] of [
+      [1, 1, -1],
+      [2, 2, 92],
+      [3, 3, 93],
+      [4, 4, 94],
+      [5, 5, 95],
+    ] as const) {
+      recorder.accept(
+        ingested(owner.id, device.id, rawFrame(session.id, seq, lap, time)),
+      );
+    }
+    await recorder.settled();
+    recorder.accept(
+      ingested(owner.id, device.id, rawFrame(session.id, 6, 1, -1)),
+    );
+    recorder.accept(
+      ingested(owner.id, device.id, rawFrame(other.id, 1, 1, -1)),
+    );
+    await recorder.settled();
+    const rows = await listSessionsForOwner(database.db, owner.id);
+    const open = rows.filter(
+      (row) =>
+        row.iracingSessionKey ===
+          iracingSessionKey(sessionPayload(infoMessage(session.id, 0, 4))) &&
+        row.endedAt === null,
+    );
+    expect(open).toHaveLength(1);
+    expect(open[0]?.id).not.toBe(session.id);
+  });
 });
