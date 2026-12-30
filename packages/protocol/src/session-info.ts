@@ -54,7 +54,7 @@ export const sessionInfoPayloadSchema = z.strictObject({
       .min(1)
       .optional()
       .describe(
-        "The player's car class, as in drivers[].carClass. Optional until the relay sends it.",
+        "The player's car class, as in drivers[].carClass. Optional until the relay sends it; without it the rivals block says player_class_unknown.",
       ),
     fuelKgPerLiter: z
       .number()

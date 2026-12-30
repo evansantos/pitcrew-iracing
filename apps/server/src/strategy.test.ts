@@ -860,66 +860,65 @@ describe("StrategyEngine rivals (EVA-19)", () => {
     expect(rivals.undercut).toMatchObject({ targetCarIdx: 0 });
   });
 
-  it("reads the player's class from drivers in the same car model, and says when it can't", () => {
-    // Canonical: the player and both other drivers are "Test GT3", class GT3.
-    const shared = new StrategyEngine();
-    shared.accept(
-      rivalInfo(
-        { carIdx: 0, carClass: undefined },
-        canonical.sessionInfo.payload.drivers,
-      ),
-    );
-    expect(lastRivals(shared, 4)).toMatchObject({
-      status: "ok",
-      playerClass: "GT3",
-    });
-
-    // Mixed classes, but the player's car model ("Test GT3") is only GT3.
-    const mixed = new StrategyEngine();
-    mixed.accept(rivalInfo({ carClass: undefined }));
-    expect(lastRivals(mixed, 4)).toMatchObject({
-      status: "ok",
-      playerClass: "GT3",
-    });
-  });
-
-  it("says player_class_unknown for a player alone in their class", () => {
-    // Parker's case: the player (car 2) is the only GT3 and every other
-    // driver is GT4. `drivers` holds only the other cars, so "the class
-    // they all share" is GT4, which is wrong. With no other driver in the
-    // player's car model, the class is unknown.
-    const gt4 = (carIdx: number, carNumber: string) => ({
+  it("says player_class_unknown whenever session info has no player class", () => {
+    const gt4 = (carIdx: number, carNumber: string, carClass = "GT4") => ({
       carIdx,
       carNumber,
-      carClass: "GT4",
+      carClass,
       carScreenName: "Test GT4",
       consent: false as const,
       displayName: null,
     });
-    const alone = new StrategyEngine();
-    alone.accept(
-      rivalInfo({ carClass: undefined }, [
-        gt4(0, "12"),
-        gt4(1, "3"),
-        gt4(3, "40"),
-      ]),
-    );
-    expect(lastRivals(alone, 4)).toEqual({
+    const unknown = {
       status: "insufficient_data",
       reason: "player_class_unknown",
-    });
+    };
+    const cases: [string, SessionInfoMessage][] = [
+      // Every other driver shares the player's car model and class.
+      [
+        "all other drivers share one class",
+        rivalInfo(
+          { carIdx: 0, carClass: undefined },
+          canonical.sessionInfo.payload.drivers,
+        ),
+      ],
+      // Parker's case: the player (car 2) is the only GT3 and every other
+      // driver is GT4. `drivers` holds only the other cars.
+      [
+        "the player is alone in their class",
+        rivalInfo({ carClass: undefined }, [
+          gt4(0, "12"),
+          gt4(1, "3"),
+          gt4(3, "40"),
+        ]),
+      ],
+      // MCP's case: the player is the only GT4 Amateur, and every other car
+      // of the same model is GT4 Pro.
+      [
+        "same car model, other class only",
+        rivalInfo({ carClass: undefined, carScreenName: "Test GT4" }, [
+          gt4(0, "12", "GT4 Pro"),
+          gt4(1, "3", "GT4 Pro"),
+        ]),
+      ],
+    ];
+    for (const [name, info] of cases) {
+      const engine = new StrategyEngine();
+      engine.accept(info);
+      expect(lastRivals(engine, 4), name).toEqual(unknown);
+    }
 
-    // The same car model in two classes: no single answer either.
-    const split = new StrategyEngine();
-    split.accept(
-      rivalInfo({ carClass: undefined, carScreenName: "Test GT4" }, [
-        gt4(0, "12"),
-        { ...gt4(1, "3"), carClass: "GT4 Pro" },
+    // With the class sent, it is used as is.
+    const sent = new StrategyEngine();
+    sent.accept(
+      rivalInfo({ carClass: "GT4 Amateur", carScreenName: "Test GT4" }, [
+        gt4(0, "12", "GT4 Pro"),
+        gt4(1, "3", "GT4 Amateur"),
       ]),
     );
-    expect(lastRivals(split, 4)).toEqual({
-      status: "insufficient_data",
-      reason: "player_class_unknown",
+    expect(lastRivals(sent, 4)).toMatchObject({
+      status: "ok",
+      playerClass: "GT4 Amateur",
     });
   });
 

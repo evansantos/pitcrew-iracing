@@ -110,28 +110,14 @@ interface RivalInfo {
 }
 
 /**
- * The player's class: `player.carClass` when the relay sends it. Otherwise
- * it is read from the other drivers in the same car model: `drivers` holds
- * the other cars, not the player's, so a class every other driver shares
- * says nothing about a player who is alone in theirs. When drivers in the
- * player's car model (`carScreenName`) all share one class, that is the
- * player's class. Null when no other driver is in the player's car model,
- * or those drivers span more than one class: the block then says
- * `player_class_unknown` rather than guess.
+ * The player's class: `player.carClass` when the relay sends it, otherwise
+ * null, and the block says `player_class_unknown`. Nothing else in session
+ * info says it: `drivers` holds the other cars, not the player's, and the
+ * protocol does not tie a car model to one class, so a guess from other
+ * drivers can confidently pick the wrong class (Parker and MCP, #74).
  */
 export function playerClassFrom(info: SessionInfoPayload): string | null {
-  if (info.player.carClass !== undefined) {
-    return info.player.carClass;
-  }
-  const classes = new Set(
-    info.drivers
-      .filter((driver) => driver.carScreenName === info.player.carScreenName)
-      .map((driver) => driver.carClass),
-  );
-  if (classes.size !== 1) {
-    return null;
-  }
-  return [...classes][0] ?? null;
+  return info.player.carClass ?? null;
 }
 
 function rivalInfoFrom(info: SessionInfoPayload): RivalInfo {
