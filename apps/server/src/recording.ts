@@ -402,18 +402,21 @@ export class SessionRecorder {
   /** Last session.info accepted on each relay socket, for a lap-restart split. */
   private readonly lastSessionInfo = new Map<string, IngestedMessage>();
   /**
-   * session.info handlers still running. finish() waits for same-owner
-   * handlers that are not themselves inside finish, so a remap cannot reopen
-   * the buffer after the drain. Handlers already in finish are skipped:
-   * waiting for them deadlocks two key changes (EVA-95).
+   * session.info handlers still running. finish() waits for the current
+   * phase of same-owner handlers, not the handler's whole lifetime. A
+   * handler that later blocks on a split releases that wait, so a raw
+   * split and a pending replay cannot wait on each other (EVA-95).
    */
-  private readonly sessionInfoWork = new Map<
-    Promise<void>,
-    { ownerUserId: string; blockedOnFinish: boolean }
-  >();
+  private readonly sessionInfoWork = new Map<Promise<void>, SessionInfoState>();
   private readonly sessionInfoBySocket = new Map<string, Promise<void>>();
   /** One lap-restart split per recording, so a second socket joins the winner. */
   private readonly splits = new Map<string, Promise<string>>();
+  /**
+   * Sockets a split has taken off the old recording. A frame that arrives
+   * before the winner is mapped waits for that split instead of going into
+   * the pending buffer.
+   */
+  private readonly splitBySocket = new Map<string, string>();
 
   constructor(
     private readonly db: AppDatabase,
@@ -453,14 +456,15 @@ export class SessionRecorder {
     if (message.message.type === "session.info") {
       const key = socketKey(message);
       const work = this.onSessionInfo(message);
-      this.sessionInfoWork.set(work, {
-        ownerUserId: message.ownerUserId,
-        blockedOnFinish: false,
-      });
+      this.sessionInfoWork.set(work, newSessionInfoState(message.ownerUserId));
       this.sessionInfoBySocket.set(key, work);
       try {
         await work;
       } finally {
+        const state = this.sessionInfoWork.get(work);
+        if (state !== undefined) {
+          releaseSessionInfoPhase(state);
+        }
         this.sessionInfoWork.delete(work);
         if (this.sessionInfoBySocket.get(key) === work) {
           this.sessionInfoBySocket.delete(key);
@@ -472,6 +476,12 @@ export class SessionRecorder {
       return;
     }
     let recordingId = this.socketRecording.get(socketKey(message));
+    if (recordingId === undefined) {
+      recordingId = await this.recordingAfterSplit(message);
+    }
+    if (recordingId === undefined) {
+      recordingId = this.socketRecording.get(socketKey(message));
+    }
     if (recordingId === undefined) {
       const pendingKey = `pending:${socketKey(message)}`;
       const buffer = this.buffers.get(pendingKey) ?? emptyBuffer();
@@ -885,13 +895,13 @@ export class SessionRecorder {
         ? undefined
         : this.sessionInfoWork.get(exceptWork);
     if (state !== undefined) {
-      state.blockedOnFinish = true;
+      blockSessionInfo(state);
     }
     try {
       await this.finishNow(ownerUserId, sessionId, exceptWork);
     } finally {
       if (state !== undefined) {
-        state.blockedOnFinish = false;
+        unblockSessionInfo(state);
       }
     }
   }
@@ -951,7 +961,8 @@ export class SessionRecorder {
       if (
         work !== exceptWork &&
         state.ownerUserId === ownerUserId &&
-        !state.blockedOnFinish
+        !state.blockedOnFinish &&
+        !state.phaseSettled
       ) {
         return true;
       }
@@ -963,17 +974,45 @@ export class SessionRecorder {
     ownerUserId: string,
     exceptWork?: Promise<void>,
   ): Promise<void> {
-    const pending: Promise<void>[] = [];
-    for (const [work, state] of this.sessionInfoWork) {
-      if (
-        work !== exceptWork &&
-        state.ownerUserId === ownerUserId &&
-        !state.blockedOnFinish
-      ) {
-        pending.push(work);
+    for (;;) {
+      const pending: Promise<void>[] = [];
+      for (const [work, state] of this.sessionInfoWork) {
+        if (
+          work !== exceptWork &&
+          state.ownerUserId === ownerUserId &&
+          !state.blockedOnFinish &&
+          !state.phaseSettled
+        ) {
+          pending.push(state.phase);
+        }
       }
+      if (pending.length === 0) {
+        return;
+      }
+      await Promise.race(pending.map((phase) => phase.catch(() => undefined)));
     }
-    await Promise.all(pending.map((work) => work.catch(() => undefined)));
+  }
+
+  /**
+   * A frame for a socket the split unmapped waits for the winner. A socket
+   * that released during the split stays unmapped.
+   */
+  private async recordingAfterSplit(
+    message: IngestedMessage,
+  ): Promise<string | undefined> {
+    const socket = socketKey(message);
+    const previousId = this.splitBySocket.get(socket);
+    if (previousId === undefined) {
+      return undefined;
+    }
+    const inflight = this.splits.get(previousId);
+    if (inflight !== undefined) {
+      await inflight.catch(() => undefined);
+    }
+    if (!this.lastSessionInfo.has(socket)) {
+      return undefined;
+    }
+    return this.socketRecording.get(socket);
   }
 
   /**
@@ -991,7 +1030,7 @@ export class SessionRecorder {
       const state =
         work === undefined ? undefined : this.sessionInfoWork.get(work);
       if (state !== undefined) {
-        state.blockedOnFinish = true;
+        blockSessionInfo(state);
       }
       try {
         const winner = await inflight;
@@ -999,7 +1038,7 @@ export class SessionRecorder {
         return this.socketRecording.get(socketKey(message)) ?? winner;
       } finally {
         if (state !== undefined) {
-          state.blockedOnFinish = false;
+          unblockSessionInfo(state);
         }
       }
     }
@@ -1011,6 +1050,11 @@ export class SessionRecorder {
       if (this.splits.get(previousId) === run) {
         this.splits.delete(previousId);
       }
+      for (const [socket, recordingId] of this.splitBySocket) {
+        if (recordingId === previousId) {
+          this.splitBySocket.delete(socket);
+        }
+      }
     }
   }
 
@@ -1021,6 +1065,9 @@ export class SessionRecorder {
     const mapped = [...this.socketRecording.entries()]
       .filter(([, recordingId]) => recordingId === previousId)
       .map(([key]) => key);
+    for (const socket of mapped) {
+      this.splitBySocket.set(socket, previousId);
+    }
     const infoMessage = this.lastSessionInfo.get(socketKey(message));
     if (
       infoMessage === undefined ||
@@ -1616,6 +1663,50 @@ export async function applyRetention(
 export interface RawLap {
   Lap?: number;
   LapLastLapTime?: number;
+}
+
+interface SessionInfoState {
+  ownerUserId: string;
+  blockedOnFinish: boolean;
+  phaseSettled: boolean;
+  phase: Promise<void>;
+  releasePhase: () => void;
+}
+
+function newSessionInfoState(ownerUserId: string): SessionInfoState {
+  let releasePhase = () => {};
+  const phase = new Promise<void>((resolve) => {
+    releasePhase = resolve;
+  });
+  return {
+    ownerUserId,
+    blockedOnFinish: false,
+    phaseSettled: false,
+    phase,
+    releasePhase,
+  };
+}
+
+function releaseSessionInfoPhase(state: SessionInfoState): void {
+  if (!state.phaseSettled) {
+    state.phaseSettled = true;
+    state.releasePhase();
+  }
+}
+
+function blockSessionInfo(state: SessionInfoState): void {
+  state.blockedOnFinish = true;
+  releaseSessionInfoPhase(state);
+}
+
+function unblockSessionInfo(state: SessionInfoState): void {
+  state.blockedOnFinish = false;
+  let releasePhase = () => {};
+  state.phase = new Promise<void>((resolve) => {
+    releasePhase = resolve;
+  });
+  state.releasePhase = releasePhase;
+  state.phaseSettled = false;
 }
 
 interface ChunkBuffer {
