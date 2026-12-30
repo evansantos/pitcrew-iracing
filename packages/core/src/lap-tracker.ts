@@ -1106,33 +1106,22 @@ export function stepTracker(
     // SessionState below racing still counts: if every formation frame is
     // invalid (LapDistPct -1), sawNonRacing would otherwise stay false and
     // the pace-lap LastLapTime would be used after green.
-    const frameSession = frame.SessionNum ?? state.sessionNum;
-    const newSession =
-      state.started &&
-      frame.SessionNum !== undefined &&
-      frame.SessionNum !== state.sessionNum;
-    // Invalid frames do not move sessionNum, so every later invalid frame
-    // in the new session still looks new. Keep an observation already
-    // recorded for this frame's SessionNum. A racing join still drops an
-    // old-session observation.
-    const keepForThisSession =
-      state.sawNonRacing && state.sawNonRacingSessionNum === frameSession;
-    let sawNonRacing = keepForThisSession
-      ? true
-      : newSession
-        ? false
-        : state.sawNonRacing;
-    let sawNonRacingSessionNum = keepForThisSession
-      ? state.sawNonRacingSessionNum
-      : newSession
-        ? null
-        : state.sawNonRacingSessionNum;
+    // Invalid frames do not move sessionNum. Keep any formation observation
+    // until the next valid frame of a new session, which keeps it only when
+    // it belongs to that SessionNum.
+    // SessionNum is optional on TrackerFrame. When it is missing, tag a
+    // formation observation with the session already recorded so it cannot
+    // move onto the last valid frame's session. If nothing is pending, use
+    // the last valid session, or null before the first valid frame.
+    let sawNonRacing = state.sawNonRacing;
+    let sawNonRacingSessionNum = state.sawNonRacingSessionNum;
     if (
       frame.SessionState !== undefined &&
       frame.SessionState < SESSION_STATE.RACING
     ) {
       sawNonRacing = true;
-      sawNonRacingSessionNum = frameSession;
+      sawNonRacingSessionNum =
+        frame.SessionNum ?? state.sawNonRacingSessionNum ?? state.sessionNum;
     }
     return {
       state: {
