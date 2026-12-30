@@ -150,6 +150,11 @@ function recordingEpochSize(recorder: SessionRecorder): number {
     .recordingEpoch.size;
 }
 
+function recordingEpochHoldSize(recorder: SessionRecorder): number {
+  return (recorder as unknown as { recordingEpochHolds: Map<string, number> })
+    .recordingEpochHolds.size;
+}
+
 function ingested(
   ownerUserId: string,
   deviceId: string,
@@ -2326,6 +2331,49 @@ describe("session recordings", () => {
     expect(rows.filter((row) => row.endedAt !== null)).toHaveLength(finished);
     expect(rows.filter((row) => row.endedAt === null)).toHaveLength(1);
     expect(recordingEpochSize(recorder)).toBe(0);
+  });
+
+  it("does not keep recordingEpoch entries after repeated lap-restart splits", async () => {
+    const { owner, device, session } = await recordingFor(
+      "clerk_epoch_prune_split",
+    );
+    const store = new MemoryObjectStore();
+    const recorder = new SessionRecorder(database.db, store, silentLog);
+    const restarts = 6;
+    let seq = 0;
+    const driveStint = async () => {
+      for (const lap of [1, 2, 3, 4, 5]) {
+        seq += 1;
+        recorder.accept(
+          ingested(
+            owner.id,
+            device.id,
+            rawFrame(session.id, seq, lap, 90 + lap),
+          ),
+        );
+      }
+      await recorder.settled();
+      seq += 1;
+      recorder.accept(
+        ingested(owner.id, device.id, infoMessage(session.id, seq, 1)),
+      );
+      await recorder.settled();
+    };
+    recorder.accept(
+      ingested(owner.id, device.id, infoMessage(session.id, seq, 1)),
+    );
+    await recorder.settled();
+    await driveStint();
+    for (let restart = 0; restart < restarts; restart += 1) {
+      await driveStint();
+    }
+    await recorder.flushAll();
+
+    const rows = await listSessionsForOwner(database.db, owner.id);
+    expect(rows.filter((row) => row.endedAt !== null)).toHaveLength(restarts);
+    expect(rows.filter((row) => row.endedAt === null)).toHaveLength(1);
+    expect(recordingEpochSize(recorder)).toBe(0);
+    expect(recordingEpochHoldSize(recorder)).toBe(0);
   });
 
   it("keeps ingest going when object storage fails", async () => {

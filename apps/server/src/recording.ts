@@ -1490,6 +1490,10 @@ export class SessionRecorder {
           this.splitBySocket.delete(socket);
         }
       }
+      // finish() ran while this split marker was still set, so its prune
+      // skipped the ended recording. Drop the epoch now that the split is
+      // gone, unless a lookup still holds the snapshot (EVA-122).
+      this.pruneRecordingEpoch(previousId);
     }
   }
 
