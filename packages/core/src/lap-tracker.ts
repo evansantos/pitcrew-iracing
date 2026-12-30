@@ -57,7 +57,8 @@ export interface TrackerFrame {
   FuelLevel: number;
   /**
    * A change starts a new stint, breaks the lap in progress and clears all
-   * per-session state (see `stepTracker`).
+   * per-session state (see `stepTracker`). Missing keeps the last known
+   * session; it is not itself a change.
    */
   SessionNum?: number;
   /** irsdk_SessionState. Missing means only `SessionFlags` can show the flag. */
@@ -447,7 +448,7 @@ export interface LapTrackerState {
    * `SessionNum` that `sawNonRacing` belongs to. An invalid frame can
    * observe formation for a new session before the first valid frame of
    * that session arrives; the later session-change reset keeps the flag
-   * only when this matches the new `SessionNum`.
+   * unless this and the new `SessionNum` are both known and differ.
    */
   readonly sawNonRacingSessionNum: number | null;
   /** Null while no checkered flag shows. */
@@ -1125,13 +1126,23 @@ function updateCars(
 }
 
 /**
+ * True only when both session tags are present and name different sessions.
+ * A missing `SessionNum` is unknown, not a change: `null !== 2` must not
+ * drop a formation observation or start a new session.
+ */
+function sessionTagsDiffer(left: number | null, right: number | null): boolean {
+  return left !== null && right !== null && left !== right;
+}
+
+/**
  * One frame in, a new state and that frame's events out. Never mutates `state`.
  *
  * A `SessionNum` change (practice to qualifying to race) ends the stint and
  * clears everything measured in the old session: the fuel median, the refuel
  * low, the player's lap times, every car's clock, the checkered flag and the
- * retained checkered plan.
- * Options stay, and stint numbers keep counting up so events stay unique.
+ * retained checkered plan. A missing `SessionNum` keeps the last known
+ * session. Options stay, and stint numbers keep counting up so events stay
+ * unique.
  */
 export function stepTracker(
   state: LapTrackerState,
@@ -1149,10 +1160,11 @@ export function stepTracker(
     // invalid (LapDistPct -1), sawNonRacing would otherwise stay false and
     // the pace-lap LastLapTime would be used after green.
     // Invalid frames do not move sessionNum. Only the next valid frame of a
-    // new session resolves a pending formation observation, keeping it only
-    // when it belongs to that SessionNum. If the next valid frame returns to
-    // the previous session, an observation from intervening invalid frames
-    // can stay. That is conservative for fuel.
+    // new session resolves a pending formation observation, keeping it
+    // unless its tag and that frame's SessionNum are both known and differ.
+    // If the next valid frame returns to the previous session, an
+    // observation from intervening invalid frames can stay. That is
+    // conservative for fuel.
     // SessionNum is optional on TrackerFrame. When it is missing, tag a
     // formation observation with the session already recorded so it cannot
     // move onto the last valid frame's session. If nothing is pending, use
@@ -1187,7 +1199,10 @@ export function stepTracker(
   const time = frame.SessionTime;
   const dist = frame.LapDistPct;
   const fuel = frame.FuelLevel;
-  const sessionNum = frame.SessionNum ?? null;
+  // Keep the last known session when this frame omits SessionNum, matching
+  // rivals. Direct TrackerFrame callers can mix tagged and untagged frames.
+  const frameSessionNum = frame.SessionNum ?? null;
+  const sessionNum = frameSessionNum ?? state.sessionNum;
 
   let lap = state.lap;
   let wraps = state.wraps;
@@ -1202,12 +1217,23 @@ export function stepTracker(
   let cars = state.cars;
   let sawNonRacing = state.sawNonRacing;
   let sawNonRacingSessionNum = state.sawNonRacingSessionNum;
-  // Invalid frames never set `started`, so the first valid frame is not a
-  // session_change even when SessionNum moved. Drop a formation observation
-  // that belongs to another session.
-  if (!state.started && sawNonRacing && sawNonRacingSessionNum !== sessionNum) {
+  // Drop a formation observation only when its tag and this frame's
+  // SessionNum are both known and differ. Compare against the frame, not
+  // the preserved session: an omitted SessionNum is not session 1 just
+  // because the last valid frame was. Invalid frames never set `started`,
+  // so this also covers the first valid frame when SessionNum moved.
+  if (
+    sawNonRacing &&
+    sessionTagsDiffer(sawNonRacingSessionNum, frameSessionNum)
+  ) {
     sawNonRacing = false;
     sawNonRacingSessionNum = null;
+  } else if (
+    sawNonRacing &&
+    sawNonRacingSessionNum === null &&
+    frameSessionNum !== null
+  ) {
+    sawNonRacingSessionNum = frameSessionNum;
   }
   let checkered = state.checkered;
   let lastCheckered = state.lastCheckered;
@@ -1251,7 +1277,10 @@ export function stepTracker(
   // 1. Break, restart or carry on along the lap.
   const last = state.last;
   let breakReason: LapExclusionReason | null = null;
-  if (state.started && sessionNum !== state.sessionNum) {
+  const previousSessionNum =
+    state.sessionNum ??
+    (state.sawNonRacing ? state.sawNonRacingSessionNum : null);
+  if (state.started && sessionTagsDiffer(sessionNum, previousSessionNum)) {
     breakReason = "session_change";
   } else if (last !== null) {
     const dt = time - last.timeS;
@@ -1283,9 +1312,13 @@ export function stepTracker(
       cars = [];
       // Keep a formation observation already recorded for this SessionNum
       // on invalid frames. An observation from the old session is dropped.
+      // A null tag is kept: it is not a different session.
       sawNonRacing =
-        state.sawNonRacing && state.sawNonRacingSessionNum === sessionNum;
-      sawNonRacingSessionNum = sawNonRacing ? sessionNum : null;
+        state.sawNonRacing &&
+        !sessionTagsDiffer(state.sawNonRacingSessionNum, sessionNum);
+      sawNonRacingSessionNum = sawNonRacing
+        ? (sessionNum ?? state.sawNonRacingSessionNum)
+        : null;
       checkered = null;
       lastCheckered = null;
       tireWear = null;
@@ -1409,7 +1442,7 @@ export function stepTracker(
   ) {
     lap = withReason(lap, "not_racing");
     sawNonRacing = true;
-    sawNonRacingSessionNum = sessionNum;
+    sawNonRacingSessionNum = sessionNum ?? sawNonRacingSessionNum;
   }
   if (frame.PlayerTrackSurface === TRACK_SURFACE.OFF_TRACK) {
     lap = withReason(lap, "off_track");
