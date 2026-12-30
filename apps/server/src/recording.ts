@@ -412,6 +412,12 @@ export class SessionRecorder {
   /** One lap-restart split per recording, so a second socket joins the winner. */
   private readonly splits = new Map<string, Promise<string>>();
   /**
+   * Recordings a finish is ending. A session.info that would map onto one
+   * waits until `endedAt` is set, instead of joining a recording the finish
+   * then unmaps (EVA-118).
+   */
+  private readonly finishing = new Map<string, Promise<void>>();
+  /**
    * Sockets a split has taken off the old recording. A frame that arrives
    * before the winner is mapped waits for that split instead of going into
    * the pending buffer.
@@ -536,6 +542,10 @@ export class SessionRecorder {
     // The map happened inside the helper. A split can still start before this
     // continuation runs, so follow the socket instead of the returned id.
     recordingId = await this.recordingForSocket(message, recordingId);
+    // Finish after the switch, and only when no socket still maps to the
+    // old recording. Two sockets that both leave on a key change each see
+    // the other still mapped if this runs before the switch (EVA-118).
+    await this.finishDepartedOnKeyChange(message, key, previous);
     if (previous !== undefined && previous !== recordingId) {
       // This socket moved on. Its old recording's buffer goes with the last
       // socket that used it. A failed drain is logged and retried so this
@@ -589,13 +599,8 @@ export class SessionRecorder {
     // The first await lets handle() register this session.info work before
     // any finish() looks it up. Reading the map before that await deadlocks:
     // finish() would wait for this handler's own phase (EVA-95 / EVA-118).
-    let current = await getSessionForOwner(
-      this.db,
-      message.ownerUserId,
-      message.sessionId,
-    );
-    await this.finishRecordingsOnKeyChange(message, key);
-    current = await getSessionForOwner(
+    await Promise.resolve();
+    const current = await getSessionForOwner(
       this.db,
       message.ownerUserId,
       message.sessionId,
@@ -630,6 +635,7 @@ export class SessionRecorder {
 
     if (
       current !== null &&
+      current.endedAt === null &&
       (current.iracingSessionKey === null || current.iracingSessionKey === key)
     ) {
       if (current.iracingSessionKey === null) {
@@ -686,83 +692,74 @@ export class SessionRecorder {
   }
 
   /**
-   * A key change ends the recording this socket is writing to, and any
-   * leftover open recording for the connection. The connection's original
-   * session is not always that recording: a second key change, a reconnect
+   * After this socket has switched, a key change ends the recording it left
+   * and any leftover open recording for the connection, when no socket still
+   * maps to that row. The connection's original session is not always the
+   * recording the socket was writing to: a second key change, a reconnect
    * that reused an open recording, and a Lap-restart split all leave the
-   * socket on a later row (EVA-118). Unkeyed placeholders stay on the
-   * reuse path below. A split in flight is waited out first, and the
-   * mapping is read again after every lookup, so this does not finish a
-   * recording a split is already ending. A recording another socket is
-   * still writing to stays open; this socket only drains it when it moves.
+   * socket on a later row (EVA-118). The check runs after the switch so two
+   * sockets that both leave a shared recording end it once the last one
+   * departs, and leave it open while either still maps to it. A disconnect
+   * only drains; `release` does not end the recording. A split already
+   * ending the row is waited out instead of finished again.
    */
-  private async finishRecordingsOnKeyChange(
+  private async finishDepartedOnKeyChange(
     message: IngestedMessage,
     key: string,
+    previous: string | undefined,
+  ): Promise<void> {
+    const ids: string[] = [];
+    if (previous !== undefined) {
+      ids.push(previous);
+    }
+    if (message.sessionId !== previous) {
+      ids.push(message.sessionId);
+    }
+    for (const id of ids) {
+      await this.finishIfDeparted(message, key, id);
+    }
+  }
+
+  private async finishIfDeparted(
+    message: IngestedMessage,
+    key: string,
+    recordingId: string,
   ): Promise<void> {
     const socket = socketKey(message);
     for (;;) {
-      await this.waitForSocketSplit(message);
-      const activeId =
-        this.socketRecording.get(socket) ?? this.splitBySocket.get(socket);
-      if (activeId !== undefined && this.splits.has(activeId)) {
+      const split = this.splits.get(recordingId);
+      if (split !== undefined) {
+        await this.waitForSplit(message, split);
         continue;
       }
-      const current = await getSessionForOwner(
+      const ending = this.finishing.get(recordingId);
+      if (ending !== undefined) {
+        await this.waitForFinish(message, ending);
+        continue;
+      }
+      const row = await getSessionForOwner(
         this.db,
         message.ownerUserId,
-        message.sessionId,
+        recordingId,
       );
-      const active =
-        activeId === undefined || activeId === message.sessionId
-          ? current
-          : await getSessionForOwner(this.db, message.ownerUserId, activeId);
-      if (activeId !== undefined && this.splits.has(activeId)) {
+      if (this.splits.has(recordingId) || this.finishing.has(recordingId)) {
         continue;
       }
-      const mappedId =
-        this.socketRecording.get(socket) ?? this.splitBySocket.get(socket);
-      if (mappedId !== activeId) {
-        continue;
-      }
-
-      const ids: string[] = [];
-      if (
-        active !== null &&
-        this.isOpenKeyChange(active, key) &&
-        !this.hasOtherSocket(active.id, socket)
-      ) {
-        ids.push(active.id);
-      }
-      if (
-        current !== null &&
-        current.id !== active?.id &&
-        this.isOpenKeyChange(current, key) &&
-        !this.hasOtherSocket(current.id, socket)
-      ) {
-        ids.push(current.id);
-      }
-      if (ids.length === 0) {
+      if (row === null || !this.isOpenKeyChange(row, key)) {
         return;
       }
-      let raced = false;
-      for (const id of ids) {
-        if (this.splits.has(id)) {
-          raced = true;
-          break;
-        }
-        if (this.hasOtherSocket(id, socket)) {
-          continue;
-        }
-        await this.finish(
-          message.ownerUserId,
-          id,
-          this.sessionInfoBySocket.get(socket),
-        );
-      }
-      if (!raced) {
+      // No await between this check and finish(), which claims the recording
+      // before it yields. A socket that maps in between would otherwise be
+      // ended and unmapped under it.
+      if (this.hasSocket(recordingId)) {
         return;
       }
+      await this.finish(
+        message.ownerUserId,
+        recordingId,
+        this.sessionInfoBySocket.get(socket),
+      );
+      return;
     }
   }
 
@@ -780,31 +777,11 @@ export class SessionRecorder {
     );
   }
 
-  /** Waits out a lap-restart split that still owns this socket. */
-  private async waitForSocketSplit(message: IngestedMessage): Promise<void> {
-    const socket = socketKey(message);
-    for (;;) {
-      const mapped = this.socketRecording.get(socket);
-      const splitFrom = this.splitBySocket.get(socket);
-      const watch = mapped ?? splitFrom;
-      if (watch === undefined) {
-        return;
-      }
-      const inflight =
-        this.splits.get(watch) ??
-        (splitFrom === undefined ? undefined : this.splits.get(splitFrom));
-      if (inflight === undefined) {
-        return;
-      }
-      await this.waitForSplit(message, inflight);
-    }
-  }
-
   /**
    * A session.info that looked up a recording while that recording is
-   * splitting waits for the winner instead of mapping to the ended id.
-   * Mapping first reopens the old buffer, and the split can then finish
-   * while this socket still holds it (EVA-95).
+   * splitting or finishing waits instead of mapping to the ended id.
+   * Mapping first reopens the old buffer, and the split or finish can then
+   * unmap this socket while it still holds the recording (EVA-95, EVA-118).
    */
   private async recordingAfterPendingSplit(
     message: IngestedMessage,
@@ -813,6 +790,11 @@ export class SessionRecorder {
   ): Promise<string> {
     let currentId = recordingId;
     for (;;) {
+      const ending = this.finishing.get(currentId);
+      if (ending !== undefined) {
+        await this.waitForFinish(message, ending);
+        continue;
+      }
       const inflight = this.splits.get(currentId);
       if (inflight !== undefined) {
         currentId = await this.waitForSplit(message, inflight);
@@ -823,8 +805,8 @@ export class SessionRecorder {
         message.ownerUserId,
         currentId,
       );
-      // The lookup above can overlap a split that ends this recording.
-      if (this.splits.has(currentId)) {
+      // The lookup above can overlap a split or a finish that ends this recording.
+      if (this.splits.has(currentId) || this.finishing.has(currentId)) {
         continue;
       }
       if (current !== null && current.endedAt === null) {
@@ -840,14 +822,14 @@ export class SessionRecorder {
         message.ownerUserId,
         key,
       );
-      if (this.splits.has(currentId)) {
+      if (this.splits.has(currentId) || this.finishing.has(currentId)) {
         continue;
       }
       if (open !== null) {
         currentId = open.id;
         continue;
       }
-      if (this.splits.has(currentId)) {
+      if (this.splits.has(currentId) || this.finishing.has(currentId)) {
         continue;
       }
       // Ended, and no open recording has the key. Do not map the ended id.
@@ -856,14 +838,14 @@ export class SessionRecorder {
   }
 
   /**
-   * Maps this socket only when no split is ending the recording. The split
-   * check and the map share one continuation, with no await between them.
+   * Maps this socket only when no split or finish is ending the recording.
+   * The check and the map share one continuation, with no await between them.
    */
   private mapOpenSocket(
     message: IngestedMessage,
     recordingId: string,
   ): boolean {
-    if (this.splits.has(recordingId)) {
+    if (this.splits.has(recordingId) || this.finishing.has(recordingId)) {
       return false;
     }
     const socket = socketKey(message);
@@ -914,6 +896,30 @@ export class SessionRecorder {
     }
     try {
       return await inflight;
+    } finally {
+      if (state !== undefined) {
+        unblockSessionInfo(state);
+      }
+    }
+  }
+
+  /**
+   * Releases this handler's phase, then waits for an in-flight finish.
+   * finish() waits for other session.info handlers, so a waiter that stayed
+   * in its phase would deadlock (EVA-118).
+   */
+  private async waitForFinish(
+    message: IngestedMessage,
+    inflight: Promise<void>,
+  ): Promise<void> {
+    const work = this.sessionInfoBySocket.get(socketKey(message));
+    const state =
+      work === undefined ? undefined : this.sessionInfoWork.get(work);
+    if (state !== undefined) {
+      blockSessionInfo(state);
+    }
+    try {
+      await inflight;
     } finally {
       if (state !== undefined) {
         unblockSessionInfo(state);
@@ -1126,7 +1132,7 @@ export class SessionRecorder {
 
   /**
    * Ends a recording and writes its open chunk. Tests call this. Production
-   * ends a recording from `recordingSession` through `finish()`.
+   * ends a recording from a key change or a split through `finish()`.
    */
   async closeOpen(ownerUserId: string, sessionId: string): Promise<void> {
     await this.finish(ownerUserId, sessionId);
@@ -1182,6 +1188,31 @@ export class SessionRecorder {
     sessionId: string,
     exceptWork?: Promise<void>,
   ): Promise<void> {
+    const existing = this.finishing.get(sessionId);
+    if (existing !== undefined) {
+      const waiting =
+        exceptWork === undefined
+          ? undefined
+          : this.sessionInfoWork.get(exceptWork);
+      if (waiting !== undefined) {
+        blockSessionInfo(waiting);
+      }
+      try {
+        await existing;
+      } finally {
+        if (waiting !== undefined) {
+          unblockSessionInfo(waiting);
+        }
+      }
+      return;
+    }
+    let release = () => {};
+    const run = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    // Claim before the first await so a concurrent session.info cannot map
+    // onto this recording while the flush is still running (EVA-118).
+    this.finishing.set(sessionId, run);
     const state =
       exceptWork === undefined
         ? undefined
@@ -1190,11 +1221,22 @@ export class SessionRecorder {
       blockSessionInfo(state);
     }
     try {
-      await this.finishNow(ownerUserId, sessionId, exceptWork);
+      await this.finishNow(ownerUserId, sessionId, exceptWork, () => {
+        // endedAt is set and the sockets are unmapped. A waiting session.info
+        // can open a new recording while this finish still drains (EVA-118).
+        if (this.finishing.get(sessionId) === run) {
+          this.finishing.delete(sessionId);
+        }
+        release();
+      });
     } finally {
       if (state !== undefined) {
         unblockSessionInfo(state);
       }
+      if (this.finishing.get(sessionId) === run) {
+        this.finishing.delete(sessionId);
+      }
+      release();
     }
   }
 
@@ -1202,6 +1244,7 @@ export class SessionRecorder {
     ownerUserId: string,
     sessionId: string,
     exceptWork?: Promise<void>,
+    onEnded?: () => void,
   ): Promise<void> {
     // An append waiting on an open goes first, so its line is in the flush.
     await this.waitForOpen(sessionId);
@@ -1215,6 +1258,7 @@ export class SessionRecorder {
         this.socketRecording.delete(key);
       }
     }
+    onEnded?.();
     await this.drain(ownerUserId, sessionId, () => this.hasSocket(sessionId));
     // A session.info that started during the drain can reopen the buffer
     // after it. Wait for that work and for the open, then drain again if
@@ -1510,16 +1554,6 @@ export class SessionRecorder {
   private hasSocket(recordingId: string): boolean {
     for (const mapped of this.socketRecording.values()) {
       if (mapped === recordingId) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  /** True when a socket other than `socket` still maps to the recording. */
-  private hasOtherSocket(recordingId: string, socket: string): boolean {
-    for (const [key, mapped] of this.socketRecording) {
-      if (key !== socket && mapped === recordingId) {
         return true;
       }
     }
