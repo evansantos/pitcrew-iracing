@@ -1287,6 +1287,256 @@ describe("session recordings", () => {
     );
   });
 
+  it("finishes the active recording on a second session.info key change", async () => {
+    const owner = await createUser(database.db, "clerk_second_key");
+    const device = await createRelayDevice(database.db, owner.id, "rig");
+    const session = await createSession(database.db, {
+      ownerUserId: owner.id,
+      relayDeviceId: device.id,
+      trackName: "unknown",
+      carName: "unknown",
+      sessionType: "unknown",
+      startedAt: new Date("2026-06-01T12:00:00.000Z"),
+      recordingObjectKey: null,
+    });
+    const store = new MemoryObjectStore();
+    const recorder = new SessionRecorder(database.db, store, silentLog);
+    const spa = infoMessage(session.id, 0, 1);
+    const monza = infoMessage(session.id, 2, 2);
+    const third = infoMessage(session.id, 4, 3);
+    await recorder.accept(ingested(owner.id, device.id, spa));
+    await recorder.accept(
+      ingested(owner.id, device.id, rawFrame(session.id, 1, 1, 91)),
+    );
+    await recorder.accept(ingested(owner.id, device.id, monza));
+    await recorder.accept(
+      ingested(owner.id, device.id, rawFrame(session.id, 3, 1, 92)),
+    );
+    await recorder.accept(ingested(owner.id, device.id, third));
+    await recorder.accept(
+      ingested(owner.id, device.id, rawFrame(session.id, 5, 1, 93)),
+    );
+    await recorder.settled();
+    await recorder.flushAll();
+
+    const rows = await listSessionsForOwner(database.db, owner.id);
+    const open = rows.filter((row) => row.endedAt === null);
+    expect(open).toHaveLength(1);
+    expect(open[0]?.iracingSessionKey).toBe(
+      iracingSessionKey(sessionPayload(third)),
+    );
+    const spaRow = rows.find(
+      (row) => row.iracingSessionKey === iracingSessionKey(sessionPayload(spa)),
+    );
+    const monzaRow = rows.find(
+      (row) =>
+        row.iracingSessionKey === iracingSessionKey(sessionPayload(monza)),
+    );
+    expect(spaRow?.endedAt).not.toBeNull();
+    expect(monzaRow?.endedAt).not.toBeNull();
+    expect(spaRow?.id).not.toBe(monzaRow?.id);
+    expect(open[0]?.id).not.toBe(spaRow?.id);
+    expect(open[0]?.id).not.toBe(monzaRow?.id);
+
+    const spaLines = await readRecordingLines(
+      store,
+      recordingPrefix(owner.id, spaRow?.id ?? ""),
+    );
+    const monzaLines = await readRecordingLines(
+      store,
+      recordingPrefix(owner.id, monzaRow?.id ?? ""),
+    );
+    const thirdLines = await readRecordingLines(
+      store,
+      recordingPrefix(owner.id, open[0]?.id ?? ""),
+    );
+    expect(spaLines.some((line) => line.includes('"LapLastLapTime":91'))).toBe(
+      true,
+    );
+    expect(spaLines.some((line) => line.includes('"LapLastLapTime":92'))).toBe(
+      false,
+    );
+    expect(
+      monzaLines.some((line) => line.includes('"LapLastLapTime":92')),
+    ).toBe(true);
+    expect(
+      monzaLines.some((line) => line.includes('"LapLastLapTime":93')),
+    ).toBe(false);
+    expect(
+      thirdLines.some((line) => line.includes('"LapLastLapTime":93')),
+    ).toBe(true);
+    expect(
+      thirdLines.some((line) => line.includes('"LapLastLapTime":92')),
+    ).toBe(false);
+  });
+
+  it("finishes the reused recording when a reconnect then sees a new key", async () => {
+    const owner = await createUser(database.db, "clerk_reconnect_key");
+    const device = await createRelayDevice(database.db, owner.id, "rig");
+    const first = await createSession(database.db, {
+      ownerUserId: owner.id,
+      relayDeviceId: device.id,
+      trackName: "unknown",
+      carName: "unknown",
+      sessionType: "unknown",
+      startedAt: new Date("2026-06-01T12:00:00.000Z"),
+      recordingObjectKey: null,
+    });
+    const store = new MemoryObjectStore();
+    const recorder = new SessionRecorder(database.db, store, silentLog);
+    const spa = infoMessage(first.id, 0, 1);
+    await recorder.accept(ingested(owner.id, device.id, spa));
+    await recorder.accept(
+      ingested(owner.id, device.id, rawFrame(first.id, 1, 1, 91)),
+    );
+    await recorder.settled();
+    recorder.release(owner.id, first.id);
+    await recorder.settled();
+
+    const reconnect = await createSession(database.db, {
+      ownerUserId: owner.id,
+      relayDeviceId: device.id,
+      trackName: "unknown",
+      carName: "unknown",
+      sessionType: "unknown",
+      startedAt: new Date("2026-06-01T13:00:00.000Z"),
+      recordingObjectKey: null,
+    });
+    const again = new SessionRecorder(database.db, store, silentLog);
+    await again.accept(
+      ingested(owner.id, device.id, infoMessage(reconnect.id, 0, 1)),
+    );
+    await again.accept(
+      ingested(owner.id, device.id, rawFrame(reconnect.id, 1, 2, 92)),
+    );
+    const monza = infoMessage(reconnect.id, 2, 2);
+    await again.accept(ingested(owner.id, device.id, monza));
+    await again.accept(
+      ingested(owner.id, device.id, rawFrame(reconnect.id, 3, 1, 93)),
+    );
+    await again.settled();
+    await again.flushAll();
+
+    const rows = await listSessionsForOwner(database.db, owner.id);
+    const open = rows.filter((row) => row.endedAt === null);
+    expect(open).toHaveLength(1);
+    expect(open[0]?.iracingSessionKey).toBe(
+      iracingSessionKey(sessionPayload(monza)),
+    );
+    expect(open[0]?.id).not.toBe(first.id);
+    expect(rows.find((row) => row.id === first.id)?.endedAt).not.toBeNull();
+    expect(rows.find((row) => row.id === reconnect.id)?.endedAt).not.toBeNull();
+
+    const spaLines = await readRecordingLines(
+      store,
+      recordingPrefix(owner.id, first.id),
+    );
+    const monzaLines = await readRecordingLines(
+      store,
+      recordingPrefix(owner.id, open[0]?.id ?? ""),
+    );
+    expect(spaLines.some((line) => line.includes('"LapLastLapTime":91'))).toBe(
+      true,
+    );
+    expect(spaLines.some((line) => line.includes('"LapLastLapTime":92'))).toBe(
+      true,
+    );
+    expect(spaLines.some((line) => line.includes('"LapLastLapTime":93'))).toBe(
+      false,
+    );
+    expect(
+      monzaLines.some((line) => line.includes('"LapLastLapTime":93')),
+    ).toBe(true);
+    expect(
+      monzaLines.some((line) => line.includes('"LapLastLapTime":92')),
+    ).toBe(false);
+  });
+
+  it("finishes the split recording when a later session.info changes key", async () => {
+    const owner = await createUser(database.db, "clerk_split_key");
+    const device = await createRelayDevice(database.db, owner.id, "rig");
+    const session = await createSession(database.db, {
+      ownerUserId: owner.id,
+      relayDeviceId: device.id,
+      trackName: "unknown",
+      carName: "unknown",
+      sessionType: "unknown",
+      startedAt: new Date("2026-06-01T12:00:00.000Z"),
+      recordingObjectKey: null,
+    });
+    const store = new MemoryObjectStore();
+    const recorder = new SessionRecorder(database.db, store, silentLog);
+    const spa = infoMessage(session.id, 0, 1);
+    await recorder.accept(ingested(owner.id, device.id, spa));
+    for (const [seq, lap, time] of [
+      [1, 1, -1],
+      [2, 2, 92],
+      [3, 3, 93],
+      [4, 4, 94],
+      [5, 5, 95],
+    ] as const) {
+      await recorder.accept(
+        ingested(owner.id, device.id, rawFrame(session.id, seq, lap, time)),
+      );
+    }
+    await recorder.accept(
+      ingested(owner.id, device.id, rawFrame(session.id, 6, 1, -1)),
+    );
+    await recorder.settled();
+    const afterSplit = await listSessionsForOwner(database.db, owner.id);
+    const splitOpen = afterSplit.filter(
+      (row) =>
+        row.iracingSessionKey === iracingSessionKey(sessionPayload(spa)) &&
+        row.endedAt === null,
+    );
+    expect(splitOpen).toHaveLength(1);
+    expect(splitOpen[0]?.id).not.toBe(session.id);
+
+    const monza = infoMessage(session.id, 7, 2);
+    await recorder.accept(ingested(owner.id, device.id, monza));
+    await recorder.accept(
+      ingested(owner.id, device.id, rawFrame(session.id, 8, 1, 81)),
+    );
+    await recorder.settled();
+    await recorder.flushAll();
+
+    const rows = await listSessionsForOwner(database.db, owner.id);
+    const open = rows.filter((row) => row.endedAt === null);
+    expect(open).toHaveLength(1);
+    expect(open[0]?.iracingSessionKey).toBe(
+      iracingSessionKey(sessionPayload(monza)),
+    );
+    expect(rows.find((row) => row.id === session.id)?.endedAt).not.toBeNull();
+    expect(
+      rows.find((row) => row.id === splitOpen[0]?.id)?.endedAt,
+    ).not.toBeNull();
+
+    const firstLines = await readRecordingLines(
+      store,
+      recordingPrefix(owner.id, session.id),
+    );
+    const splitLines = await readRecordingLines(
+      store,
+      recordingPrefix(owner.id, splitOpen[0]?.id ?? ""),
+    );
+    const monzaLines = await readRecordingLines(
+      store,
+      recordingPrefix(owner.id, open[0]?.id ?? ""),
+    );
+    expect(
+      firstLines.some((line) => line.includes('"LapLastLapTime":95')),
+    ).toBe(true);
+    expect(
+      splitLines.some((line) => line.includes('"LapLastLapTime":81')),
+    ).toBe(false);
+    expect(
+      monzaLines.some((line) => line.includes('"LapLastLapTime":81')),
+    ).toBe(true);
+    expect(
+      monzaLines.some((line) => line.includes('"LapLastLapTime":95')),
+    ).toBe(false);
+  });
+
   it("keeps ingest going when object storage fails", async () => {
     const owner = await createUser(database.db, "clerk_fail");
     const device = await createRelayDevice(database.db, owner.id, "rig");

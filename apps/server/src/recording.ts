@@ -586,22 +586,20 @@ export class SessionRecorder {
     info: SessionInfoPayload,
     key: string,
   ): Promise<string> {
-    const current = await getSessionForOwner(
+    // The first await lets handle() register this session.info work before
+    // any finish() looks it up. Reading the map before that await deadlocks:
+    // finish() would wait for this handler's own phase (EVA-95 / EVA-118).
+    let current = await getSessionForOwner(
       this.db,
       message.ownerUserId,
       message.sessionId,
     );
-    if (
-      current !== null &&
-      current.iracingSessionKey !== null &&
-      current.iracingSessionKey !== key
-    ) {
-      await this.finish(
-        message.ownerUserId,
-        current.id,
-        this.sessionInfoBySocket.get(socketKey(message)),
-      );
-    }
+    await this.finishRecordingsOnKeyChange(message, key);
+    current = await getSessionForOwner(
+      this.db,
+      message.ownerUserId,
+      message.sessionId,
+    );
 
     const existing = await findOwnedSessionByIracingKey(
       this.db,
@@ -684,6 +682,121 @@ export class SessionRecorder {
         recordingPrefix(message.ownerUserId, winner.id),
       );
       return winner.id;
+    }
+  }
+
+  /**
+   * A key change ends the recording this socket is writing to, and any
+   * leftover open recording for the connection. The connection's original
+   * session is not always that recording: a second key change, a reconnect
+   * that reused an open recording, and a Lap-restart split all leave the
+   * socket on a later row (EVA-118). Unkeyed placeholders stay on the
+   * reuse path below. A split in flight is waited out first, and the
+   * mapping is read again after every lookup, so this does not finish a
+   * recording a split is already ending. A recording another socket is
+   * still writing to stays open; this socket only drains it when it moves.
+   */
+  private async finishRecordingsOnKeyChange(
+    message: IngestedMessage,
+    key: string,
+  ): Promise<void> {
+    const socket = socketKey(message);
+    for (;;) {
+      await this.waitForSocketSplit(message);
+      const activeId =
+        this.socketRecording.get(socket) ?? this.splitBySocket.get(socket);
+      if (activeId !== undefined && this.splits.has(activeId)) {
+        continue;
+      }
+      const current = await getSessionForOwner(
+        this.db,
+        message.ownerUserId,
+        message.sessionId,
+      );
+      const active =
+        activeId === undefined || activeId === message.sessionId
+          ? current
+          : await getSessionForOwner(this.db, message.ownerUserId, activeId);
+      if (activeId !== undefined && this.splits.has(activeId)) {
+        continue;
+      }
+      const mappedId =
+        this.socketRecording.get(socket) ?? this.splitBySocket.get(socket);
+      if (mappedId !== activeId) {
+        continue;
+      }
+
+      const ids: string[] = [];
+      if (
+        active !== null &&
+        this.isOpenKeyChange(active, key) &&
+        !this.hasOtherSocket(active.id, socket)
+      ) {
+        ids.push(active.id);
+      }
+      if (
+        current !== null &&
+        current.id !== active?.id &&
+        this.isOpenKeyChange(current, key) &&
+        !this.hasOtherSocket(current.id, socket)
+      ) {
+        ids.push(current.id);
+      }
+      if (ids.length === 0) {
+        return;
+      }
+      let raced = false;
+      for (const id of ids) {
+        if (this.splits.has(id)) {
+          raced = true;
+          break;
+        }
+        if (this.hasOtherSocket(id, socket)) {
+          continue;
+        }
+        await this.finish(
+          message.ownerUserId,
+          id,
+          this.sessionInfoBySocket.get(socket),
+        );
+      }
+      if (!raced) {
+        return;
+      }
+    }
+  }
+
+  private isOpenKeyChange(
+    row: {
+      endedAt: Date | null;
+      iracingSessionKey: string | null;
+    },
+    key: string,
+  ): boolean {
+    return (
+      row.endedAt === null &&
+      row.iracingSessionKey !== null &&
+      row.iracingSessionKey !== key
+    );
+  }
+
+  /** Waits out a lap-restart split that still owns this socket. */
+  private async waitForSocketSplit(message: IngestedMessage): Promise<void> {
+    const socket = socketKey(message);
+    for (;;) {
+      const mapped = this.socketRecording.get(socket);
+      const splitFrom = this.splitBySocket.get(socket);
+      const watch = mapped ?? splitFrom;
+      if (watch === undefined) {
+        return;
+      }
+      const inflight =
+        this.splits.get(watch) ??
+        (splitFrom === undefined ? undefined : this.splits.get(splitFrom));
+      if (inflight === undefined) {
+        return;
+      }
+      await this.waitForSplit(message, inflight);
     }
   }
 
@@ -1397,6 +1510,16 @@ export class SessionRecorder {
   private hasSocket(recordingId: string): boolean {
     for (const mapped of this.socketRecording.values()) {
       if (mapped === recordingId) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** True when a socket other than `socket` still maps to the recording. */
+  private hasOtherSocket(recordingId: string, socket: string): boolean {
+    for (const [key, mapped] of this.socketRecording) {
+      if (key !== socket && mapped === recordingId) {
         return true;
       }
     }
