@@ -51,13 +51,31 @@ function unwrap(node) {
   return current;
 }
 
-function isSlotArrayExpression(node) {
+function resolveVariable(sourceCode, identifier) {
+  let scope = sourceCode.getScope(identifier);
+  while (scope) {
+    const variable =
+      scope.set?.get(identifier.name) ??
+      scope.variables.find((item) => item.name === identifier.name);
+    if (variable) {
+      return variable;
+    }
+    scope = scope.upper;
+  }
+  return null;
+}
+
+function isSlotArrayExpression(sourceCode, node, visited = new Set()) {
   const current = unwrap(node);
   if (current == null) {
     return false;
   }
   if (current.type === "Identifier") {
-    return SLOT_ARRAYS.has(current.name) || aliasIsSlotArray(current);
+    return (
+      aliasIsSlotArray(sourceCode, current, visited) ||
+      (resolveVariable(sourceCode, current) == null &&
+        SLOT_ARRAYS.has(current.name))
+    );
   }
   if (current.type === "MemberExpression") {
     if (current.computed && current.property.type !== "Literal") {
@@ -68,19 +86,19 @@ function isSlotArrayExpression(node) {
   return false;
 }
 
-function isSlotIndexRead(node) {
+function isSlotIndexRead(sourceCode, node) {
   const current = unwrap(node);
   if (
     current?.type === "MemberExpression" &&
     current.computed &&
-    isSlotArrayExpression(current.object)
+    isSlotArrayExpression(sourceCode, current.object)
   ) {
     return true;
   }
-  return isSlotAtCall(current);
+  return isSlotAtCall(sourceCode, current);
 }
 
-function isSlotAtCall(node) {
+function isSlotAtCall(sourceCode, node) {
   const current = unwrap(node);
   if (current?.type !== "CallExpression") {
     return false;
@@ -89,7 +107,7 @@ function isSlotAtCall(node) {
   return (
     callee?.type === "MemberExpression" &&
     propertyName(callee.property) === "at" &&
-    isSlotArrayExpression(callee.object)
+    isSlotArrayExpression(sourceCode, callee.object)
   );
 }
 
@@ -118,14 +136,6 @@ function enclosingFunction(node) {
 
 function enclosingScope(node) {
   return enclosingFunction(node) ?? node;
-}
-
-function programRoot(node) {
-  let current = node;
-  while (current?.parent) {
-    current = current.parent;
-  }
-  return current;
 }
 
 function isUndefinedCheck(node, target) {
@@ -214,17 +224,10 @@ function excludesEmptySlot(node, target) {
   if (literal === 0) {
     return ["<", "<=", ">", ">="].includes(operator);
   }
-  if (operator === "<") {
-    return literal <= 0;
-  }
-  if (operator === "<=") {
-    return literal <= -1;
-  }
-  if (operator === ">") {
-    return literal >= -1 && literal <= 0;
-  }
-  if (operator === ">=") {
-    return literal >= 0;
+  // Thresholds in (-1, 0] still reject -1. Values <= -1 do not: an early
+  // return on `dist < -2` or `dist < -1` lets the empty slot through.
+  if (literal > -1 && literal <= 0) {
+    return ["<", "<=", ">", ">="].includes(operator);
   }
   return false;
 }
@@ -359,7 +362,7 @@ function assignedName(readNode) {
   return null;
 }
 
-function callbackParam(node, methods) {
+function callbackParam(sourceCode, node, methods) {
   const fn = node;
   if (
     fn.type !== "ArrowFunctionExpression" &&
@@ -378,7 +381,7 @@ function callbackParam(node, methods) {
   ) {
     return null;
   }
-  if (!isSlotArrayExpression(callee.object)) {
+  if (!isSlotArrayExpression(sourceCode, callee.object)) {
     return null;
   }
   const param = fn.params[0];
@@ -388,49 +391,48 @@ function callbackParam(node, methods) {
   return null;
 }
 
-function aliasIsSlotArray(node) {
+function aliasIsSlotArray(sourceCode, node, visited = new Set()) {
   const current = unwrap(node);
   if (current?.type !== "Identifier") {
     return false;
   }
-  const scope = enclosingFunction(current) ?? programRoot(current);
-  let found = false;
-  walk(scope.body ?? scope, (child) => {
-    if (found) {
-      return;
+  const variable = resolveVariable(sourceCode, current);
+  if (variable == null || visited.has(variable)) {
+    return false;
+  }
+  visited.add(variable);
+  for (const def of variable.defs) {
+    const declarator = def.node;
+    if (declarator?.type !== "VariableDeclarator") {
+      continue;
     }
     if (
-      child.type === "VariableDeclarator" &&
-      child.id.type === "Identifier" &&
-      child.id.name === current.name &&
-      isSlotArrayExpression(child.init)
+      declarator.id.type === "Identifier" &&
+      isSlotArrayExpression(sourceCode, declarator.init, visited)
     ) {
-      found = true;
+      return true;
     }
-    if (
-      child.type === "VariableDeclarator" &&
-      child.id.type === "ObjectPattern"
-    ) {
-      for (const prop of child.id.properties) {
+    if (declarator.id.type === "ObjectPattern") {
+      for (const prop of declarator.id.properties) {
         if (
           prop.type === "Property" &&
           SLOT_ARRAYS.has(propertyName(prop.key)) &&
           prop.value.type === "Identifier" &&
           prop.value.name === current.name
         ) {
-          found = true;
+          return true;
         }
       }
     }
-  });
-  return found;
+  }
+  return false;
 }
 
-function forOfParam(node) {
+function forOfParam(sourceCode, node) {
   if (node.type !== "ForOfStatement") {
     return null;
   }
-  if (!isSlotArrayExpression(node.right)) {
+  if (!isSlotArrayExpression(sourceCode, node.right)) {
     return null;
   }
   if (node.left.type === "Identifier") {
@@ -464,6 +466,7 @@ const rule = {
     if (isTestFile(filename)) {
       return {};
     }
+    const sourceCode = context.sourceCode;
 
     function report(node, arrayName) {
       context.report({
@@ -548,23 +551,29 @@ const rule = {
 
     return {
       MemberExpression(node) {
-        if (isSlotIndexRead(node)) {
+        if (isSlotIndexRead(sourceCode, node)) {
           checkRead(node);
         }
       },
       CallExpression(node) {
-        if (isSlotAtCall(node)) {
+        if (isSlotAtCall(sourceCode, node)) {
           checkRead(node);
         }
       },
       ArrowFunctionExpression(node) {
-        checkBoundParam(callbackParam(node, new Set(["map", "forEach"])), node);
+        checkBoundParam(
+          callbackParam(sourceCode, node, new Set(["map", "forEach"])),
+          node,
+        );
       },
       FunctionExpression(node) {
-        checkBoundParam(callbackParam(node, new Set(["map", "forEach"])), node);
+        checkBoundParam(
+          callbackParam(sourceCode, node, new Set(["map", "forEach"])),
+          node,
+        );
       },
       ForOfStatement(node) {
-        checkBoundParam(forOfParam(node), enclosingScope(node));
+        checkBoundParam(forOfParam(sourceCode, node), enclosingScope(node));
       },
     };
   },

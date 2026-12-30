@@ -120,6 +120,48 @@ tester.run("guard-car-idx-slot", rule, {
         }
       `,
     },
+    {
+      name: "nested shadowing of ordinary arrays must not crash or flag",
+      filename: "packages/core/src/lap-tracker.ts",
+      code: `
+        function f() {
+          const outer = [1];
+          {
+            const inner = outer;
+            {
+              const outer = inner;
+              return outer[0];
+            }
+          }
+        }
+      `,
+    },
+    {
+      name: "inner name that hides a telemetry alias is not a slot read",
+      filename: "packages/core/src/lap-tracker.ts",
+      code: `
+        function sample(frame) {
+          const arr = frame.CarIdxLapDistPct;
+          {
+            const arr = [1];
+            return arr[0];
+          }
+        }
+      `,
+    },
+    {
+      name: "early return on dist < -0.5 still rejects -1",
+      filename: "packages/core/src/lap-tracker.ts",
+      code: `
+        function sample(frame, idx) {
+          const dist = frame.CarIdxLapDistPct[idx];
+          if (dist === undefined || dist < -0.5) {
+            return null;
+          }
+          return dist;
+        }
+      `,
+    },
   ],
   invalid: [
     {
@@ -194,6 +236,48 @@ tester.run("guard-car-idx-slot", rule, {
         function jump(frame, i) {
           const arr = frame.CarIdxLapDistPct;
           return wrapChange(0.9, arr[i]);
+        }
+      `,
+      errors: [{ messageId: "unguarded" }],
+    },
+    {
+      name: "early return on dist < -2 still lets -1 through",
+      filename: "packages/core/src/lap-tracker.ts",
+      code: `
+        function carCrossed(prev, frame, i) {
+          const dist = frame.CarIdxLapDistPct?.[i];
+          if (dist === undefined || dist < -2) {
+            return null;
+          }
+          return wrapChange(prev, dist);
+        }
+      `,
+      errors: [{ messageId: "unguarded" }],
+    },
+    {
+      name: "early return on dist <= -2 still lets -1 through",
+      filename: "packages/core/src/lap-tracker.ts",
+      code: `
+        function carCrossed(prev, frame, i) {
+          const dist = frame.CarIdxLapDistPct?.[i];
+          if (dist === undefined || dist <= -2) {
+            return null;
+          }
+          return wrapChange(prev, dist);
+        }
+      `,
+      errors: [{ messageId: "unguarded" }],
+    },
+    {
+      name: "early return on dist < -1 still lets -1 through",
+      filename: "packages/core/src/lap-tracker.ts",
+      code: `
+        function carCrossed(prev, frame, i) {
+          const dist = frame.CarIdxLapDistPct?.[i];
+          if (dist === undefined || dist < -1) {
+            return null;
+          }
+          return wrapChange(prev, dist);
         }
       `,
       errors: [{ messageId: "unguarded" }],
