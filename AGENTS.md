@@ -204,7 +204,8 @@ A disconnect only drains. The key lookup still matches only `endedAt`
 null, so a later `session.info` with a finished key opens a new
 recording. An ended row is not reused as the connection's current
 session. A `session.info` that already read an open row looks it up
-again if that recording ended before the socket was mapped.
+again if that recording ended before the socket was mapped. Ending a
+recording sets `endedAt` only while that column is still null.
 
 Separately, the first `session.info` on an unkeyed connection finishes
 that original placeholder when it reuses another open recording. That

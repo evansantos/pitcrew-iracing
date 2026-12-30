@@ -2188,6 +2188,76 @@ describe("session recordings", () => {
     }
   }, 15_000);
 
+  it("keeps the first endedAt when a stale departure read resumes after the other socket finished", async () => {
+    const { owner, device, session, other } = await sharedRecording(
+      "clerk_stale_departure_read",
+    );
+    const heldLookup = holdSelect(database.db, 5);
+    const store = new MemoryObjectStore();
+    let tick = 0;
+    const recorder = new SessionRecorder(
+      heldLookup.db,
+      store,
+      silentLog,
+      1024 * 1024,
+      undefined,
+      () => new Date(Date.UTC(2026, 5, 1, 12, 0, tick++)),
+    );
+    recorder.accept(
+      ingested(owner.id, device.id, infoMessage(session.id, 0, 4)),
+    );
+    await recorder.settled();
+    recorder.accept(ingested(owner.id, device.id, infoMessage(other.id, 0, 4)));
+    await recorder.settled();
+    recorder.accept(
+      ingested(owner.id, device.id, rawFrame(session.id, 1, 1, 91)),
+    );
+    recorder.accept(
+      ingested(owner.id, device.id, rawFrame(other.id, 1, 1, 92)),
+    );
+    await recorder.settled();
+
+    try {
+      heldLookup.arm();
+      recorder.accept(
+        ingested(owner.id, device.id, infoMessage(session.id, 2, 1)),
+      );
+      await heldLookup.held;
+      recorder.accept(
+        ingested(owner.id, device.id, infoMessage(other.id, 2, 1)),
+      );
+      let firstEndedAt: Date | null = null;
+      for (let step = 0; step < 1000; step += 1) {
+        const rows = await listSessionsForOwner(database.db, owner.id);
+        const endedAt = rows.find((row) => row.id === session.id)?.endedAt;
+        if (endedAt !== null && endedAt !== undefined) {
+          firstEndedAt = endedAt;
+          break;
+        }
+        await new Promise((resolve) => {
+          setImmediate(resolve);
+        });
+        if (step === 999) {
+          throw new Error(
+            "the other socket did not finish the shared recording",
+          );
+        }
+      }
+      heldLookup.release();
+      await recorder.settled();
+      await recorder.flushAll();
+
+      const rows = await listSessionsForOwner(database.db, owner.id);
+      expect(
+        rows.find((row) => row.id === session.id)?.endedAt?.getTime(),
+      ).toBe(firstEndedAt?.getTime());
+      const open = rows.filter((row) => row.endedAt === null);
+      expect(open.length).toBeGreaterThan(0);
+    } finally {
+      heldLookup.release();
+    }
+  }, 15_000);
+
   it("keeps ingest going when object storage fails", async () => {
     const owner = await createUser(database.db, "clerk_fail");
     const device = await createRelayDevice(database.db, owner.id, "rig");

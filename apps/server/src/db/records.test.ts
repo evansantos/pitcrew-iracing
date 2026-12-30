@@ -12,6 +12,7 @@ import {
   createShareLink,
   createStint,
   createUser,
+  endOwnedSession,
   findActiveShareLinkByCode,
   findActiveShareLinkById,
   generateShareCode,
@@ -505,6 +506,30 @@ describe("owner-scoped records", () => {
     await expect(
       recordLapOnce(database, { ...input, ownerUserId: other.id }),
     ).rejects.toThrow(/session not found/);
+  });
+
+  it("keeps the first endedAt when a session is ended again", async () => {
+    const owner = await createUser(database, "clerk_end_once");
+    const device = await createRelayDevice(database, owner.id, "rig");
+    const session = await createSession(database, {
+      ownerUserId: owner.id,
+      relayDeviceId: device.id,
+      trackName: "Spa",
+      carName: "GT3",
+      sessionType: "race",
+      startedAt: new Date("2026-06-01T12:00:00.000Z"),
+      recordingObjectKey: null,
+    });
+    const firstEndedAt = new Date("2026-06-01T13:00:00.000Z");
+    await endOwnedSession(database, owner.id, session.id, firstEndedAt);
+    await endOwnedSession(
+      database,
+      owner.id,
+      session.id,
+      new Date("2026-06-01T14:00:00.000Z"),
+    );
+    const stored = await getSessionForOwner(database, owner.id, session.id);
+    expect(stored?.endedAt?.getTime()).toBe(firstEndedAt.getTime());
   });
 
   it("clears only the relay device when that device is deleted", async () => {

@@ -756,12 +756,20 @@ export class SessionRecorder {
         await this.waitForFinish(message, ending);
         continue;
       }
+      const epoch = this.recordingEpoch.get(recordingId) ?? 0;
       const row = await getSessionForOwner(
         this.db,
         message.ownerUserId,
         recordingId,
       );
-      if (this.splits.has(recordingId) || this.finishing.has(recordingId)) {
+      // The lookup can overlap a finish that ends this recording and then
+      // releases the marker. A stale open read retries instead of finishing
+      // the row again (EVA-118).
+      if (
+        this.splits.has(recordingId) ||
+        this.finishing.has(recordingId) ||
+        (this.recordingEpoch.get(recordingId) ?? 0) !== epoch
+      ) {
         continue;
       }
       if (row === null || !this.isOpenKeyChange(row, key)) {
