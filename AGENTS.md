@@ -183,14 +183,28 @@ On `session.info`, the recorder looks up the owner's recording for
 `findOwnedSessionByIracingKey` (`apps/server/src/db/records.ts`). That
 lookup matches only `endedAt` null, so a repeated key reuses a recording
 only while that session is still open. After the earlier recording ends,
-the same key gets a new one. If the current session's key changes, that
-session is finished first (`apps/server/src/recording.ts`). A later event
-that reuses an open key and drops `Lap` by more than two starts a clean
-recording so those two events do not mix lap rows. A reconnect that
-continues the lap count still reuses the open recording. A shorter
-restart, or a later event whose first `Lap` is already past the earlier
-count, is not detected. Stable session identity is still required for
-those (EVA-10).
+the same key gets a new one.
+
+A key change finishes only the relay connection's original session
+(`message.sessionId`, fixed by ingest for that connection), and only when
+that row already has a different non-null key (`recordingSession` in
+`apps/server/src/recording.ts`). It does not finish the recording the
+socket is currently writing to. `onSessionInfo` drains the previous
+recording's buffer when the socket moves; drain does not set `endedAt`.
+After the original session has already been left, the active recording
+stays open: a second key change on the same connection (practice, then
+qualifying, then race), a reconnect that reused an open recording and
+then saw a new key, and a key change after a Lap-restart split. A later
+`session.info` with that leftover key reuses the open recording.
+Retention is what ends those leftover open recordings today. That is a
+known gap; a ticket for the recorder will follow.
+
+A later event that reuses an open key and drops `Lap` by more than two
+starts a clean recording so those two events do not mix lap rows. A
+reconnect that continues the lap count still reuses the open recording. A
+shorter restart, or a later event whose first `Lap` is already past the
+earlier count, is not detected. Stable session identity is still required
+for those (EVA-10).
 
 ## Hot spots
 
@@ -218,10 +232,12 @@ pnpm proof
 
 `pnpm proof` drives the real app in Chromium. Read
 [docs/factory/features/README.md](docs/factory/features/README.md) before
-changing something a user can see. Required pull-request checks are CI
-`install, typecheck, lint, test, build` and Proof `run the real app`.
-Proof has its own workflow (`.github/workflows/proof.yml`) and runs on
-pull requests only, so green CI says nothing about it.
+changing something a user can see. The merge process in this file
+requires CI `install, typecheck, lint, test, build` and Proof
+`run the real app` before merging. GitHub does not enforce those checks
+with branch protection on `v2`. Proof has its own workflow
+(`.github/workflows/proof.yml`) and runs on pull requests only, so green
+CI says nothing about it.
 
 `pnpm lint` runs `biome check .` and then the local ESLint plugin in
 `eslint.config.mjs`. Biome is the formatter (`pnpm format` writes).
