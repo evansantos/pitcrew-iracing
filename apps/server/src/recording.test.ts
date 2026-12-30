@@ -145,6 +145,11 @@ function sessionPayload(message: RelayMessage) {
   return message.payload;
 }
 
+function recordingEpochSize(recorder: SessionRecorder): number {
+  return (recorder as unknown as { recordingEpoch: Map<string, number> })
+    .recordingEpoch.size;
+}
+
 function ingested(
   ownerUserId: string,
   deviceId: string,
@@ -2217,6 +2222,27 @@ describe("session recordings", () => {
     );
     await recorder.settled();
 
+    const proto = SessionRecorder.prototype as unknown as {
+      finish: (
+        ownerUserId: string,
+        sessionId: string,
+        exceptWork?: Promise<void>,
+      ) => Promise<void>;
+    };
+    const originalFinish = proto.finish;
+    let sharedFinishes = 0;
+    proto.finish = async function (
+      this: SessionRecorder,
+      ownerUserId: string,
+      sessionId: string,
+      exceptWork?: Promise<void>,
+    ) {
+      if (sessionId === session.id) {
+        sharedFinishes += 1;
+      }
+      return originalFinish.call(this, ownerUserId, sessionId, exceptWork);
+    };
+
     try {
       heldLookup.arm();
       recorder.accept(
@@ -2243,6 +2269,10 @@ describe("session recordings", () => {
           );
         }
       }
+      // The held departure read still needs the bumped epoch after the
+      // finish marker is gone. Pruning it now would make that read look
+      // current again.
+      expect(recordingEpochSize(recorder)).toBeGreaterThan(0);
       heldLookup.release();
       await recorder.settled();
       await recorder.flushAll();
@@ -2251,12 +2281,52 @@ describe("session recordings", () => {
       expect(
         rows.find((row) => row.id === session.id)?.endedAt?.getTime(),
       ).toBe(firstEndedAt?.getTime());
+      // The DB `ended_at IS NULL` guard keeps the first timestamp even if the
+      // stale read calls finish again. The epoch recheck must skip that call.
+      expect(sharedFinishes).toBe(1);
       const open = rows.filter((row) => row.endedAt === null);
       expect(open.length).toBeGreaterThan(0);
     } finally {
+      proto.finish = originalFinish;
       heldLookup.release();
     }
   }, 15_000);
+
+  it("does not keep recordingEpoch entries after finished recordings are idle", async () => {
+    const owner = await createUser(database.db, "clerk_epoch_prune");
+    const device = await createRelayDevice(database.db, owner.id, "rig");
+    const session = await createSession(database.db, {
+      ownerUserId: owner.id,
+      relayDeviceId: device.id,
+      trackName: "unknown",
+      carName: "unknown",
+      sessionType: "unknown",
+      startedAt: new Date("2026-06-01T12:00:00.000Z"),
+      recordingObjectKey: null,
+    });
+    const store = new MemoryObjectStore();
+    const recorder = new SessionRecorder(database.db, store, silentLog);
+    const finished = 12;
+    recorder.accept(
+      ingested(owner.id, device.id, infoMessage(session.id, 0, 1)),
+    );
+    await recorder.settled();
+    for (let trackId = 2; trackId <= finished + 1; trackId += 1) {
+      recorder.accept(
+        ingested(
+          owner.id,
+          device.id,
+          infoMessage(session.id, trackId - 1, trackId),
+        ),
+      );
+      await recorder.settled();
+    }
+
+    const rows = await listSessionsForOwner(database.db, owner.id);
+    expect(rows.filter((row) => row.endedAt !== null)).toHaveLength(finished);
+    expect(rows.filter((row) => row.endedAt === null)).toHaveLength(1);
+    expect(recordingEpochSize(recorder)).toBe(0);
+  });
 
   it("keeps ingest going when object storage fails", async () => {
     const owner = await createUser(database.db, "clerk_fail");

@@ -422,9 +422,16 @@ export class SessionRecorder {
    * session.info that already resolved an open-row lookup can resume after
    * the finishing marker is gone; the epoch change makes that read stale
    * so the handler looks the row up again instead of mapping to it
-   * (EVA-118).
+   * (EVA-118). The entry is dropped once that recording is idle, so the
+   * map does not keep one key per finished recording (EVA-122).
    */
   private readonly recordingEpoch = new Map<string, number>();
+  /**
+   * Lookups that snapshotted a recording epoch and have not rechecked it
+   * yet. An ended recording keeps its epoch until these holds drop, so a
+   * stale read still sees the bump after the finishing marker is gone.
+   */
+  private readonly recordingEpochHolds = new Map<string, number>();
   /**
    * Recording this socket was mapped to immediately before `mapOpenSocket`
    * switched it. A split can remap the socket after `onSessionInfo` captured
@@ -756,37 +763,41 @@ export class SessionRecorder {
         await this.waitForFinish(message, ending);
         continue;
       }
-      const epoch = this.recordingEpoch.get(recordingId) ?? 0;
-      const row = await getSessionForOwner(
-        this.db,
-        message.ownerUserId,
-        recordingId,
-      );
-      // The lookup can overlap a finish that ends this recording and then
-      // releases the marker. A stale open read retries instead of finishing
-      // the row again (EVA-118).
-      if (
-        this.splits.has(recordingId) ||
-        this.finishing.has(recordingId) ||
-        (this.recordingEpoch.get(recordingId) ?? 0) !== epoch
-      ) {
-        continue;
-      }
-      if (row === null || !this.isOpenKeyChange(row, key)) {
+      const epoch = this.holdRecordingEpoch(recordingId);
+      try {
+        const row = await getSessionForOwner(
+          this.db,
+          message.ownerUserId,
+          recordingId,
+        );
+        // The lookup can overlap a finish that ends this recording and then
+        // releases the marker. A stale open read retries instead of finishing
+        // the row again (EVA-118).
+        if (
+          this.splits.has(recordingId) ||
+          this.finishing.has(recordingId) ||
+          this.recordingEpochChanged(recordingId, epoch)
+        ) {
+          continue;
+        }
+        if (row === null || !this.isOpenKeyChange(row, key)) {
+          return;
+        }
+        // No await between this check and finish(), which claims the recording
+        // before it yields. A socket that maps in between would otherwise be
+        // ended and unmapped under it.
+        if (this.hasSocket(recordingId)) {
+          return;
+        }
+        await this.finish(
+          message.ownerUserId,
+          recordingId,
+          this.sessionInfoBySocket.get(socket),
+        );
         return;
+      } finally {
+        this.releaseRecordingEpoch(recordingId);
       }
-      // No await between this check and finish(), which claims the recording
-      // before it yields. A socket that maps in between would otherwise be
-      // ended and unmapped under it.
-      if (this.hasSocket(recordingId)) {
-        return;
-      }
-      await this.finish(
-        message.ownerUserId,
-        recordingId,
-        this.sessionInfoBySocket.get(socket),
-      );
-      return;
     }
   }
 
@@ -828,56 +839,49 @@ export class SessionRecorder {
         currentId = await this.waitForSplit(message, inflight);
         continue;
       }
-      const epoch = this.recordingEpoch.get(currentId) ?? 0;
-      const current = await getSessionForOwner(
-        this.db,
-        message.ownerUserId,
-        currentId,
-      );
-      // The lookup above can overlap a split or a finish that ends this
-      // recording. The epoch still changes after the finishing marker is
-      // released, so a lookup that resolved while the row was open cannot
-      // map onto the ended id (EVA-118).
-      if (
-        this.splits.has(currentId) ||
-        this.finishing.has(currentId) ||
-        (this.recordingEpoch.get(currentId) ?? 0) !== epoch
-      ) {
-        continue;
-      }
-      if (current !== null && current.endedAt === null) {
-        // Map in this continuation. Returning first lets a split snapshot
-        // the shared sockets before this socket is mapped (EVA-95).
-        if (this.mapOpenSocket(message, currentId)) {
-          return currentId;
+      const watchedId = currentId;
+      const epoch = this.holdRecordingEpoch(watchedId);
+      try {
+        const current = await getSessionForOwner(
+          this.db,
+          message.ownerUserId,
+          watchedId,
+        );
+        // The lookup above can overlap a split or a finish that ends this
+        // recording. The epoch still changes after the finishing marker is
+        // released, so a lookup that resolved while the row was open cannot
+        // map onto the ended id (EVA-118).
+        if (this.recordingLookupMoved(watchedId, epoch)) {
+          continue;
         }
-        continue;
+        if (current !== null && current.endedAt === null) {
+          // Map in this continuation. Returning first lets a split snapshot
+          // the shared sockets before this socket is mapped (EVA-95).
+          if (this.mapOpenSocket(message, watchedId)) {
+            return watchedId;
+          }
+          continue;
+        }
+        const open = await findOwnedSessionByIracingKey(
+          this.db,
+          message.ownerUserId,
+          key,
+        );
+        if (this.recordingLookupMoved(watchedId, epoch)) {
+          continue;
+        }
+        if (open !== null) {
+          currentId = open.id;
+          continue;
+        }
+        if (this.recordingLookupMoved(watchedId, epoch)) {
+          continue;
+        }
+        // Ended, and no open recording has the key. Do not map the ended id.
+        currentId = await this.createRecordingForKey(message, key);
+      } finally {
+        this.releaseRecordingEpoch(watchedId);
       }
-      const open = await findOwnedSessionByIracingKey(
-        this.db,
-        message.ownerUserId,
-        key,
-      );
-      if (
-        this.splits.has(currentId) ||
-        this.finishing.has(currentId) ||
-        (this.recordingEpoch.get(currentId) ?? 0) !== epoch
-      ) {
-        continue;
-      }
-      if (open !== null) {
-        currentId = open.id;
-        continue;
-      }
-      if (
-        this.splits.has(currentId) ||
-        this.finishing.has(currentId) ||
-        (this.recordingEpoch.get(currentId) ?? 0) !== epoch
-      ) {
-        continue;
-      }
-      // Ended, and no open recording has the key. Do not map the ended id.
-      currentId = await this.createRecordingForKey(message, key);
     }
   }
 
@@ -1304,6 +1308,7 @@ export class SessionRecorder {
           this.finishing.delete(sessionId);
         }
         release();
+        this.pruneRecordingEpoch(sessionId);
       });
     } finally {
       if (state !== undefined) {
@@ -1313,6 +1318,7 @@ export class SessionRecorder {
         this.finishing.delete(sessionId);
       }
       release();
+      this.pruneRecordingEpoch(sessionId);
     }
   }
 
@@ -1638,6 +1644,56 @@ export class SessionRecorder {
       }
     }
     return false;
+  }
+
+  private holdRecordingEpoch(recordingId: string): number {
+    this.recordingEpochHolds.set(
+      recordingId,
+      (this.recordingEpochHolds.get(recordingId) ?? 0) + 1,
+    );
+    return this.recordingEpoch.get(recordingId) ?? 0;
+  }
+
+  private recordingEpochChanged(recordingId: string, epoch: number): boolean {
+    return (this.recordingEpoch.get(recordingId) ?? 0) !== epoch;
+  }
+
+  private recordingLookupMoved(recordingId: string, epoch: number): boolean {
+    return (
+      this.splits.has(recordingId) ||
+      this.finishing.has(recordingId) ||
+      this.recordingEpochChanged(recordingId, epoch)
+    );
+  }
+
+  private releaseRecordingEpoch(recordingId: string): void {
+    const held = (this.recordingEpochHolds.get(recordingId) ?? 1) - 1;
+    if (held <= 0) {
+      this.recordingEpochHolds.delete(recordingId);
+    } else {
+      this.recordingEpochHolds.set(recordingId, held);
+    }
+    this.pruneRecordingEpoch(recordingId);
+  }
+
+  /**
+   * Drop an ended recording's epoch once no finish, split, or in-flight
+   * lookup can still need the bump. A missing entry reads as 0, so pruning
+   * while a stale lookup still holds the old epoch would hide the change
+   * (EVA-118, EVA-122).
+   */
+  private pruneRecordingEpoch(recordingId: string): void {
+    if (!this.recordingEpoch.has(recordingId)) {
+      return;
+    }
+    if (
+      this.finishing.has(recordingId) ||
+      this.splits.has(recordingId) ||
+      (this.recordingEpochHolds.get(recordingId) ?? 0) > 0
+    ) {
+      return;
+    }
+    this.recordingEpoch.delete(recordingId);
   }
 
   /**
