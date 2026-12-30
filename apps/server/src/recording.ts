@@ -526,15 +526,16 @@ export class SessionRecorder {
     }
     const info = message.message.payload;
     const key = iracingSessionKey(info);
+    const previous = this.socketRecording.get(socketKey(message));
     let recordingId = await this.recordingSession(message, info, key);
     recordingId = await this.recordingAfterPendingSplit(
       message,
       key,
       recordingId,
     );
-    const previous = this.socketRecording.get(socketKey(message));
-    this.socketRecording.set(socketKey(message), recordingId);
-    this.lastSessionInfo.set(socketKey(message), message);
+    // The map happened inside the helper. A split can still start before this
+    // continuation runs, so follow the socket instead of the returned id.
+    recordingId = await this.recordingForSocket(message, recordingId);
     if (previous !== undefined && previous !== recordingId) {
       // This socket moved on. Its old recording's buffer goes with the last
       // socket that used it. A failed drain is logged and retried so this
@@ -551,6 +552,7 @@ export class SessionRecorder {
       for (const line of pending.lines) {
         const text = line.endsWith("\n") ? line.slice(0, -1) : line;
         const parsed = JSON.parse(text) as { type?: string; payload?: RawLap };
+        recordingId = await this.recordingForSocket(message, recordingId);
         if (parsed.type === "relay.raw_frame" && parsed.payload !== undefined) {
           const buffer = await this.bufferFor(message.ownerUserId, recordingId);
           if (isLapRestart(buffer.laps.highestLap, parsed.payload.Lap)) {
@@ -561,6 +563,7 @@ export class SessionRecorder {
             }
           }
         }
+        recordingId = await this.recordingForSocket(message, recordingId);
         await this.append(message.ownerUserId, recordingId, text);
         if (parsed.type === "relay.raw_frame" && parsed.payload !== undefined) {
           await this.noteLap(message.ownerUserId, recordingId, parsed.payload);
@@ -569,6 +572,7 @@ export class SessionRecorder {
       this.buffers.delete(`pending:${socketKey(message)}`);
     }
     if (!storedSessionInfo) {
+      recordingId = await this.recordingForSocket(message, recordingId);
       await this.append(
         message.ownerUserId,
         recordingId,
@@ -711,7 +715,12 @@ export class SessionRecorder {
         continue;
       }
       if (current !== null && current.endedAt === null) {
-        return currentId;
+        // Map in this continuation. Returning first lets a split snapshot
+        // the shared sockets before this socket is mapped (EVA-95).
+        if (this.mapOpenSocket(message, currentId)) {
+          return currentId;
+        }
+        continue;
       }
       const open = await findOwnedSessionByIracingKey(
         this.db,
@@ -730,6 +739,52 @@ export class SessionRecorder {
       }
       // Ended, and no open recording has the key. Do not map the ended id.
       currentId = await this.createRecordingForKey(message, key);
+    }
+  }
+
+  /**
+   * Maps this socket only when no split is ending the recording. The split
+   * check and the map share one continuation, with no await between them.
+   */
+  private mapOpenSocket(
+    message: IngestedMessage,
+    recordingId: string,
+  ): boolean {
+    if (this.splits.has(recordingId)) {
+      return false;
+    }
+    const socket = socketKey(message);
+    this.socketRecording.set(socket, recordingId);
+    this.lastSessionInfo.set(socket, message);
+    return true;
+  }
+
+  /**
+   * The recording this socket should write to now. A split that started
+   * after the map unmaps the socket, so the caller waits and follows the
+   * winner instead of the id resolved before that split.
+   */
+  private async recordingForSocket(
+    message: IngestedMessage,
+    fallback: string,
+  ): Promise<string> {
+    const socket = socketKey(message);
+    for (;;) {
+      const mapped = this.socketRecording.get(socket);
+      const splitFrom = this.splitBySocket.get(socket);
+      const watch = mapped ?? splitFrom ?? fallback;
+      const inflight =
+        this.splits.get(watch) ??
+        (splitFrom === undefined ? undefined : this.splits.get(splitFrom));
+      if (inflight !== undefined) {
+        await this.waitForSplit(message, inflight);
+        continue;
+      }
+      const current = this.socketRecording.get(socket);
+      if (current !== undefined) {
+        return current;
+      }
+      return fallback;
     }
   }
 
@@ -1158,7 +1213,14 @@ export class SessionRecorder {
         blockSessionInfo(state);
       }
       try {
-        const winner = await inflight;
+        let winner = await inflight;
+        while (this.splits.has(winner)) {
+          const next = this.splits.get(winner);
+          if (next === undefined) {
+            break;
+          }
+          winner = await next;
+        }
         this.remapSplitSocket(message, previousId, winner);
         if (!this.hasSocket(previousId)) {
           await this.drain(message.ownerUserId, previousId, () =>

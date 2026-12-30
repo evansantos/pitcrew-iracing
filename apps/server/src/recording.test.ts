@@ -4519,6 +4519,130 @@ describe("session recordings", () => {
     expect(recorder.bufferCount()).toBe(0);
   }, 15_000);
 
+  it("maps a session.info onto the winner when a split starts before the map", async () => {
+    const { owner, device, session, other } = await sharedRecording(
+      "clerk_split_before_map",
+    );
+    const store = new MemoryObjectStore();
+    const recorder = new SessionRecorder(
+      database.db,
+      store,
+      silentLog,
+      1024 * 1024,
+    );
+    recorder.accept(
+      ingested(owner.id, device.id, infoMessage(session.id, 0, 4)),
+    );
+    for (const [seq, lap, time] of [
+      [1, 1, -1],
+      [2, 2, 92],
+      [3, 3, 93],
+      [4, 4, 94],
+      [5, 5, 95],
+    ] as const) {
+      recorder.accept(
+        ingested(owner.id, device.id, rawFrame(session.id, seq, lap, time)),
+      );
+    }
+    await recorder.settled();
+    await endOwnedSession(database.db, owner.id, other.id, new Date());
+    recorder.accept(
+      ingested(owner.id, device.id, rawFrame(other.id, 1, 5, 95)),
+    );
+    await recorder.settled();
+
+    const proto = SessionRecorder.prototype as unknown as {
+      recordingAfterPendingSplit: (
+        message: IngestedMessage,
+        key: string,
+        recordingId: string,
+      ) => Promise<string>;
+    };
+    const original = proto.recordingAfterPendingSplit;
+    const held = latch();
+    const gate = latch();
+    let armed = true;
+    proto.recordingAfterPendingSplit = async function (
+      message,
+      key,
+      recordingId,
+    ) {
+      const id = await original.call(this, message, key, recordingId);
+      if (armed && message.sessionId === other.id) {
+        armed = false;
+        held.open();
+        await gate.wait;
+      }
+      return id;
+    };
+    try {
+      recorder.accept(
+        ingested(owner.id, device.id, infoMessage(other.id, 0, 4)),
+      );
+      await held.wait;
+      recorder.accept(
+        ingested(owner.id, device.id, rawFrame(session.id, 6, 1, -1)),
+      );
+      for (let step = 0; step < 1000; step += 1) {
+        const rows = await listSessionsForOwner(database.db, owner.id);
+        const previous = rows.find((row) => row.id === session.id);
+        if (previous?.endedAt !== null) {
+          break;
+        }
+        await new Promise((resolve) => {
+          setImmediate(resolve);
+        });
+        if (step === 999) {
+          throw new Error("split did not end the shared recording");
+        }
+      }
+      gate.open();
+      await recorder.settled();
+      await recorder.flushAll();
+
+      const winnerId = await openWinner(owner.id, session.id);
+      recorder.accept(
+        ingested(owner.id, device.id, rawFrame(other.id, 2, 5, 96)),
+      );
+      await recorder.settled();
+      await recorder.flushAll();
+      const winner = await linesOf(store, recordingPrefix(owner.id, winnerId));
+      const previous = await linesOf(
+        store,
+        recordingPrefix(owner.id, session.id),
+      );
+      expect(
+        winner.filter(
+          (line) => line.type === "session.info" && line.sessionId === other.id,
+        ),
+      ).toHaveLength(1);
+      expect(
+        winner.filter(
+          (line) =>
+            line.type === "relay.raw_frame" &&
+            line.sessionId === other.id &&
+            line.seq === 1,
+        ),
+      ).toHaveLength(1);
+      expect(
+        winner.filter(
+          (line) =>
+            line.type === "relay.raw_frame" &&
+            line.sessionId === other.id &&
+            line.seq === 2,
+        ),
+      ).toHaveLength(1);
+      expect(previous.some((line) => line.sessionId === other.id)).toBe(false);
+      recorder.release(owner.id, session.id);
+      recorder.release(owner.id, other.id);
+      await recorder.settled();
+      expect(recorder.bufferCount()).toBe(0);
+    } finally {
+      gate.open();
+      proto.recordingAfterPendingSplit = original;
+    }
+  }, 15_000);
+
   it("keeps a shared socket frame that arrives while a split is unmapped", async () => {
     const { owner, device, session, other } = await sharedRecording(
       "clerk_split_unmap_frame",
