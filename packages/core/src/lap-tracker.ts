@@ -493,13 +493,17 @@ export interface LapTrackerState {
    * True after a time-gap reconnect that sent no wear channels. The first
    * later frame that does send wear is treated as the gap's wear sample,
    * so a tyre change hidden behind that reconnect still starts
-   * `missed_stop`.
+   * `missed_stop`. The wait ends on that first wear sample. It has no
+   * time or lap limit: a capture has not set one, and wear can return
+   * more than a lap later (EVA-63).
    */
   readonly wearPendingAfterGap: boolean;
   /**
    * True when a new stint already started after a no-wear gap reconnect
-   * and before wear returned. The delayed wear sample then only
-   * rebaselines; it does not start a second stint.
+   * and before wear returned. Later no-wear gaps in that same unresolved
+   * window keep the flag. The delayed wear sample then only rebaselines;
+   * it does not start a second stint. Distinct tyre-only stops inside one
+   * unresolved multi-gap window stay ambiguous (EVA-63).
    */
   readonly stintStartedWhileWearPending: boolean;
 }
@@ -1420,7 +1424,10 @@ export function stepTracker(
   // not a stop. A reconnect with no wear channels defers this check to
   // the first later frame that sends wear. If a refuel, driver swap or
   // pit stop already started a new stint in that window, the delayed
-  // wear sample only rebaselines.
+  // wear sample only rebaselines. A later gap that then shows changed
+  // wear is the same unresolved window: the tyres may have changed in
+  // the first gap or the later one, so this does not start another
+  // missed_stop (EVA-63).
   const gapWearSample =
     wear !== null && (breakReason === "time_gap" || wearPendingAfterGap);
   if (
@@ -1445,8 +1452,13 @@ export function stepTracker(
     wearPendingAfterGap = false;
     stintStartedWhileWearPending = false;
   } else if (breakReason === "time_gap") {
+    // A second no-wear gap before wear returns must keep a stop already
+    // counted in this unresolved window. Overwriting the flag would let
+    // the delayed wear sample start a second stint without new evidence.
+    stintStartedWhileWearPending =
+      (wearPendingAfterGap && stintStartedWhileWearPending) ||
+      stopAlreadyCounted;
     wearPendingAfterGap = true;
-    stintStartedWhileWearPending = stopAlreadyCounted;
   } else if (wearPendingAfterGap && stopAlreadyCounted) {
     stintStartedWhileWearPending = true;
   }
