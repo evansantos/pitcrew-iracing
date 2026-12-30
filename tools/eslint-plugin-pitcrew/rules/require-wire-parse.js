@@ -11,9 +11,9 @@ function normalized(filename) {
 function isTestFile(filename) {
   const name = normalized(filename);
   return (
-    name.endsWith(".test.ts") ||
-    name.endsWith(".test.tsx") ||
-    name.endsWith("test-fixtures.ts")
+    /\.test\.(ts|tsx|mts|cts)$/.test(name) ||
+    name.endsWith("test-fixtures.ts") ||
+    name.endsWith("test-fixtures.mts")
   );
 }
 
@@ -51,15 +51,52 @@ function unwrap(node) {
   return current;
 }
 
-function isJsonParse(node) {
+function memberName(node) {
+  if (node?.type !== "MemberExpression") {
+    return null;
+  }
+  if (!node.computed && node.property?.type === "Identifier") {
+    return node.property.name;
+  }
+  if (node.computed && node.property?.type === "Literal") {
+    return node.property.value;
+  }
+  return null;
+}
+
+function isJsonObject(node) {
+  const current = unwrap(node);
+  if (current?.type === "Identifier" && current.name === "JSON") {
+    return true;
+  }
+  return (
+    current?.type === "MemberExpression" &&
+    current.object?.type === "Identifier" &&
+    current.object.name === "globalThis" &&
+    memberName(current) === "JSON"
+  );
+}
+
+function isJsonMethod(node, method) {
   const current = unwrap(node);
   return (
     current?.type === "CallExpression" &&
     current.callee?.type === "MemberExpression" &&
-    current.callee.object?.type === "Identifier" &&
-    current.callee.object.name === "JSON" &&
-    current.callee.property?.type === "Identifier" &&
-    current.callee.property.name === "parse"
+    isJsonObject(current.callee.object) &&
+    memberName(current.callee) === method
+  );
+}
+
+function isJsonParse(node) {
+  return isJsonMethod(node, "parse");
+}
+
+function isJsonClone(node) {
+  const current = unwrap(node);
+  return (
+    isJsonParse(current) &&
+    current.arguments[0] &&
+    isJsonMethod(current.arguments[0], "stringify")
   );
 }
 
@@ -68,23 +105,25 @@ function isResponseJson(node) {
   if (current?.type !== "CallExpression") {
     return false;
   }
-  const callee = current.callee;
-  return (
-    callee?.type === "MemberExpression" &&
-    callee.property?.type === "Identifier" &&
-    callee.property.name === "json"
-  );
+  return memberName(current.callee) === "json";
 }
 
 function calleeName(node) {
   if (node?.type === "Identifier") {
     return node.name;
   }
-  if (
-    node?.type === "MemberExpression" &&
-    node.property?.type === "Identifier"
-  ) {
-    return node.property.name;
+  if (node?.type === "MemberExpression") {
+    return memberName(node);
+  }
+  return null;
+}
+
+function schemaObjectName(node) {
+  if (node?.type !== "MemberExpression") {
+    return null;
+  }
+  if (node.object?.type === "Identifier") {
+    return node.object.name;
   }
   return null;
 }
@@ -94,9 +133,14 @@ function isSchemaParseCall(node) {
     return false;
   }
   const name = calleeName(node.callee);
-  return (
-    name === "parse" || name === "safeParse" || name === "parseWireMessage"
-  );
+  if (name === "parseWireMessage") {
+    return true;
+  }
+  if (name !== "parse" && name !== "safeParse" && name !== "safeParseAsync") {
+    return false;
+  }
+  const objectName = schemaObjectName(node.callee);
+  return objectName === "schema" || objectName?.endsWith("Schema") === true;
 }
 
 function enclosingFunction(node) {
@@ -204,6 +248,37 @@ function immediatelyParsed(node) {
   return false;
 }
 
+function thenCallbackParses(node) {
+  let current = node.parent;
+  while (
+    current &&
+    (current.type === "TSAsExpression" ||
+      current.type === "AwaitExpression" ||
+      current.type === "ChainExpression")
+  ) {
+    current = current.parent;
+  }
+  if (
+    current?.type !== "MemberExpression" ||
+    memberName(current) !== "then" ||
+    current.parent?.type !== "CallExpression"
+  ) {
+    return false;
+  }
+  const callback = current.parent.arguments[0];
+  if (
+    callback?.type !== "ArrowFunctionExpression" &&
+    callback?.type !== "FunctionExpression"
+  ) {
+    return false;
+  }
+  const param = callback.params[0];
+  if (param?.type !== "Identifier") {
+    return false;
+  }
+  return valueIsParsed(callback, param.name);
+}
+
 /** @type {import("eslint").Rule.RuleModule} */
 const rule = {
   meta: {
@@ -225,7 +300,10 @@ const rule = {
     }
 
     function check(node) {
-      if (immediatelyParsed(node)) {
+      if (isJsonClone(node)) {
+        return;
+      }
+      if (immediatelyParsed(node) || thenCallbackParses(node)) {
         return;
       }
       const name = assignedName(node);

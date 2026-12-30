@@ -12,6 +12,17 @@ const SLOT_ARRAYS = new Set([
 
 const GUARD_CALLEES = new Set(["validLapDist", "acceptedWrap"]);
 
+const FLIPPED = {
+  "<": ">",
+  ">": "<",
+  "<=": ">=",
+  ">=": "<=",
+  "===": "===",
+  "!==": "!==",
+  "==": "==",
+  "!=": "!=",
+};
+
 function propertyName(node) {
   if (node == null) {
     return null;
@@ -46,31 +57,47 @@ function isSlotArrayExpression(node) {
     return false;
   }
   if (current.type === "Identifier") {
-    return SLOT_ARRAYS.has(current.name);
+    return SLOT_ARRAYS.has(current.name) || aliasIsSlotArray(current);
   }
-  if (current.type === "MemberExpression" && !current.computed) {
+  if (current.type === "MemberExpression") {
+    if (current.computed && current.property.type !== "Literal") {
+      return false;
+    }
     return SLOT_ARRAYS.has(propertyName(current.property));
   }
   return false;
 }
 
-function isSlotRead(node) {
+function isSlotIndexRead(node) {
   const current = unwrap(node);
   if (
-    current == null ||
-    current.type !== "MemberExpression" ||
-    !current.computed
+    current?.type === "MemberExpression" &&
+    current.computed &&
+    isSlotArrayExpression(current.object)
   ) {
+    return true;
+  }
+  return isSlotAtCall(current);
+}
+
+function isSlotAtCall(node) {
+  const current = unwrap(node);
+  if (current?.type !== "CallExpression") {
     return false;
   }
-  return isSlotArrayExpression(current.object);
+  const callee = unwrap(current.callee);
+  return (
+    callee?.type === "MemberExpression" &&
+    propertyName(callee.property) === "at" &&
+    isSlotArrayExpression(callee.object)
+  );
 }
 
 function isTestFile(filename) {
   return (
-    filename.endsWith(".test.ts") ||
-    filename.endsWith(".test.tsx") ||
-    filename.endsWith("test-fixtures.ts")
+    /\.test\.(ts|tsx|mts|cts)$/.test(filename) ||
+    filename.endsWith("test-fixtures.ts") ||
+    filename.endsWith("test-fixtures.mts")
   );
 }
 
@@ -87,6 +114,18 @@ function enclosingFunction(node) {
     current = current.parent;
   }
   return null;
+}
+
+function enclosingScope(node) {
+  return enclosingFunction(node) ?? node;
+}
+
+function programRoot(node) {
+  let current = node;
+  while (current?.parent) {
+    current = current.parent;
+  }
+  return current;
 }
 
 function isUndefinedCheck(node, target) {
@@ -114,43 +153,80 @@ function sameNode(a, b) {
   );
 }
 
-function isSentinelLiteral(node) {
+function numericLiteral(node) {
   const current = unwrap(node);
-  if (
-    current?.type === "Literal" &&
-    (current.value === -1 || current.value === 0 || current.value === 1)
-  ) {
-    return true;
+  if (current?.type === "Literal" && typeof current.value === "number") {
+    return current.value;
   }
   if (
     current?.type === "UnaryExpression" &&
     current.operator === "-" &&
     current.argument.type === "Literal" &&
-    current.argument.value === 1
+    typeof current.argument.value === "number"
   ) {
-    return true;
+    return -current.argument.value;
   }
-  return false;
+  return null;
 }
 
-function isSentinelComparison(node, target) {
+function comparisonAgainst(node, target) {
   const current = unwrap(node);
   if (current == null || current.type !== "BinaryExpression") {
-    return false;
+    return null;
   }
-  const ops = new Set(["===", "!==", "==", "!=", "<", ">", "<=", ">="]);
-  if (!ops.has(current.operator)) {
-    return false;
+  if (FLIPPED[current.operator] == null) {
+    return null;
   }
   const left = unwrap(current.left);
   const right = unwrap(current.right);
   const leftIsTarget = sameNode(left, target);
   const rightIsTarget = sameNode(right, target);
   if (!leftIsTarget && !rightIsTarget) {
+    return null;
+  }
+  const literal = numericLiteral(leftIsTarget ? right : left);
+  if (literal == null) {
+    return null;
+  }
+  return {
+    operator: leftIsTarget ? current.operator : FLIPPED[current.operator],
+    literal,
+  };
+}
+
+/**
+ * True when the comparison can reject the -1 empty slot. An upper bound
+ * such as `dist > 1` or `dist <= 1` does not: -1 still satisfies it or
+ * falls through an early return that only checks the top of the range.
+ */
+function excludesEmptySlot(node, target) {
+  const comparison = comparisonAgainst(node, target);
+  if (comparison == null) {
     return false;
   }
-  const other = leftIsTarget ? right : left;
-  return isSentinelLiteral(other);
+  const { operator, literal } = comparison;
+  if (literal === -1) {
+    return ["===", "!==", "==", "!=", "<=", ">"].includes(operator);
+  }
+  if (literal > 0) {
+    return false;
+  }
+  if (literal === 0) {
+    return ["<", "<=", ">", ">="].includes(operator);
+  }
+  if (operator === "<") {
+    return literal <= 0;
+  }
+  if (operator === "<=") {
+    return literal <= -1;
+  }
+  if (operator === ">") {
+    return literal >= -1 && literal <= 0;
+  }
+  if (operator === ">=") {
+    return literal >= 0;
+  }
+  return false;
 }
 
 function isGuardCall(node, target) {
@@ -193,31 +269,16 @@ function walk(node, visit) {
   }
 }
 
-function identifierGuarded(fn, name) {
+function identifierGuarded(scope, name) {
   let guarded = false;
-  walk(fn.body ?? fn, (node) => {
+  walk(scope.body ?? scope, (node) => {
     if (guarded) {
       return;
     }
     if (node.type === "Identifier" && node.name === name) {
       const parent = node.parent;
-      if (
-        isUndefinedCheck(parent, node) ||
-        isSentinelComparison(parent, node) ||
-        isGuardCall(parent, node)
-      ) {
-        if (isSentinelComparison(parent, node) || isGuardCall(parent, node)) {
-          guarded = true;
-        }
-      }
-      // Number.isFinite(name) alone is not a sentinel guard.
-      if (
-        parent?.type === "CallExpression" &&
-        parent.callee?.type === "MemberExpression" &&
-        parent.callee.object?.name === "Number" &&
-        parent.callee.property?.name === "isFinite"
-      ) {
-        return;
+      if (excludesEmptySlot(parent, node) || isGuardCall(parent, node)) {
+        guarded = true;
       }
     }
     if (node.type === "CallExpression") {
@@ -237,9 +298,9 @@ function identifierGuarded(fn, name) {
   return guarded;
 }
 
-function identifierUsedAsValue(fn, name, declId) {
+function identifierUsedAsValue(scope, name, declId) {
   let used = false;
-  walk(fn.body ?? fn, (node) => {
+  walk(scope.body ?? scope, (node) => {
     if (used) {
       return;
     }
@@ -252,7 +313,7 @@ function identifierUsedAsValue(fn, name, declId) {
     const parent = node.parent;
     if (
       isUndefinedCheck(parent, node) ||
-      isSentinelComparison(parent, node) ||
+      excludesEmptySlot(parent, node) ||
       isGuardCall(parent, node)
     ) {
       return;
@@ -266,9 +327,6 @@ function identifierUsedAsValue(fn, name, declId) {
     ) {
       return;
     }
-    if (parent?.type === "UnaryExpression" && parent.operator === "!") {
-      // !Number.isFinite is handled above; bare !dist is a value use.
-    }
     used = true;
   });
   return used;
@@ -276,7 +334,14 @@ function identifierUsedAsValue(fn, name, declId) {
 
 function assignedName(readNode) {
   let current = readNode.parent;
-  if (current?.type === "ChainExpression") {
+  while (
+    current &&
+    (current.type === "ChainExpression" ||
+      current.type === "TSNonNullExpression" ||
+      current.type === "TSAsExpression" ||
+      current.type === "TSTypeAssertion" ||
+      current.type === "TSSatisfiesExpression")
+  ) {
     current = current.parent;
   }
   if (
@@ -285,11 +350,16 @@ function assignedName(readNode) {
   ) {
     return current.id;
   }
+  if (
+    current?.type === "AssignmentExpression" &&
+    current.left.type === "Identifier"
+  ) {
+    return current.left;
+  }
   return null;
 }
 
-function mapCallbackParam(node) {
-  // dists.map((dist) => ...) where dists is a slot array or came from one.
+function callbackParam(node, methods) {
   const fn = node;
   if (
     fn.type !== "ArrowFunctionExpression" &&
@@ -304,14 +374,11 @@ function mapCallbackParam(node) {
   const callee = unwrap(call.callee);
   if (
     callee?.type !== "MemberExpression" ||
-    propertyName(callee.property) !== "map"
+    !methods.has(propertyName(callee.property))
   ) {
     return null;
   }
-  if (
-    !isSlotArrayExpression(callee.object) &&
-    !aliasIsSlotArray(callee.object)
-  ) {
+  if (!isSlotArrayExpression(callee.object)) {
     return null;
   }
   const param = fn.params[0];
@@ -326,12 +393,12 @@ function aliasIsSlotArray(node) {
   if (current?.type !== "Identifier") {
     return false;
   }
-  const fn = enclosingFunction(current);
-  if (fn == null) {
-    return false;
-  }
+  const scope = enclosingFunction(current) ?? programRoot(current);
   let found = false;
-  walk(fn.body ?? fn, (child) => {
+  walk(scope.body ?? scope, (child) => {
+    if (found) {
+      return;
+    }
     if (
       child.type === "VariableDeclarator" &&
       child.id.type === "Identifier" &&
@@ -340,8 +407,42 @@ function aliasIsSlotArray(node) {
     ) {
       found = true;
     }
+    if (
+      child.type === "VariableDeclarator" &&
+      child.id.type === "ObjectPattern"
+    ) {
+      for (const prop of child.id.properties) {
+        if (
+          prop.type === "Property" &&
+          SLOT_ARRAYS.has(propertyName(prop.key)) &&
+          prop.value.type === "Identifier" &&
+          prop.value.name === current.name
+        ) {
+          found = true;
+        }
+      }
+    }
   });
   return found;
+}
+
+function forOfParam(node) {
+  if (node.type !== "ForOfStatement") {
+    return null;
+  }
+  if (!isSlotArrayExpression(node.right)) {
+    return null;
+  }
+  if (node.left.type === "Identifier") {
+    return node.left;
+  }
+  if (
+    node.left.type === "VariableDeclaration" &&
+    node.left.declarations[0]?.id.type === "Identifier"
+  ) {
+    return node.left.declarations[0].id;
+  }
+  return null;
 }
 
 /** @type {import("eslint").Rule.RuleModule} */
@@ -383,70 +484,89 @@ const rule = {
           return propertyName(obj.property) ?? "CarIdx";
         }
       }
+      if (current?.type === "CallExpression") {
+        const callee = unwrap(current.callee);
+        if (callee?.type === "MemberExpression") {
+          const obj = unwrap(callee.object);
+          if (obj?.type === "Identifier") {
+            return obj.name;
+          }
+          if (obj?.type === "MemberExpression") {
+            return propertyName(obj.property) ?? "CarIdx";
+          }
+        }
+      }
       return "CarIdx";
     }
 
-    return {
-      MemberExpression(node) {
-        if (!isSlotRead(node)) {
+    function checkRead(node) {
+      const parent =
+        node.parent?.type === "ChainExpression"
+          ? node.parent.parent
+          : node.parent;
+      const subject =
+        node.parent?.type === "ChainExpression" ? node.parent : node;
+      if (isUndefinedCheck(parent, subject) || isUndefinedCheck(parent, node)) {
+        return;
+      }
+      if (
+        excludesEmptySlot(parent, subject) ||
+        excludesEmptySlot(parent, node)
+      ) {
+        return;
+      }
+      if (isGuardCall(parent, subject) || isGuardCall(parent, node)) {
+        return;
+      }
+      const declared = assignedName(node);
+      const scope = enclosingScope(node);
+      if (declared && scope) {
+        if (!identifierUsedAsValue(scope, declared.name, declared)) {
           return;
         }
-        const parent =
-          node.parent?.type === "ChainExpression"
-            ? node.parent.parent
-            : node.parent;
-        const subject =
-          node.parent?.type === "ChainExpression" ? node.parent : node;
-        if (
-          isUndefinedCheck(parent, subject) ||
-          isUndefinedCheck(parent, node)
-        ) {
-          return;
-        }
-        if (
-          isSentinelComparison(parent, subject) ||
-          isSentinelComparison(parent, node)
-        ) {
-          return;
-        }
-        if (isGuardCall(parent, subject) || isGuardCall(parent, node)) {
-          return;
-        }
-        const declared = assignedName(node);
-        const fn = enclosingFunction(node);
-        if (declared && fn) {
-          if (!identifierUsedAsValue(fn, declared.name, declared)) {
-            return;
-          }
-          if (identifierGuarded(fn, declared.name)) {
-            return;
-          }
-          report(node, arrayNameOf(node));
+        if (identifierGuarded(scope, declared.name)) {
           return;
         }
         report(node, arrayNameOf(node));
-      },
-      ArrowFunctionExpression(node) {
-        checkMapParam(node);
-      },
-      FunctionExpression(node) {
-        checkMapParam(node);
-      },
-    };
+        return;
+      }
+      report(node, arrayNameOf(node));
+    }
 
-    function checkMapParam(node) {
-      const param = mapCallbackParam(node);
+    function checkBoundParam(param, scope) {
       if (param == null) {
         return;
       }
-      if (!identifierUsedAsValue(node, param.name, param)) {
+      if (!identifierUsedAsValue(scope, param.name, param)) {
         return;
       }
-      if (identifierGuarded(node, param.name)) {
+      if (identifierGuarded(scope, param.name)) {
         return;
       }
       report(param, "CarIdx");
     }
+
+    return {
+      MemberExpression(node) {
+        if (isSlotIndexRead(node)) {
+          checkRead(node);
+        }
+      },
+      CallExpression(node) {
+        if (isSlotAtCall(node)) {
+          checkRead(node);
+        }
+      },
+      ArrowFunctionExpression(node) {
+        checkBoundParam(callbackParam(node, new Set(["map", "forEach"])), node);
+      },
+      FunctionExpression(node) {
+        checkBoundParam(callbackParam(node, new Set(["map", "forEach"])), node);
+      },
+      ForOfStatement(node) {
+        checkBoundParam(forOfParam(node), enclosingScope(node));
+      },
+    };
   },
 };
 

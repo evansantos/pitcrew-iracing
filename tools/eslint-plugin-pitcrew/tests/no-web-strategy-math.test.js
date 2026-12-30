@@ -40,6 +40,14 @@ tester.run("no-web-strategy-math", rule, {
         stepRivals({});
       `,
     },
+    {
+      name: "web .mts may import types from the planner module",
+      filename: "apps/web/lib/strategy.mts",
+      code: `
+        import { type FuelPlan } from "@pitcrew/core/src/fuel-strategy.js";
+        export type Plan = FuelPlan;
+      `,
+    },
   ],
   invalid: [
     {
@@ -67,6 +75,32 @@ tester.run("no-web-strategy-math", rule, {
         import { planFuel } from "@pitcrew/core/src/fuel-strategy.js";
       `,
       errors: [{ messageId: "bannedImport" }, { messageId: "banned" }],
+    },
+    {
+      name: "web .mts production file must not import planFuel",
+      filename: "apps/web/lib/strategy.mts",
+      code: `
+        import { planFuel } from "@pitcrew/core";
+        export const plan = planFuel({});
+      `,
+      errors: [{ messageId: "banned" }],
+    },
+    {
+      name: "web must not re-export planFuel",
+      filename: "apps/web/lib/strategy.ts",
+      code: `
+        export { planFuel } from "@pitcrew/core";
+      `,
+      errors: [{ messageId: "banned" }],
+    },
+    {
+      name: "namespace import of planFuel is a call",
+      filename: "apps/web/lib/strategy.ts",
+      code: `
+        import * as core from "@pitcrew/core";
+        export const plan = core.planFuel({});
+      `,
+      errors: [{ messageId: "banned" }],
     },
   ],
 });

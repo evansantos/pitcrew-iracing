@@ -220,33 +220,43 @@ changing something a user can see. It has its own workflow
 ESLint only runs the review rules below. TypeScript 7 has no compiler
 API yet, so ESLint loads the TypeScript 6 API through
 `tools/eslint-ts6-preload.cjs` and `@typescript/typescript6`. The
-typecheck still uses TypeScript 7.
+typecheck still uses TypeScript 7. Editor ESLint integrations need the
+same preload, or they load the TypeScript 7 API and fail.
 
 CI (`.github/workflows/ci.yml`) runs install,
 typecheck, lint, test, and build on pull requests and on `v2`. It also
 runs a secrets scan, `pnpm audit --audit-level high`, `@pitcrew/core`
 coverage, and a packaged migration check. Local `pnpm test` does not run
-those extra checks. `pnpm test` does run the plugin's RuleTester cases.
+those extra checks. `pnpm test` does run the plugin's RuleTester cases
+and a flat-config integration test.
 
 ## Review lint rules
 
 These rules come from recurring Parker / MCP findings on merged `v2`
 PRs (EVA-104). Each rule has RuleTester tests under
-`tools/eslint-plugin-pitcrew/tests`.
+`tools/eslint-plugin-pitcrew/tests`. They are syntactic checks. They do
+not prove control flow, and they do not prove that a JSON value was
+validated on every path. `apps/web/lib/no-strategy-math.test.ts` stays
+in place as a second scan for planner and rival names.
 
 ### `pitcrew/guard-car-idx-slot`
 
 Catches a read of `CarIdxLapDistPct`, `CarIdxLastLapTime`, or
 `CarIdxLapCompleted` that is used as a distance, lap time, or lap count
 without rejecting a missing index and the `-1` empty-slot sentinel.
-`Number.isFinite` alone is not a guard. From the #43 reviews (MCP on
-`3131024`, Parker on the same head): a leader distance of `-1` was
-passed to `wrapChange` and counted as a crossing. The same empty-slot
-rule is the invariant in this file and in `opponentsFromSlots`.
+`Number.isFinite` alone is not a guard, and an upper-bound check such
+as `dist > 1` is not a guard either. The rule looks at indexed reads,
+`.at()`, aliases of those arrays, `map` / `forEach`, and `for...of`.
+It does not follow every helper or prove that the guard runs before
+the use. From the #43 reviews (MCP on `3131024`, Parker on the same
+head): a leader distance of `-1` was passed to `wrapChange` and counted
+as a crossing. The same empty-slot rule is the invariant in this file
+and in `opponentsFromSlots`.
 
 ### `pitcrew/no-web-strategy-math`
 
-Catches web production code that imports or deep-imports `planFuel`,
+Catches web production `.ts`, `.tsx`, `.mts`, and `.cts` code that
+imports, re-exports, or namespace-calls `planFuel`,
 `playerLapsToFlag`, `timedRaceEndSeconds`, or the rival analysis
 functions. From the #32 review (the fuel card must stay read-only),
 #34 / EVA-54 (ban planner imports, not field names), the #41 review
@@ -257,10 +267,13 @@ math in web"). Tests may still call core to build fixtures.
 
 Catches `JSON.parse` or `response.json()` on the live, ingest, and web
 API paths when the result is not passed to `parseWireMessage` or a
-protocol schema. From the #64 AGENTS.md review, which checked the
-`rawSdkSchema` ingest gate, `parseWireMessage` on the live client, and
-the replay re-parse with `relayRawFrameMessageSchema`. Recording reads
-of already-accepted stored lines stay out of this rule.
+protocol schema (`parse`, `safeParse`, or `safeParseAsync`). From the
+#64 AGENTS.md review, which checked the `rawSdkSchema` ingest gate,
+`parseWireMessage` on the live client, and the replay re-parse with
+`relayRawFrameMessageSchema`. Recording reads of already-accepted
+stored lines stay out of this rule. Server REST bodies decoded by
+Fastify are also out of scope. Seeing a schema call in the same
+function is not a proof that every path validated the value.
 
 One package. Use Turbo so workspace dependencies rebuild first.
 `pnpm --filter @pitcrew/<pkg> test` skips that build: on a fresh checkout

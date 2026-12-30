@@ -71,6 +71,24 @@ tester.run("require-wire-parse", rule, {
         const parsed = JSON.parse(text) as { type?: string };
       `,
     },
+    {
+      name: "local clone via JSON.parse(JSON.stringify) is not wire input",
+      filename: "apps/web/lib/api.ts",
+      code: `
+        function clone(value) {
+          return JSON.parse(JSON.stringify(value));
+        }
+      `,
+    },
+    {
+      name: "safeParseAsync counts as schema validation",
+      filename: "apps/web/lib/api.ts",
+      code: `
+        async function load(schema, response) {
+          return schema.safeParseAsync(await response.json());
+        }
+      `,
+    },
   ],
   invalid: [
     {
@@ -102,6 +120,28 @@ tester.run("require-wire-parse", rule, {
         async function load(response) {
           const page = await response.json();
           return page.frames;
+        }
+      `,
+      errors: [{ messageId: "unparsed" }],
+    },
+    {
+      name: "JSON.parse through globalThis still needs a schema",
+      filename: "apps/web/lib/live/connection.ts",
+      code: `
+        function onMessage(event) {
+          const input = globalThis.JSON.parse(event.data);
+          return input.payload;
+        }
+      `,
+      errors: [{ messageId: "unparsed" }],
+    },
+    {
+      name: "web .mts JSON.parse still needs parseWireMessage",
+      filename: "apps/web/lib/live/connection.mts",
+      code: `
+        function onMessage(event) {
+          const input = JSON.parse(event.data);
+          return input.payload;
         }
       `,
       errors: [{ messageId: "unparsed" }],

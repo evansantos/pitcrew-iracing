@@ -93,6 +93,33 @@ tester.run("guard-car-idx-slot", rule, {
         const d0 = f.CarIdxLapDistPct[0] ?? 0;
       `,
     },
+    {
+      name: "aliased array slot is guarded with a lower bound",
+      filename: "packages/core/src/lap-tracker.ts",
+      code: `
+        function leaderDist(frame, leaderCarIdx) {
+          const dists = frame.CarIdxLapDistPct;
+          const dist = dists?.[leaderCarIdx];
+          if (dist === undefined || dist < 0 || dist > 1) {
+            return null;
+          }
+          return dist;
+        }
+      `,
+    },
+    {
+      name: "explicit -1 check guards a slot",
+      filename: "packages/core/src/lap-tracker.ts",
+      code: `
+        function sample(frame, idx) {
+          const dist = frame.CarIdxLapDistPct[idx];
+          if (dist === undefined || dist === -1) {
+            return null;
+          }
+          return dist;
+        }
+      `,
+    },
   ],
   invalid: [
     {
@@ -142,6 +169,31 @@ tester.run("guard-car-idx-slot", rule, {
       code: `
         function clocks(frame) {
           return frame.CarIdxLapDistPct.map((dist) => dist + 1);
+        }
+      `,
+      errors: [{ messageId: "unguarded" }],
+    },
+    {
+      name: "MCP: upper-bound-only check still lets -1 reach wrapChange",
+      filename: "packages/core/src/lap-tracker.ts",
+      code: `
+        function carCrossed(prev, frame, i) {
+          const dist = frame.CarIdxLapDistPct?.[i];
+          if (dist === undefined || !Number.isFinite(dist) || dist > 1) {
+            return null;
+          }
+          return wrapChange(prev, dist);
+        }
+      `,
+      errors: [{ messageId: "unguarded" }],
+    },
+    {
+      name: "indexed read through an aliased CarIdx array",
+      filename: "packages/core/src/lap-tracker.ts",
+      code: `
+        function jump(frame, i) {
+          const arr = frame.CarIdxLapDistPct;
+          return wrapChange(0.9, arr[i]);
         }
       `,
       errors: [{ messageId: "unguarded" }],
