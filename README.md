@@ -187,4 +187,5 @@ The web app signs users in with Clerk. Copy `apps/web/.env.example` to `apps/web
 
 For the server to accept the web app's tokens, set the server's `AUTH_ISSUER` to the same Clerk instance and `AUTH_AUTHORIZED_PARTIES` to the web origin (for example `http://localhost:3000`). `/sessions` needs a signed-in user and sends a signed-out visitor to `/<locale>/sign-in`. Clerk's own sign-in screens are in English for now.
 
-Biome is the only linter and formatter. `pnpm lint` is `biome check`.
+Biome is the formatter. `pnpm lint` runs `biome check` and the local
+ESLint review rules in `eslint.config.mjs`.

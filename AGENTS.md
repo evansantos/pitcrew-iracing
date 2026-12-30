@@ -215,12 +215,52 @@ pnpm proof
 changing something a user can see. It has its own workflow
 (`.github/workflows/proof.yml`), so green CI says nothing about it.
 
-`pnpm lint` is `biome check .`. Biome is the only linter and formatter
-(`pnpm format` writes). CI (`.github/workflows/ci.yml`) runs install,
+`pnpm lint` runs `biome check .` and then the local ESLint plugin in
+`eslint.config.mjs`. Biome is the formatter (`pnpm format` writes).
+ESLint only runs the review rules below. TypeScript 7 has no compiler
+API yet, so ESLint loads the TypeScript 6 API through
+`tools/eslint-ts6-preload.cjs` and `@typescript/typescript6`. The
+typecheck still uses TypeScript 7.
+
+CI (`.github/workflows/ci.yml`) runs install,
 typecheck, lint, test, and build on pull requests and on `v2`. It also
 runs a secrets scan, `pnpm audit --audit-level high`, `@pitcrew/core`
 coverage, and a packaged migration check. Local `pnpm test` does not run
-those extra checks.
+those extra checks. `pnpm test` does run the plugin's RuleTester cases.
+
+## Review lint rules
+
+These rules come from recurring Parker / MCP findings on merged `v2`
+PRs (EVA-104). Each rule has RuleTester tests under
+`tools/eslint-plugin-pitcrew/tests`.
+
+### `pitcrew/guard-car-idx-slot`
+
+Catches a read of `CarIdxLapDistPct`, `CarIdxLastLapTime`, or
+`CarIdxLapCompleted` that is used as a distance, lap time, or lap count
+without rejecting a missing index and the `-1` empty-slot sentinel.
+`Number.isFinite` alone is not a guard. From the #43 reviews (MCP on
+`3131024`, Parker on the same head): a leader distance of `-1` was
+passed to `wrapChange` and counted as a crossing. The same empty-slot
+rule is the invariant in this file and in `opponentsFromSlots`.
+
+### `pitcrew/no-web-strategy-math`
+
+Catches web production code that imports or deep-imports `planFuel`,
+`playerLapsToFlag`, `timedRaceEndSeconds`, or the rival analysis
+functions. From the #32 review (the fuel card must stay read-only),
+#34 / EVA-54 (ban planner imports, not field names), the #41 review
+("the web app computes no strategy"), and the #76 review ("no rival
+math in web"). Tests may still call core to build fixtures.
+
+### `pitcrew/require-wire-parse`
+
+Catches `JSON.parse` or `response.json()` on the live, ingest, and web
+API paths when the result is not passed to `parseWireMessage` or a
+protocol schema. From the #64 AGENTS.md review, which checked the
+`rawSdkSchema` ingest gate, `parseWireMessage` on the live client, and
+the replay re-parse with `relayRawFrameMessageSchema`. Recording reads
+of already-accepted stored lines stay out of this rule.
 
 One package. Use Turbo so workspace dependencies rebuild first.
 `pnpm --filter @pitcrew/<pkg> test` skips that build: on a fresh checkout

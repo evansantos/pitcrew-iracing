@@ -10,13 +10,17 @@
     "dev": "turbo run dev",
     "build": "turbo run build",
     "typecheck": "turbo run typecheck",
-    "test": "turbo run test",
-    "lint": "biome check .",
+    "test": "turbo run test && pnpm test:eslint-plugin",
+    "test:eslint-plugin": "node --require ./tools/eslint-ts6-preload.cjs --test tools/eslint-plugin-pitcrew/tests/*.test.js",
+    "lint": "biome check . && node --require ./tools/eslint-ts6-preload.cjs ./node_modules/eslint/bin/eslint.js .",
     "format": "biome check --write .",
     "proof": "pnpm --filter @pitcrew/proof proof"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.9",
+    "@typescript-eslint/parser": "^8.79.0",
+    "@typescript/typescript6": "^6.0.2",
+    "eslint": "^10.17.0",
     "turbo": "^2.11.13",
     "typescript": "^7.0.2"
   },
