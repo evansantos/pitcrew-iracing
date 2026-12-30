@@ -1692,6 +1692,178 @@ describe("leader clocks", () => {
     const empty = stepTracker(initialTrackerState(), frame(0, -1)).state;
     expect(empty.cars).toEqual([null]);
   });
+
+  it("a duplicate frame between two normal frames keeps the crossing state", () => {
+    // SessionTime 1.0 records the crossing. Repeating that sample (dt 0)
+    // must leave lastCrossS in place. Without the fix, acceptedWrap
+    // returns null and updateCars builds a fresh clock with lastCrossS
+    // null.
+    let state = initialTrackerState();
+    const frame = (timeS: number, dist: number): TrackerFrame => ({
+      SessionTime: timeS,
+      Lap: dist < 0.5 && timeS >= 1 ? 2 : 1,
+      LapDistPct: dist,
+      FuelLevel: 10,
+      OnPitRoad: false,
+      CarIdxLapDistPct: [dist],
+    });
+    for (const [t, d] of [
+      [0, 0.96],
+      [0.5, 0.99],
+      [1, 0.02],
+      [1.5, 0.04],
+    ] as const) {
+      state = stepTracker(state, frame(t, d)).state;
+    }
+    const crossedAt = state.cars[0]?.lastCrossS;
+    expect(crossedAt).toBeCloseTo(0.6666666666666666, 9);
+    const duplicate = stepTracker(state, frame(1.5, 0.04)).state;
+    expect(duplicate.cars[0]?.lastCrossS).toBe(crossedAt);
+    expect(duplicate.cars[0]?.lastDist).toBe(0.04);
+    expect(duplicate.cars[0]?.lastTimeS).toBe(1.5);
+    const next = stepTracker(duplicate, frame(2, 0.06)).state;
+    expect(next.cars[0]?.lastCrossS).toBe(crossedAt);
+  });
+
+  it("a lap crossing right after a duplicate frame is still credited once", () => {
+    // A dt 0 repeat sits between the sample before the line and the
+    // crossing. That wrap must still be credited once. A later lap after
+    // the same duplicate must still record one lap time. Without the fix
+    // the duplicate drops lastCrossS, so the later wrap cannot measure
+    // the lap.
+    const samples: Array<readonly [number, number]> = [];
+    let timeS = 0;
+    let dist = 0.1;
+    for (let i = 0; i < 50; i += 1) {
+      samples.push([timeS, dist]);
+      timeS += 0.5;
+      dist += 0.04;
+      if (dist >= 1) {
+        dist -= 1;
+      }
+    }
+    const frame = (sampleTimeS: number, sampleDist: number): TrackerFrame => ({
+      SessionTime: sampleTimeS,
+      Lap: sampleDist < 0.5 && sampleTimeS >= 2 ? 3 : 2,
+      LapDistPct: sampleDist,
+      FuelLevel: 10,
+      OnPitRoad: false,
+      CarIdxLapDistPct: [sampleDist],
+    });
+    const play = (
+      rows: readonly (readonly [number, number])[],
+    ): ReturnType<typeof trackLaps> =>
+      trackLaps(
+        rows.map(([sampleTimeS, sampleDist]) => frame(sampleTimeS, sampleDist)),
+      );
+    const baseline = play(samples);
+    expect(baseline.state.cars[0]?.lapTimes).toHaveLength(1);
+    const firstCrossAt = samples.findIndex((sample, index) => {
+      const prev = samples[index - 1];
+      return prev !== undefined && prev[1] > 0.9 && sample[1] < 0.1;
+    });
+    expect(firstCrossAt).toBeGreaterThan(0);
+    const crossed = play(samples.slice(0, firstCrossAt + 1));
+    expect(crossed.state.cars[0]?.lastCrossS).not.toBeNull();
+    const beforeLine = samples[firstCrossAt - 1] as readonly [number, number];
+    const line = samples[firstCrossAt] as readonly [number, number];
+    const rightAfter = play([
+      ...samples.slice(0, firstCrossAt),
+      beforeLine,
+      line,
+    ]);
+    expect(rightAfter.state.cars[0]?.lastCrossS).toBeCloseTo(
+      crossed.state.cars[0]?.lastCrossS ?? Number.NaN,
+      9,
+    );
+    expect(
+      rightAfter.events.filter((event) => event.type === "lap_completed"),
+    ).toHaveLength(1);
+    const withDuplicate = play([
+      ...samples.slice(0, firstCrossAt + 1),
+      samples[firstCrossAt] as readonly [number, number],
+      ...samples.slice(firstCrossAt + 1),
+    ]);
+    expect(withDuplicate.state.cars[0]?.lapTimes).toEqual(
+      baseline.state.cars[0]?.lapTimes,
+    );
+    expect(withDuplicate.state.cars[0]?.lastCrossS).toBeCloseTo(
+      baseline.state.cars[0]?.lastCrossS ?? Number.NaN,
+      9,
+    );
+    expect(
+      withDuplicate.events.filter((event) => event.type === "lap_completed"),
+    ).toHaveLength(
+      baseline.events.filter((event) => event.type === "lap_completed").length,
+    );
+  });
+
+  it("a backwards SessionTime still resets the car clock", () => {
+    let state = initialTrackerState();
+    const frame = (timeS: number, dist: number): TrackerFrame => ({
+      SessionTime: timeS,
+      Lap: 1,
+      LapDistPct: dist,
+      FuelLevel: 10,
+      OnPitRoad: false,
+      CarIdxLapDistPct: [dist],
+    });
+    for (const [t, d] of [
+      [0, 0.96],
+      [0.5, 0.99],
+      [1, 0.02],
+    ] as const) {
+      state = stepTracker(state, frame(t, d)).state;
+    }
+    expect(state.cars[0]?.lastCrossS).not.toBeNull();
+    state = stepTracker(state, frame(0.7, 0.03)).state;
+    expect(state.cars[0]?.lastCrossS).toBeNull();
+    expect(state.lap.reasons).toContain("time_gap");
+  });
+
+  it("a duplicate frame after the leader crosses still lets the flag see that crossing", () => {
+    // Without the duplicate, the flag one sample after the leader's
+    // crossing sets leaderTaken. Dropping lastCrossS on dt 0 made that
+    // check fail and left the extra lap in place.
+    const at = (
+      timeS: number,
+      player: number,
+      leader: number,
+      flag: boolean,
+    ): TrackerFrame => ({
+      SessionTime: timeS,
+      Lap: player < 0.5 && timeS > 1.5 ? 10 : 9,
+      LapDistPct: player,
+      FuelLevel: 20,
+      SessionNum: 2,
+      SessionState: SDK_STATE_RACING,
+      SessionFlags: flag ? GREEN_FLAGS | SDK_CHECKERED : GREEN_FLAGS,
+      SessionLapsRemainEx: flag ? 0 : 5,
+      OnPitRoad: false,
+      CarIdxLapDistPct: [player, leader],
+      CarIdxPosition: [2, 1],
+    });
+    const crossed = [
+      at(0, 0.9, 0.96, false),
+      at(0.5, 0.94, 0.99, false),
+      at(1, 0.97, 0.02, false),
+      at(1.5, 0.99, 0.04, false),
+    ];
+    const flagFrame = at(2, 0.01, 0.06, true);
+    const withDuplicate = trackLaps(
+      [...crossed, crossed[3] as TrackerFrame, flagFrame],
+      { playerCarIdx: PLAYER },
+    );
+    expect(withDuplicate.state.checkered).toEqual({
+      finished: false,
+      leaderTaken: true,
+    });
+    expect(lapsLeft(withDuplicate.state, flagFrame)).toMatchObject({
+      kind: "checkered",
+      lapsRemaining: 1,
+      finished: false,
+    });
+  });
 });
 
 // iRacing SDK header values, written out here so the tests do not lean on the

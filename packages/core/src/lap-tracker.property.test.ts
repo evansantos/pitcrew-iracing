@@ -9,10 +9,11 @@
  * Known open bugs are excluded from the passing properties. Each pin first
  * checks setup in a passing test, then asserts the specific broken state
  * observed on this head and names the desired state:
- *   EVA-99 dt 0 clock reset. Local yellow is pinned as current behavior;
- *   whether only a full-course caution should count is still EVA-63.
+ *   Local yellow is pinned as current behavior; whether only a full-course
+ *   caution should count is still EVA-63 (EVA-99 item 1, left open).
  * EVA-98 is fixed: inheriting P1 after a dropped flag returns stays
  * unfinished with 1 lap.
+ * EVA-99 dt 0 is fixed: a duplicate SessionTime keeps lastCrossS.
  * EVA-100 is fixed: a lap with a dropped-frame gap is marked bridged.
  *
  * Generated races keep the player behind the leader so the flag can be
@@ -198,7 +199,7 @@ function monotonicityAllowed(
   if (truth.flagShowing !== prevTruth.flagShowing) {
     return true;
   }
-  if (truth.timeGap || truth.dt === 0) {
+  if (truth.timeGap) {
     return true;
   }
   if (next.status === "ok" && next.kind === "timed") {
@@ -222,7 +223,7 @@ describe("lap tracker properties (EVA-101)", () => {
    * - SessionLapsRemainEx itself increased
    * - the checkered bit dropped or returned (a returning flag is first
    *   sight for finishing, and can add a lap)
-   * - a time gap or a dt 0 sample (clocks reset; EVA-99 errs long)
+   * - a time gap (clocks reset)
    * - kind `timed`, whose estimate moves with measured lap times
    * - SessionFlags changed (caution / yellow / checkered)
    * Otherwise a green lap-limited or checkered count is non-increasing:
@@ -718,9 +719,7 @@ describe("known open bugs pinned for later fixes", () => {
     expect(state.cars[0]?.lastDist).toBe(0.02);
   });
 
-  it("EVA-99: observed dt 0 frame clears the car clock's last crossing", () => {
-    // Observed: lastCrossS becomes null. Desired: the dt 0 sample is a
-    // no-op and lastCrossS stays at the recorded crossing.
+  it("EVA-99: a dt 0 frame keeps the car clock's last crossing", () => {
     let state = initialTrackerState({ playerCarIdx: PLAYER_CAR_IDX });
     for (const sample of [
       dt0Frame(0, 0.96),
@@ -733,7 +732,8 @@ describe("known open bugs pinned for later fixes", () => {
     const crossedAt = state.cars[0]?.lastCrossS;
     expect(crossedAt).not.toBeNull();
     state = stepTracker(state, dt0Frame(0.3, 0.02)).state;
-    expect(state.cars[0]?.lastCrossS).toBeNull();
+    expect(state.cars[0]?.lastCrossS).toBe(crossedAt);
+    expect(state.cars[0]?.lastDist).toBe(0.02);
   });
 
   it("EVA-99: local yellow currently marks the other car's lap as caution", () => {

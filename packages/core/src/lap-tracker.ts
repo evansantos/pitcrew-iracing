@@ -761,7 +761,8 @@ function validLapDist(dist: number): boolean {
 /**
  * Wrap the car clock accepts: 0 for forward progress on the same lap, 1 for
  * a line crossing. Null when the sample is out of range, late, backward, or
- * farther than `maxDistanceStep`.
+ * farther than `maxDistanceStep`. A dt 0 sample never reaches here:
+ * `updateCars` keeps the previous clock.
  */
 function acceptedWrap(
   previous: CarClock,
@@ -996,14 +997,26 @@ function updateCars(
 ): readonly (CarClock | null)[] {
   const dists = frame.CarIdxLapDistPct;
   const onCaution = cautionShows(frame);
+  const time = frame.SessionTime;
   if (dists === undefined) {
+    // A duplicate timestamp is a no-op for the clocks, including a caution
+    // mark the next real frame can still apply.
+    if (cars.some((clock) => clock !== null && clock.lastTimeS === time)) {
+      return cars;
+    }
     return onCaution ? markCarsOnCaution(cars) : cars;
   }
-  const time = frame.SessionTime;
   return dists.map((dist, carIdx): CarClock | null => {
     const previous = cars[carIdx] ?? null;
     const lapTimes = previous?.lapTimes ?? [];
     const onPit = carOnPitRoad(frame, options, carIdx);
+    // Same SessionTime as the last accepted sample: a duplicate frame.
+    // acceptedWrap rejects dt 0, and treating that as a gap would rebuild
+    // the clock and drop lastCrossS. Keep the clock; the next real frame
+    // still sees the crossing. Negative dt still falls through and resets.
+    if (previous !== null && time === previous.lastTimeS) {
+      return previous;
+    }
     if (!validLapDist(dist)) {
       // Ignore the sample. Clearing the clock would lose a finish the flag
       // has not caught up with yet. A caution bit still belongs to the lap
