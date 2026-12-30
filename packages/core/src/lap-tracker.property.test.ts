@@ -90,13 +90,16 @@ function walkRace(race: GeneratedRace): {
   left: LapsLeft[];
   finished: boolean[];
   planOk: number;
+  sessionChangeWithPlan: boolean;
 } {
   let state = initialTrackerState({ playerCarIdx: race.playerCarIdx });
   const left: LapsLeft[] = [];
   const finished: boolean[] = [];
   let planOk = 0;
+  let sessionChangeWithPlan = false;
   let prevSession = race.frames[0]?.SessionNum;
   for (const frame of race.frames) {
+    const hadCheckeredPlan = state.lastCheckered !== null;
     const step = stepTracker(state, frame);
     state = step.state;
     if (
@@ -104,6 +107,9 @@ function walkRace(race: GeneratedRace): {
       prevSession !== undefined &&
       frame.SessionNum !== prevSession
     ) {
+      if (hadCheckeredPlan) {
+        sessionChangeWithPlan = true;
+      }
       expect(state.checkered).toBeNull();
       expect(state.lastCheckered).toBeNull();
     }
@@ -164,7 +170,7 @@ function walkRace(race: GeneratedRace): {
       expect(Number.isFinite(median.liters)).toBe(true);
     }
   }
-  return { left, finished, planOk };
+  return { left, finished, planOk, sessionChangeWithPlan };
 }
 
 function monotonicityAllowed(
@@ -253,14 +259,20 @@ describe("lap tracker properties (EVA-101)", () => {
       await fc.assert(
         fc.property(raceSpecArb, (spec) => {
           const race = generateRace(spec);
-          const { left, finished, planOk } = walkRace(race);
+          const {
+            left,
+            finished,
+            planOk,
+            sessionChangeWithPlan: clearedPlan,
+          } = walkRace(race);
           if (planOk > 0) {
             planOkRuns += 1;
           }
+          if (clearedPlan) {
+            sessionChangeWithPlan += 1;
+          }
           let sawCrossing = false;
-          let sawCheckeredPlan = false;
           let inheritBeforeCross = false;
-          let sessionClearedPlan = false;
           for (let i = 0; i < race.frames.length; i += 1) {
             const frame = race.frames[i];
             const truth = race.truth[i];
@@ -308,15 +320,6 @@ describe("lap tracker properties (EVA-101)", () => {
             ) {
               inheritBeforeCross = true;
             }
-            if (
-              frame.SessionNum !== race.frames[0]?.SessionNum &&
-              sawCheckeredPlan
-            ) {
-              sessionClearedPlan = true;
-            }
-            if (finished[i] === true || truth.leaderTookFlag) {
-              sawCheckeredPlan = true;
-            }
             if (frame.CarIdxPosition?.[0] !== 1) {
               followerFrames += 1;
             }
@@ -353,9 +356,6 @@ describe("lap tracker properties (EVA-101)", () => {
           if (inheritBeforeCross) {
             lateFinishHoldRuns += 1;
           }
-          if (sessionClearedPlan) {
-            sessionChangeWithPlan += 1;
-          }
         }),
         fcParams(),
       );
@@ -363,19 +363,23 @@ describe("lap tracker properties (EVA-101)", () => {
       expect(checked / seen).toBeGreaterThan(0.5);
       expect(followerFrames).toBeGreaterThan(0);
       expect(postFlagFrames).toBeGreaterThan(0);
-      expect(lateFinishHoldRuns).toBeGreaterThanOrEqual(
-        Math.max(4, Math.floor(numRuns / 12)),
-      );
-      expect(dropAfterCrossing).toBeGreaterThan(0);
-      expect(dt0AfterCrossing).toBeGreaterThan(0);
-      expect(dt0NearCrossing).toBeGreaterThan(0);
-      expect(sameTimeFlagChanges).toBeGreaterThan(0);
-      expect(sessionChangeWithPlan).toBeGreaterThan(0);
-      // Across seeds 1, 7, 42, 2026 and the CI seed, at least 47 of 48
-      // runs reached planFuel ok. Keep a floor well below that.
-      expect(planOkRuns).toBeGreaterThanOrEqual(
-        Math.max(16, Math.floor(numRuns * 0.7)),
-      );
+      // Coverage floors need the CI sample. Smaller manual FC_NUM_RUNS
+      // values can miss a rare event even when the generators are healthy.
+      if (numRuns >= CI_RUNS) {
+        expect(lateFinishHoldRuns).toBeGreaterThanOrEqual(
+          Math.max(1, Math.floor(numRuns / 12)),
+        );
+        expect(dropAfterCrossing).toBeGreaterThan(0);
+        expect(dt0AfterCrossing).toBeGreaterThan(0);
+        expect(dt0NearCrossing).toBeGreaterThan(0);
+        expect(sameTimeFlagChanges).toBeGreaterThan(0);
+        expect(sessionChangeWithPlan).toBeGreaterThan(0);
+        // Across seeds 1, 7, 42, 2026 and the CI seed, at least 47 of 48
+        // runs reached planFuel ok. Keep a floor well below that.
+        expect(planOkRuns).toBeGreaterThanOrEqual(
+          Math.max(1, Math.floor(numRuns * 0.7)),
+        );
+      }
     },
     walkTimeoutMs,
   );

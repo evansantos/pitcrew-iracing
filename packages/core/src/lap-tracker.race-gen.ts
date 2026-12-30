@@ -532,12 +532,13 @@ export function generateRace(input: RaceSpec): GeneratedRace {
 
     let emitPositions = positions;
     if (inheritArmed && returned && flagShowing) {
+      const playerPos = positions[0] ?? 1;
       emitPositions = positions.map((pos, idx) => {
         if (idx === 0) {
           return 1;
         }
         if (pos === 1) {
-          return 2;
+          return playerPos;
         }
         return pos;
       });
