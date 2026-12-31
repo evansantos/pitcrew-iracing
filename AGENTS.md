@@ -214,7 +214,10 @@ that original placeholder when it reuses another open recording. That
 finish is not a key change. If attaching or creating that key hits
 `sessions_owner_iracing_key_uidx`, the recorder uses the open row
 `findOwnedSessionByIracingKey` returns. A lap-restart split that loses
-that race routes the restart onto the winning row.
+that race routes the restart onto the winning row. The split remaps
+onto that winner only while the row is still open, using the same
+finish, split, and epoch checks as a `session.info` map. If the winner
+ends first, the split opens a fresh recording for the key.
 
 A later event that reuses an open key and drops `Lap` by more than two
 starts a clean recording so those two events do not mix lap rows. A

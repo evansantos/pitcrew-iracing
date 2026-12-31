@@ -1561,8 +1561,15 @@ export class SessionRecorder {
         key,
       );
       if (open !== null) {
-        this.remapSplitSocket(message, previousId, open.id);
-        return open.id;
+        return this.adoptSplitRecording(
+          message,
+          previousId,
+          mapped,
+          key,
+          open.id,
+          infoMessage,
+          false,
+        );
       }
     }
     await this.finish(
@@ -1597,29 +1604,107 @@ export class SessionRecorder {
       }
       recordingId = winner.id;
     }
-    await markRecording(
-      this.db,
-      message.ownerUserId,
+    return this.adoptSplitRecording(
+      message,
+      previousId,
+      mapped,
+      key,
       recordingId,
-      recordingPrefix(message.ownerUserId, recordingId),
+      infoMessage,
+      true,
     );
-    for (const socket of mapped) {
-      if (!this.lastSessionInfo.has(socket)) {
+  }
+
+  /**
+   * Maps the split onto a recording only while that row is still open.
+   * The winner can end or split after the unique-key lookup, so this waits
+   * out a finish or split, holds the epoch, and remaps in the same
+   * continuation as the live-row check (EVA-118, EVA-124).
+   */
+  private async adoptSplitRecording(
+    message: IngestedMessage,
+    previousId: string,
+    mapped: string[],
+    key: string,
+    candidateId: string,
+    infoMessage: IngestedMessage,
+    storeSessionInfo: boolean,
+  ): Promise<string> {
+    let currentId = candidateId;
+    let stored = storeSessionInfo;
+    for (;;) {
+      const ending = this.finishing.get(currentId);
+      if (ending !== undefined) {
+        await this.waitForFinish(message, ending);
         continue;
       }
-      const current = this.socketRecording.get(socket);
-      if (current !== undefined && current !== previousId) {
+      const inflight =
+        currentId === previousId ? undefined : this.splits.get(currentId);
+      if (inflight !== undefined) {
+        currentId = await this.waitForSplit(message, inflight);
+        stored = true;
         continue;
       }
-      this.socketRecording.set(socket, recordingId);
+      await markRecording(
+        this.db,
+        message.ownerUserId,
+        currentId,
+        recordingPrefix(message.ownerUserId, currentId),
+      );
+      const watchedId = currentId;
+      const epoch = this.holdRecordingEpoch(watchedId);
+      try {
+        const current = await getSessionForOwner(
+          this.db,
+          message.ownerUserId,
+          watchedId,
+        );
+        if (this.recordingLookupMoved(watchedId, epoch)) {
+          continue;
+        }
+        if (current !== null && current.endedAt === null) {
+          for (const socket of mapped) {
+            if (!this.lastSessionInfo.has(socket)) {
+              continue;
+            }
+            const mappedId = this.socketRecording.get(socket);
+            if (mappedId !== undefined && mappedId !== previousId) {
+              continue;
+            }
+            this.socketRecording.set(socket, watchedId);
+          }
+          this.remapSplitSocket(message, previousId, watchedId);
+          if (stored) {
+            await this.append(
+              message.ownerUserId,
+              watchedId,
+              JSON.stringify(infoMessage.message),
+            );
+          }
+          return watchedId;
+        }
+        const open = await findOwnedSessionByIracingKey(
+          this.db,
+          message.ownerUserId,
+          key,
+        );
+        if (this.recordingLookupMoved(watchedId, epoch)) {
+          continue;
+        }
+        if (open !== null) {
+          currentId = open.id;
+          stored = true;
+          continue;
+        }
+        if (this.recordingLookupMoved(watchedId, epoch)) {
+          continue;
+        }
+        currentId = await this.createRecordingForKey(infoMessage, key);
+        stored = true;
+      } finally {
+        this.releaseRecordingEpoch(watchedId);
+      }
     }
-    this.remapSplitSocket(message, previousId, recordingId);
-    await this.append(
-      message.ownerUserId,
-      recordingId,
-      JSON.stringify(infoMessage.message),
-    );
-    return recordingId;
   }
 
   /** Maps this socket to the split recording unless it released or moved on. */

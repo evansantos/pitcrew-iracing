@@ -6111,6 +6111,162 @@ describe("session recordings", () => {
     }
   }, 15_000);
 
+  it("opens a fresh recording when the split winner ends before the remap", async () => {
+    const { owner, device, session } = await recordingFor(
+      "clerk_split_winner_ended",
+    );
+    const store = new MemoryObjectStore();
+    const errors: string[] = [];
+    const log = {
+      error(_payload: unknown, message?: string) {
+        errors.push(message ?? "error");
+      },
+      info() {},
+      warn() {},
+    } as unknown as FastifyBaseLogger;
+    const heldMark = holdNextMarkRecording(database.db);
+    const recorder = new SessionRecorder(heldMark.db, store, log, 1024 * 1024);
+    const spa = infoMessage(session.id, 0, 1);
+    await recorder.accept(ingested(owner.id, device.id, spa));
+    for (const [seq, lap, time] of [
+      [1, 1, -1],
+      [2, 2, 92],
+      [3, 3, 93],
+      [4, 4, 94],
+      [5, 5, 95],
+    ] as const) {
+      await recorder.accept(
+        ingested(owner.id, device.id, rawFrame(session.id, seq, lap, time)),
+      );
+    }
+    await recorder.settled();
+
+    const other = await createSession(database.db, {
+      ownerUserId: owner.id,
+      relayDeviceId: device.id,
+      trackName: "unknown",
+      carName: "unknown",
+      sessionType: "unknown",
+      startedAt: new Date("2026-06-01T13:00:00.000Z"),
+      recordingObjectKey: null,
+    });
+    const drainHeld = latch();
+    const drainGate = latch();
+    let holdDrain = false;
+    const drainTarget = recorder as unknown as {
+      drain: (
+        ownerUserId: string,
+        sessionId: string,
+        keep: () => boolean,
+      ) => Promise<void>;
+    };
+    const originalDrain = drainTarget.drain.bind(recorder);
+    drainTarget.drain = async (ownerUserId, sessionId, keep) => {
+      if (holdDrain && sessionId === session.id) {
+        holdDrain = false;
+        drainHeld.open();
+        await drainGate.wait;
+      }
+      return originalDrain(ownerUserId, sessionId, keep);
+    };
+    try {
+      holdDrain = true;
+      recorder.accept(
+        ingested(owner.id, device.id, rawFrame(session.id, 6, 1, -1)),
+      );
+      await drainHeld.wait;
+      recorder.accept(
+        ingested(owner.id, device.id, infoMessage(other.id, 0, 1)),
+      );
+      for (let step = 0; step < 1000; step += 1) {
+        const rows = await listSessionsForOwner(database.db, owner.id);
+        if (
+          rows.find((row) => row.id === other.id)?.iracingSessionKey ===
+          iracingSessionKey(sessionPayload(spa))
+        ) {
+          break;
+        }
+        await new Promise((resolve) => {
+          setImmediate(resolve);
+        });
+        if (step === 999) {
+          throw new Error("claiming connection did not attach the key");
+        }
+      }
+      heldMark.arm();
+      drainGate.open();
+      await heldMark.held;
+      recorder.accept(
+        ingested(owner.id, device.id, infoMessage(other.id, 1, 2)),
+      );
+      for (let step = 0; step < 1000; step += 1) {
+        const rows = await listSessionsForOwner(database.db, owner.id);
+        if (rows.find((row) => row.id === other.id)?.endedAt !== null) {
+          break;
+        }
+        await new Promise((resolve) => {
+          setImmediate(resolve);
+        });
+        if (step === 999) {
+          throw new Error("winner recording did not end");
+        }
+      }
+      heldMark.release();
+      await recorder.settled();
+      recorder.accept(
+        ingested(owner.id, device.id, rawFrame(session.id, 7, 2, 82)),
+      );
+      await recorder.settled();
+      await recorder.flushAll();
+
+      expect(errors).toEqual([]);
+      const rows = await listSessionsForOwner(database.db, owner.id);
+      expect(rows.find((row) => row.id === session.id)?.endedAt).not.toBeNull();
+      expect(rows.find((row) => row.id === other.id)?.endedAt).not.toBeNull();
+      const open = rows.filter(
+        (row) =>
+          row.endedAt === null &&
+          row.iracingSessionKey === iracingSessionKey(sessionPayload(spa)),
+      );
+      expect(open).toHaveLength(1);
+      expect(open[0]?.id).not.toBe(session.id);
+      expect(open[0]?.id).not.toBe(other.id);
+
+      const endedLines = await linesOf(
+        store,
+        recordingPrefix(owner.id, session.id),
+      );
+      const winnerLines = await linesOf(
+        store,
+        recordingPrefix(owner.id, other.id),
+      );
+      const freshLines = await linesOf(
+        store,
+        recordingPrefix(owner.id, open[0]?.id ?? ""),
+      );
+      const restartOn = (
+        lines: Array<{ type: string; sessionId: string; seq: number }>,
+        seq: number,
+      ) =>
+        lines.filter(
+          (line) =>
+            line.type === "relay.raw_frame" &&
+            line.sessionId === session.id &&
+            line.seq === seq,
+        );
+      expect(restartOn(endedLines, 6)).toHaveLength(0);
+      expect(restartOn(endedLines, 7)).toHaveLength(0);
+      expect(restartOn(winnerLines, 6)).toHaveLength(0);
+      expect(restartOn(winnerLines, 7)).toHaveLength(0);
+      expect(restartOn(freshLines, 6)).toHaveLength(1);
+      expect(restartOn(freshLines, 7)).toHaveLength(1);
+    } finally {
+      drainGate.open();
+      heldMark.release();
+      drainTarget.drain = originalDrain;
+    }
+  }, 15_000);
+
   it("joins the winning recording when two unkeyed connections attach the same key", async () => {
     const owner = await createUser(database.db, "clerk_attach_race");
     const device = await createRelayDevice(database.db, owner.id, "rig");
