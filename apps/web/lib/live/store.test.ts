@@ -319,3 +319,31 @@ describe("createLiveStore", () => {
     }
   });
 });
+
+describe("unreadable session info on a share link that moved", () => {
+  it("stays until session info of the new session can be read", () => {
+    const inSession = <T extends { sessionId: string }>(
+      message: T,
+      sessionId: string,
+    ) => ({ ...message, sessionId });
+    const store = createLiveStore(null);
+    const receive = (message: Parameters<typeof inSession>[0]) =>
+      store.dispatch({
+        type: "message",
+        message: message as ReturnType<typeof live>,
+      });
+    store.dispatch({ type: "opened" });
+    receive(inSession(live("session.info", 0), "event-a"));
+    // The link moved to the next event, whose session info can't be read.
+    store.dispatch({ type: "opened" });
+    store.dispatch({ type: "session_info_unreadable" });
+    receive(inSession(live("domain.snapshot", 1), "event-b"));
+    expect(store.getState()).toMatchObject({
+      shownSessionId: "event-b",
+      sessionInfo: null,
+      sessionInfoUnreadable: true,
+    });
+    receive(inSession(live("session.info", 2), "event-b"));
+    expect(store.getState().sessionInfoUnreadable).toBe(false);
+  });
+});
