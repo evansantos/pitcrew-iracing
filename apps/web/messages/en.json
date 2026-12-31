@@ -127,6 +127,7 @@
       "hour": "Last update {count, plural, one {# hour} other {# hours}} ago."
     },
     "notLive": "This page isn't live now. It shows the last data received.",
+    "infoUnreadable": "This page can't read the latest session details. The track, car and driver names may be missing or out of date. Reload the page if this stays.",
     "ended": {
       "session_ended": "This session has ended.",
       "share_revoked": "The owner stopped sharing this session.",
@@ -259,7 +260,7 @@
       "hour": "Last update {count, plural, one {# hour} other {# hours}} ago."
     },
     "outOfDate": "The fuel numbers may be out of date.",
-    "dryBeforeNextPit": "The tank runs dry before the car can reach the pits.",
+    "dryBeforeNextPit": "The tank may not last until the car can reach the pits. Save fuel.",
     "shortOfReserve": "The fuel reaches the flag but is {amount} short of the reserve.",
     "reserveTarget": "The plan aims to finish with {amount} in the tank.",
     "lapsCanGrow": "The lap count assumes steady lap times and no more stops by the cars ahead. If that changes, you may need fuel for one more lap.",
