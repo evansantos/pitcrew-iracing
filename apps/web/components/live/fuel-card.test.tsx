@@ -10,7 +10,6 @@ import { type LiveSocket, startLiveConnection } from "@/lib/live/connection";
 import { LiveStoreProvider, useLive } from "@/lib/live/provider";
 import { createLiveStore, type LiveStore } from "@/lib/live/store";
 import { live, SESSION } from "@/lib/live/test-fixtures";
-import { displayFuel } from "@/lib/units";
 import en from "@/messages/en.json";
 import ptBR from "@/messages/pt-BR.json";
 
@@ -131,7 +130,8 @@ describe("FuelCard", () => {
     expect(fuel.getByText("3 L")).toBeTruthy();
     expect(fuel.getByText("Total fuel to add")).toBeTruthy();
     expect(fuel.getByText("73 L")).toBeTruthy();
-    expect(fuel.getByText("6.7")).toBeTruthy();
+    // 20 / 3 is 6.667 laps, and the card must not promise the last 0.033.
+    expect(fuel.getByText("6.6")).toBeTruthy();
     expect(fuel.getByText("Needs a stop")).toBeTruthy();
     // fuelToFinishLiters and the stop list are not on the wire.
     expect(fuel.queryByText("93 L")).toBeNull();
@@ -203,17 +203,198 @@ describe("FuelCard", () => {
     const store = setup("imperial");
     feed(store, recommendation(1, input));
 
-    const added = displayFuel(plan.fuelToAddLiters, "imperial");
-    const shown = `${added.value.toLocaleString("en", {
-      maximumFractionDigits: 1,
-    })} ${added.unit}`;
-    expect(card().getByText(shown)).toBeTruthy();
+    // 73 L / 3.785411784 is 19.2845 gal, and less than that is too little.
+    expect(plan.fuelToAddLiters).toBeCloseTo(73, 9);
+    expect(card().getByText("19.29 gal")).toBeTruthy();
     expect(card().queryByText("73 L")).toBeNull();
   });
 
   it("says there is no plan before a strategy message arrives", () => {
     setup();
     expect(card().getByText("No fuel plan on this stream yet.")).toBeTruthy();
+  });
+});
+
+describe("FuelCard amounts", () => {
+  type Estimated = Extract<
+    StrategyMessage["payload"]["fuel"],
+    { status: "estimated" }
+  >;
+
+  function estimated(fuel: Partial<Estimated>): StrategyMessage {
+    const base = live("strategy.recommendation", 1);
+    return {
+      ...base,
+      payload: {
+        ...base.payload,
+        fuel: {
+          status: "estimated",
+          litersRemaining: 40,
+          litersPerLap: 2.5,
+          litersToAdd: 10,
+          lapsUntilEmpty: 16,
+          canFinish: false,
+          ...fuel,
+        },
+      },
+    };
+  }
+
+  function shownFor(label: string) {
+    return card().getByText(label).nextElementSibling?.textContent;
+  }
+
+  it.each([
+    // 10.4 L is 2.7474 gal.
+    [10.4, "imperial", "2.75 gal"],
+    [10.4, "metric", "10.4 L"],
+    [10.41, "metric", "10.5 L"],
+    // Adding and taking away floats leaves dust that is not fuel.
+    [73.00000000000001, "metric", "73 L"],
+    [0.04, "metric", "0.1 L"],
+    [0.04, "imperial", "0.02 gal"],
+    [1e-9, "metric", "0.1 L"],
+  ] as const)("asks for %f L in %s as %s", (liters, units, shown) => {
+    feed(setup(units), estimated({ litersToAdd: liters }));
+    expect(shownFor("Total fuel to add")).toBe(shown);
+    expect(shownFor("Can finish")).toBe("Needs a stop");
+  });
+
+  it("asks for nothing when the car can finish", () => {
+    feed(setup(), estimated({ litersToAdd: 1e-12, canFinish: true }));
+    expect(shownFor("Total fuel to add")).toBe("0 L");
+  });
+
+  it.each([
+    [12.49, "12.4"],
+    [0.99, "0.9"],
+    [12.399999999999999, "12.4"],
+  ])("shows %f laps of fuel as %s", (laps, shown) => {
+    feed(setup(), estimated({ lapsUntilEmpty: laps }));
+    expect(shownFor("Laps of fuel")).toBe(shown);
+  });
+
+  it("says what reserve the plan includes", () => {
+    const store = setup();
+    feed(store, estimated({ reserveLiters: 1.5 }));
+    expect(
+      card().getByText("Fuel to add includes 1.5 L of reserve."),
+    ).toBeTruthy();
+    cleanup();
+
+    feed(
+      setup("imperial", "pt-BR"),
+      estimated({ litersToAdd: 0, canFinish: true, reserveLiters: 1.5 }),
+    );
+    // 1.5 L is 0.396 gal.
+    expect(
+      screen.getByText("O plano mantém 0,4 gal de reserva na bandeirada."),
+    ).toBeTruthy();
+  });
+
+  it("warns only when the tank runs dry before the pits", () => {
+    feed(setup(), estimated({ dryBeforeNextPit: true }));
+    expect(card().getByRole("alert").textContent).toBe(
+      "The tank runs dry before the car can reach the pits.",
+    );
+    cleanup();
+
+    feed(setup(), estimated({ dryBeforeNextPit: false }));
+    expect(card().queryByRole("alert")).toBeNull();
+  });
+
+  it("adds no reserve or warning for a server that sends neither", () => {
+    feed(setup(), estimated({}));
+    expect(card().queryByText(/reserve/)).toBeNull();
+    expect(card().queryByRole("alert")).toBeNull();
+    expect(shownFor("Total fuel to add")).toBe("10 L");
+  });
+});
+
+describe("FuelCard without a plan", () => {
+  type Missing = Extract<
+    StrategyMessage["payload"]["fuel"],
+    { status: "insufficient_data" }
+  >;
+
+  function missing(fuel: Partial<Missing>): StrategyMessage {
+    const base = live("strategy.recommendation", 1);
+    return {
+      ...base,
+      sentAt: new Date().toISOString(),
+      payload: {
+        ...base.payload,
+        fuel: {
+          status: "insufficient_data",
+          litersRemaining: 30,
+          litersPerLap: null,
+          ...fuel,
+        },
+      },
+    };
+  }
+
+  const FEW_LAPS = "Not enough laps yet for a fuel plan.";
+
+  it.each([
+    [["no_fuel_per_lap"], [FEW_LAPS]],
+    [["too_few_sample_laps"], [FEW_LAPS]],
+    [
+      ["clock_not_started"],
+      ["The session clock hasn't started yet, so there is no fuel plan."],
+    ],
+    [
+      ["unlimited_time", "no_race_distance"],
+      [
+        "This session has no known race distance, so there is no fuel plan to the finish.",
+      ],
+    ],
+    [
+      ["leader_unknown", "unknown_lap_time", "no_fuel_per_lap"],
+      ["Waiting for lap times to work out how many laps are left.", FEW_LAPS],
+    ],
+    [
+      ["stale_fuel_per_lap"],
+      ["No clean lap lately, so the fuel use is too old for a plan."],
+    ],
+    [
+      ["tank_below_one_lap"],
+      ["The tank holds less than one lap of fuel, so there is no fuel plan."],
+    ],
+    [
+      ["no_tank_size"],
+      ["The car's tank size isn't known yet, so there is no fuel plan."],
+    ],
+    [
+      ["invalid_input"],
+      ["The car sent fuel data that doesn't add up, so there is no fuel plan."],
+    ],
+    [[], [FEW_LAPS]],
+  ] as [Missing["reasons"], string[]][])(
+    "explains %j once",
+    (reasons, sentences) => {
+      feed(setup(), missing({ reasons }));
+      const region = screen.getByRole("region", { name: "Fuel" });
+      expect(region.textContent).toBe(`FuelOn board30 L${sentences.join("")}`);
+    },
+  );
+
+  it.each([
+    ["this_stint", "Fuel use is from this stint."],
+    ["last_stint", "Fuel use is from the last stint."],
+  ] as const)("shows fuel use known from %s", (source, sentence) => {
+    feed(
+      setup(),
+      missing({
+        reasons: ["too_few_sample_laps"],
+        known: { litersPerLap: 2.5, lapsUntilEmpty: 11.96, source },
+      }),
+    );
+    expect(card().getByText("2.5 L")).toBeTruthy();
+    expect(card().getByText("11.9")).toBeTruthy();
+    expect(card().getByText(sentence)).toBeTruthy();
+    expect(card().getByText(FEW_LAPS)).toBeTruthy();
+    expect(card().queryByText("Total fuel to add")).toBeNull();
   });
 });
 
@@ -407,7 +588,7 @@ describe("FuelCard when fuel messages stop", () => {
   });
 
   it.each(["session_ended", "share_revoked", "share_expired"] as const)(
-    "leaves the card as it was after %s",
+    "keeps the numbers dimmed, without an age, after %s",
     (reason) => {
       const store = setup();
       feed(store, sent(0));
@@ -415,7 +596,7 @@ describe("FuelCard when fuel messages stop", () => {
       expect(isDimmed()).toBe(true);
       act(() => store.dispatch({ type: "ended", reason }));
       expect(text()).not.toContain(OUT_OF_DATE);
-      expect(isDimmed()).toBe(false);
+      expect(isDimmed()).toBe(true);
       expect(card().getByText("73 L")).toBeTruthy();
       expect(vi.getTimerCount()).toBe(0);
     },
