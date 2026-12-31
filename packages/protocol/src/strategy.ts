@@ -97,7 +97,7 @@ const fuelSchema = z.discriminatedUnion("status", [
       .boolean()
       .optional()
       .describe(
-        "True when the tank runs dry before the car can reach the pits.",
+        "True when the fuel on board is not expected to last to the next start/finish line. Where the pit entry is, is not known, so the car may still reach it.",
       ),
     assumptions: z.array(z.enum(FUEL_PLAN_ASSUMPTIONS)).optional(),
     fuelUseRate: fuelUseRateSchema,

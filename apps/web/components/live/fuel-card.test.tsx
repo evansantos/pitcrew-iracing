@@ -382,10 +382,16 @@ describe("FuelCard amounts", () => {
     expect(card().queryByText(/short of the reserve/)).toBeNull();
   });
 
-  it("warns only when the tank runs dry before the pits", () => {
+  it("warns only when the tank may not last to the pits", () => {
     feed(setup(), estimated({ dryBeforeNextPit: true }));
     expect(card().getByRole("alert").textContent).toBe(
-      "The tank runs dry before the car can reach the pits.",
+      "The tank may not last until the car can reach the pits. Save fuel.",
+    );
+    cleanup();
+
+    feed(setup("metric", "pt-BR"), estimated({ dryBeforeNextPit: true }));
+    expect(screen.getByRole("alert").textContent).toBe(
+      "O tanque pode não durar até o carro chegar aos boxes. Economize combustível.",
     );
     cleanup();
 
@@ -712,7 +718,7 @@ describe("FuelCard when fuel messages stop", () => {
         act(() => store.dispatch({ type: "ended", reason: "session_ended" }));
       }
       expect(card().queryByRole("alert")).toBeNull();
-      expect(warning.textContent).toMatch(/runs dry/);
+      expect(warning.textContent).toMatch(/may not last/);
       expect(warning.className).toContain("text-muted-foreground");
       expect(warning.className).not.toContain("destructive");
     },
