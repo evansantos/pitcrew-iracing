@@ -415,6 +415,64 @@ function lineIsJson(record: { level?: number }): boolean {
   return typeof record.level === "number";
 }
 
+describe("client address behind a proxy", () => {
+  /**
+   * 13 joins with a code that is malformed, so no database is needed. Joining
+   * allows 10 tries a minute per client address.
+   */
+  async function join13(
+    trustProxy: string,
+    peer: string,
+    forwardedFor: (attempt: number) => string,
+  ) {
+    const app = await createApp({ TRUST_PROXY: trustProxy });
+    const statuses: number[] = [];
+    for (let attempt = 0; attempt < 13; attempt += 1) {
+      const response = await app.inject({
+        method: "POST",
+        url: "/share/live-ticket",
+        remoteAddress: peer,
+        headers: { "x-forwarded-for": forwardedFor(attempt) },
+        payload: { code: "x" },
+      });
+      statuses.push(response.statusCode);
+    }
+    return {
+      refused: statuses.filter((status) => status === 429).length,
+      served: statuses.filter((status) => status === 404).length,
+    };
+  }
+
+  const eachItsOwn = (attempt: number) => `198.51.100.${attempt + 1}`;
+  const limited = { served: 10, refused: 3 };
+  const separate = { served: 13, refused: 0 };
+
+  it("ignores X-Forwarded-For when no proxy is trusted", async () => {
+    expect(await join13("", "10.0.0.5", eachItsOwn)).toEqual(limited);
+  });
+
+  it("gives each client behind a trusted proxy its own limit", async () => {
+    expect(await join13("10.0.0.0/8", "10.0.0.5", eachItsOwn)).toEqual(
+      separate,
+    );
+    expect(await join13("1", "10.0.0.5", eachItsOwn)).toEqual(separate);
+  });
+
+  it("ignores the header from a peer that is not the trusted proxy", async () => {
+    expect(await join13("10.0.0.0/8", "203.0.113.9", eachItsOwn)).toEqual(
+      limited,
+    );
+    // A hop count names no address, so a public peer is never the proxy.
+    expect(await join13("1", "203.0.113.9", eachItsOwn)).toEqual(limited);
+  });
+
+  it("ignores addresses a client puts in front of its own", async () => {
+    const spoofed = (attempt: number) => `${eachItsOwn(attempt)}, 203.0.113.77`;
+    expect(await join13("10.0.0.0/8", "10.0.0.5", spoofed)).toEqual(limited);
+    expect(await join13("1", "10.0.0.5", spoofed)).toEqual(limited);
+  });
+});
+
 describe("live strategy wiring", () => {
   const canonical = JSON.parse(
     readFileSync(

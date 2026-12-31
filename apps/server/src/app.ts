@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage } from "node:http";
+import { BlockList, isIP } from "node:net";
 import type { Writable } from "node:stream";
 import cors from "@fastify/cors";
 import rateLimit from "@fastify/rate-limit";
@@ -86,6 +87,7 @@ export async function buildServer(
     return503OnClosing: true,
     forceCloseConnections: "idle",
     genReqId: requestIdFrom,
+    trustProxy: trustProxyOption(config.trustProxy),
     logger: {
       level: config.logLevel,
       serializers: {
@@ -367,6 +369,48 @@ function verifierFor(config: ServerConfig): AuthVerifier {
     );
   }
   return refuseAllVerifier;
+}
+
+/** Private, loopback, link-local and carrier-grade NAT addresses. */
+const PRIVATE_PEERS = new BlockList();
+for (const [network, prefix] of [
+  ["10.0.0.0", 8],
+  ["100.64.0.0", 10],
+  ["127.0.0.0", 8],
+  ["169.254.0.0", 16],
+  ["172.16.0.0", 12],
+  ["192.168.0.0", 16],
+] as const) {
+  PRIVATE_PEERS.addSubnet(network, prefix, "ipv4");
+}
+PRIVATE_PEERS.addAddress("::1", "ipv6");
+PRIVATE_PEERS.addSubnet("fc00::", 7, "ipv6");
+PRIVATE_PEERS.addSubnet("fe80::", 10, "ipv6");
+
+/**
+ * Fastify takes addresses as they are. It ignores a plain hop count, because
+ * a client that connects directly could claim enough hops to pick its own
+ * address. So a count only applies when the connection itself comes from a
+ * private address, as a hosting proxy's does.
+ */
+function trustProxyOption(
+  trusted: ServerConfig["trustProxy"],
+): false | string[] | ((address: string, hop: number) => boolean) {
+  if (trusted === null) {
+    return false;
+  }
+  if (typeof trusted !== "number") {
+    return trusted;
+  }
+  return (address, hop) =>
+    hop < trusted && (hop > 0 || isPrivateAddress(address));
+}
+
+function isPrivateAddress(address: string): boolean {
+  const family = isIP(address);
+  return (
+    family !== 0 && PRIVATE_PEERS.check(address, family === 4 ? "ipv4" : "ipv6")
+  );
 }
 
 export function pathWithoutQuery(url: string | undefined): string {
