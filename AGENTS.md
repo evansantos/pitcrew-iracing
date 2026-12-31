@@ -106,6 +106,13 @@ There is no sim reader in this tree. A paired relay (outside the repo) opens
    with any change to them, so saved outlines are rebuilt. Do not ship
    iRacing's own track drawings. The web draws an outline only when it matches
    the track in `session.info`, and otherwise a circle labeled as schematic.
+   `RaceCallouts` (`apps/web/components/live/race-callouts.tsx`) speaks with
+   the browser's `speechSynthesis`, on the owner's dashboard and glance.
+   `CalloutPicker` (`apps/web/lib/live/callouts.ts`) picks what to say and
+   when. It works no strategy out: the stop is `nextStop` in the fuel block
+   and flags are `flags` in the snapshot. Calls name other cars by position
+   and number only, even with consent, because a browser voice can be a
+   server's. The flag bits are assumed from the SDK header (EVA-63).
 5. **Replay.** The replay page reads `GET /api/sessions/:id/frames`. The
    page schema leaves `frames` as `unknown[]`
    (`packages/protocol/src/api.ts`). `apps/web/lib/api.ts` keeps

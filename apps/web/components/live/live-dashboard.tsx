@@ -18,6 +18,7 @@ import { FuelCard } from "./fuel-card";
 import { LapTimes } from "./lap-times";
 import { LiveGauges } from "./live-gauges";
 import { OpponentsTable } from "./opponents-table";
+import { RaceCallouts } from "./race-callouts";
 import { SessionInfo } from "./session-info";
 import { TrackMap } from "./track-map";
 
@@ -41,6 +42,7 @@ export function LiveDashboard({
       <NotLiveNotice />
       <FuelOnlyNote />
       <DamageIndicator />
+      <RaceCallouts units={units} />
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
         <LiveGauges units={units} redlineRpm={redlineRpm} />
         <LapTimes />

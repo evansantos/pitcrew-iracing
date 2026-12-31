@@ -592,6 +592,14 @@ describe("StrategyEngine: the numbers on the card", () => {
       reachesFlag: false,
       reserveLiters: expect.closeTo(1.25, 6),
       dryBeforeNextPit: false,
+      // 23.75 L less the reserve lasts 9 laps, to 16.5, so the last line the
+      // car can pit at ends lap 15. There it has 5 L. The flag is 14 laps on:
+      // 35 L and the reserve, less those 5 L.
+      nextStop: {
+        inLap: 15,
+        lapsFromNow: 8,
+        addLiters: expect.closeTo(33.75, 6),
+      },
       assumptions: expect.arrayContaining([
         "reserve_kept",
         "stops_as_late_as_possible",
@@ -605,6 +613,24 @@ describe("StrategyEngine: the numbers on the card", () => {
       litersToAdd: 0,
       lapsUntilEmpty: expect.closeTo(23.5, 6),
       canFinish: true,
+      nextStop: null,
+    });
+  });
+
+  it("plans no stop at the finish line for a car short on its last lap", () => {
+    const last = { SessionLapsRemainEx: 1 };
+    // 0.5 laps to go with 1 L, which lasts 0.4.
+    const fuel = cardAt({
+      perLap: 2.5,
+      fuelAtOne: 17.25,
+      until: 7.5,
+      extra: last,
+    });
+    expect(fuel).toMatchObject({
+      canFinish: false,
+      reachesFlag: false,
+      dryBeforeNextPit: true,
+      nextStop: null,
     });
   });
 

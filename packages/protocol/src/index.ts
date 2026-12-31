@@ -70,10 +70,12 @@ export {
 export type {
   DomainSnapshotMessage,
   DomainSnapshotPayload,
+  SessionFlag,
 } from "./snapshot.js";
 export {
   domainSnapshotMessageSchema,
   domainSnapshotPayloadSchema,
+  SESSION_FLAGS,
 } from "./snapshot.js";
 export type { StrategyMessage, StrategyPayload } from "./strategy.js";
 export { strategyMessageSchema, strategyPayloadSchema } from "./strategy.js";

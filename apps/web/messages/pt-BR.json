@@ -373,5 +373,59 @@
     "title": "Página não encontrada",
     "body": "Esta página não existe ou o link está errado.",
     "home": "Ir para o início"
+  },
+  "callouts": {
+    "title": "Avisos de corrida",
+    "turnOn": "Ligar os avisos",
+    "turnOff": "Desligar os avisos",
+    "report": "Relatório",
+    "every": {
+      "1": "a cada volta",
+      "3": "a cada 3 voltas",
+      "warnings": "só alertas"
+    },
+    "about": "Fala as bandeiras, o combustível, a sua parada e os carros por perto. Deixe esta página visível na tela.",
+    "last": "Último aviso: {text}",
+    "check": "Teste de rádio. Avisos ligados.",
+    "problem": {
+      "no_speech": "Este navegador não consegue falar. Tente outro.",
+      "no_voice": "Este aparelho não tem voz em português. Adicione uma nas configurações e recarregue a página.",
+      "refused": "O navegador bloqueou o som. Permita o som nesta página e tente de novo.",
+      "failed": "O último aviso não pôde ser falado. O próximo será tentado."
+    },
+    "say": {
+      "lostData": "Perdi os seus dados. Siga pelo seu painel.",
+      "flag": {
+        "red": "Bandeira vermelha.",
+        "yellow": "Bandeira amarela.",
+        "caution": "Bandeira amarela em toda a pista.",
+        "oneLapToGreen": "Uma volta para a bandeira verde.",
+        "green": "Bandeira verde.",
+        "blue": "Bandeira azul.",
+        "white": "Bandeira branca. Última volta do líder.",
+        "checkered": "Bandeira quadriculada.",
+        "black": "Bandeira preta.",
+        "disqualified": "Você foi desclassificado.",
+        "repair": "Bandeira de reparo. Você precisa parar."
+      },
+      "runsDry": "O tanque seca antes de você chegar aos boxes. Economize combustível.",
+      "stopNow": "Pare nesta volta. Coloque {amount} {unit}.",
+      "stopBy": "Pare até o fim da volta {lap}. Coloque {amount} {unit}.",
+      "unit": {
+        "liters": "{count, plural, one {litro} other {litros}}",
+        "gallons": "{count, plural, one {galão} other {galões}}"
+      },
+      "car": "P{position}, número {number}",
+      "carWithoutNumber": "P{position}",
+      "catching": "Você está alcançando {car}. {seconds} {count, plural, one {segundo} other {segundos}}.",
+      "caught": "{car} está chegando atrás. {seconds} {count, plural, one {segundo} other {segundos}}.",
+      "lap": "Volta {lap}.",
+      "fuelGood": "O combustível parece dar até o fim.",
+      "fuelShort": "O combustível deve chegar à bandeirada, mas economize.",
+      "fuelLaps": "Combustível para {count, plural, one {{laps} volta} other {{laps} voltas}}.",
+      "ahead": "À frente, {car}, {seconds} {count, plural, one {segundo} other {segundos}}.",
+      "behind": "Atrás, {car}, {seconds} {count, plural, one {segundo} other {segundos}}.",
+      "stopOff": "O combustível agora deve chegar à bandeirada sem essa parada."
+    }
   }
 }

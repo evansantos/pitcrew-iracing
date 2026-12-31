@@ -99,6 +99,28 @@ const fuelSchema = z.discriminatedUnion("status", [
       .describe(
         "True when the tank runs dry before the car can reach the pits.",
       ),
+    nextStop: z
+      .strictObject({
+        inLap: z
+          .number()
+          .int()
+          .nonnegative()
+          .describe("Pit at the end of this lap, counted like Lap."),
+        lapsFromNow: z
+          .number()
+          .int()
+          .nonnegative()
+          .describe("0 when that is the lap in progress."),
+        addLiters: z
+          .number()
+          .nonnegative()
+          .describe("Fuel to take there, if the car stops no sooner."),
+      })
+      .nullable()
+      .optional()
+      .describe(
+        "The last lap the fuel allows the next stop on, reserve kept. Null when the car can finish, and on the last lap.",
+      ),
     assumptions: z.array(z.enum(FUEL_PLAN_ASSUMPTIONS)).optional(),
     fuelUseRate: fuelUseRateSchema,
   }),

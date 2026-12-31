@@ -5,6 +5,7 @@ import {
   nextSnapshotTires,
   type SnapshotFrame,
   type SnapshotSessionInfo,
+  shownFlags,
   snapshotRoster,
 } from "./snapshot.js";
 
@@ -44,6 +45,8 @@ describe("domainSnapshot", () => {
       lap: 3,
       lapDistPct: 0.42,
       session: { timeRemainSeconds: 1800, lapsRemaining: 12 },
+      flags: [],
+      onPitRoad: false,
       player: {
         speedMps: 62.4,
         rpm: 6400,
@@ -171,6 +174,36 @@ describe("domainSnapshot", () => {
       consent: false,
       displayName: null,
     });
+  });
+});
+
+describe("domainSnapshot on pit road", () => {
+  it.each([
+    [{}, false],
+    [{ OnPitRoad: true }, true],
+    // A relay that does not send OnPitRoad still knows the stall.
+    [{ PlayerCarInPitStall: true }, true],
+  ])("%j: %s", (change, expected) => {
+    const raw = frame(change);
+    const roster = snapshotRoster(INFO);
+    const tires = nextSnapshotTires(null, raw);
+    expect(domainSnapshot(raw, roster, tires).onPitRoad).toBe(expected);
+  });
+});
+
+describe("shownFlags", () => {
+  it.each([
+    [0, []],
+    [0x0001, ["checkered"]],
+    [0x0002 | 0x0020, ["blue", "white"]],
+    // A steady and a waved yellow are one flag to a driver.
+    [0x0008 | 0x0100, ["yellow"]],
+    [0x8000 | 0x0200, ["caution", "oneLapToGreen"]],
+    [0x0011_0000, ["black", "repair"]],
+    // Debris, start lights and the bit that makes the number negative.
+    [0x0040 | 0x2000_0000 | -0x8000_0000, []],
+  ])("reads %i as %j", (bits, flags) => {
+    expect(shownFlags(bits)).toEqual(flags);
   });
 });
 

@@ -33,6 +33,23 @@ const opponentSchema = withDriverConsent({
   lapDistPct: z.number().min(0).max(1),
 });
 
+/** The flags a driver acts on. Others the sim shows are left out. */
+export const SESSION_FLAGS = [
+  "red",
+  "yellow",
+  "caution",
+  "oneLapToGreen",
+  "green",
+  "blue",
+  "white",
+  "checkered",
+  "black",
+  "disqualified",
+  "repair",
+] as const;
+
+export type SessionFlag = (typeof SESSION_FLAGS)[number];
+
 /**
  * Server to dashboard. Full snapshot in SI. Not a delta.
  */
@@ -60,6 +77,14 @@ export const domainSnapshotPayloadSchema = z.strictObject({
     })
     .optional()
     .describe("What the sim says is left of the session."),
+  flags: z
+    .array(z.enum(SESSION_FLAGS))
+    .optional()
+    .describe("The flags out now, from SessionFlags."),
+  onPitRoad: z
+    .boolean()
+    .optional()
+    .describe("The player's car is on pit road or in its stall."),
   player: z.strictObject({
     speedMps: z.number().nonnegative(),
     rpm: z.number().nonnegative(),
