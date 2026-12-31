@@ -5,6 +5,7 @@ import {
   fuelUseRate,
   initialRivalState,
   initialTrackerState,
+  type LapsLeft,
   type LapTrackerState,
   lapsLeft,
   noteDriverChange,
@@ -111,6 +112,8 @@ type RivalSlotEntry = Pick<
 
 interface RivalInfo {
   context: RivalContext;
+  /** `session.num`: the `SessionNum` that `context.isRace` is about. */
+  sessionNum: number;
   /**
    * The car last seen in each slot, kept after it leaves session info, so
    * whoever takes the slot next is told apart from it.
@@ -214,9 +217,28 @@ function rivalInfoFrom(
       isRace:
         info.session.type === "unknown" ? null : info.session.type === "race",
     },
+    sessionNum: info.session.num,
     entries,
     names,
   };
+}
+
+/**
+ * Whether this frame is planned as a race. Session info for another
+ * `SessionNum` says nothing about this frame's session, so that is read as a
+ * race: after practice, the race's first frames can arrive before its info.
+ */
+function isRaceFrame(state: SessionStrategy, frame: RawSdkFrame): boolean {
+  const info = state.rivalInfo;
+  return (
+    info === null ||
+    info.sessionNum !== frame.SessionNum ||
+    info.context.isRace !== false
+  );
+}
+
+function sessionLapsLeft(state: SessionStrategy, frame: RawSdkFrame): LapsLeft {
+  return lapsLeft(state.tracker, frame, { isRace: isRaceFrame(state, frame) });
 }
 
 /**
@@ -230,10 +252,15 @@ function rivalsBlock(
   state: SessionStrategy,
   frame: RawSdkFrame,
 ): StrategyPayload["rivals"] {
-  if (state.rivalInfo === null) {
+  // After a session change the frames can come before their session info. The
+  // cars, classes and names of the last one say nothing about these slots.
+  if (
+    state.rivalInfo === null ||
+    state.rivalInfo.sessionNum !== frame.SessionNum
+  ) {
     return { status: "insufficient_data", reason: "no_session_info" };
   }
-  const distance = lapsLeft(state.tracker, frame);
+  const distance = sessionLapsLeft(state, frame);
   const report = rivalReport(state.rivals, state.rivalInfo.context, {
     lapsRemaining: distance.status === "ok" ? distance.lapsRemaining : null,
   });
@@ -457,7 +484,7 @@ function fuelBlock(
   frame: RawSdkFrame,
 ): StrategyPayload["fuel"] {
   const lapTimeS = playerLapTimeS(state.tracker);
-  const distance = lapsLeft(state.tracker, frame);
+  const distance = sessionLapsLeft(state, frame);
   let result: FuelStrategyResult | null = null;
   if (state.tankLiters !== null && distance.status === "ok") {
     result = planFuel({

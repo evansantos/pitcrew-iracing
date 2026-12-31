@@ -90,8 +90,12 @@ Never plan fewer laps than the driver still needs.
   `SessionLapsRemainEx` `0` is not passed through while the flag shows and
   the player is unfinished; a dropped flag bit keeps the last checkered
   plan when RemainEx is 0.
-- Lap-limited sessions otherwise pass `SessionLapsRemainEx` through. Whether
-  that count includes the lap in progress is open (EVA-63).
+- Lap-limited sessions otherwise use `SessionLapsRemainEx`, read as
+  following the leader. In a race, or when the session type is unknown, one
+  lap is added from the leader's crossing until the player's
+  (`nextOwedLap`), never more than one. Outside a race position 1 is the
+  best lap, so none is added. Whether that count includes the lap in
+  progress, and whether it follows the leader, is open (EVA-63).
 - Timed sessions estimate remaining laps from the leader's and the player's
   lap times. Missing lap times return unknown, not a guessed count.
 - `planFuel` in `packages/core/src/fuel-strategy.ts` plans from that lap
@@ -167,7 +171,8 @@ Open questions for a real GT3 capture (EVA-63), including follow-ups from
 EVA-78 / EVA-84:
 
 - Whether iRacing can show the checkered bit before the leader crosses.
-- Whether `SessionLapsRemainEx` counts the lap in progress.
+- Whether `SessionLapsRemainEx` counts the lap in progress, and whether it
+  follows the leader or the player.
 - Caution bits, track-surface values, and a negative `SessionTimeRemain`
   before the clock starts.
 - Fuel-per-lap accuracy, `DriverCarFuelKgPerLtr`, and the 0.5 L / 1 s / 5%

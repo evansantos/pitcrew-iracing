@@ -78,6 +78,7 @@ export type FuelAssumption =
   | "reserve_kept"
   | "timed_race_ends_at_leader_first_crossing_after_zero"
   | "player_laps_follow_leader_finish"
+  | "player_still_on_leaders_last_lap"
   | "stops_as_late_as_possible"
   | "pit_time_unknown_until_measured";
 
