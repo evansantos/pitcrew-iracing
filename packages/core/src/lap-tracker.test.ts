@@ -1728,6 +1728,35 @@ describe("leader clocks", () => {
     expect(next.cars[0]?.lastCrossS).toBe(crossedAt);
   });
 
+  it("a small-step dt-0 duplicate still keeps the car clock", () => {
+    // EVA-99: SessionTime unchanged and distance within maxDistanceStep
+    // (default 0.05) must keep lastDist, lastTimeS, lastCrossS and lapTimes.
+    let state = initialTrackerState();
+    const frame = (timeS: number, dist: number): TrackerFrame => ({
+      SessionTime: timeS,
+      Lap: dist < 0.5 && timeS >= 1 ? 2 : 1,
+      LapDistPct: dist,
+      FuelLevel: 10,
+      OnPitRoad: false,
+      CarIdxLapDistPct: [dist],
+    });
+    for (const [t, d] of [
+      [0, 0.96],
+      [0.5, 0.99],
+      [1, 0.02],
+      [1.5, 0.04],
+    ] as const) {
+      state = stepTracker(state, frame(t, d)).state;
+    }
+    const crossedAt = state.cars[0]?.lastCrossS;
+    expect(crossedAt).not.toBeNull();
+    const duplicate = stepTracker(state, frame(1.5, 0.06)).state;
+    expect(duplicate.cars[0]?.lastCrossS).toBe(crossedAt);
+    expect(duplicate.cars[0]?.lastDist).toBe(0.04);
+    expect(duplicate.cars[0]?.lastTimeS).toBe(1.5);
+    expect(duplicate.cars[0]?.lapTimes).toEqual(state.cars[0]?.lapTimes);
+  });
+
   it("a lap crossing right after a duplicate frame is still credited once", () => {
     // A dt 0 repeat sits between the sample before the line and the
     // crossing. That wrap must still be credited once. A later lap after
@@ -1866,6 +1895,190 @@ describe("leader clocks", () => {
       lapsRemaining: 1,
       finished: false,
     });
+  });
+
+  it("a dt-0 P1 distance jump drops the old crossing so the flag does not finish", () => {
+    // P1 crosses, then a same-SessionTime sample jumps past maxDistanceStep
+    // (teleport / tow). The checkered flag is first seen on the next frame.
+    // Keeping lastCrossS across that jump made leaderTaken and finished
+    // true with 0 laps left. The jump must fall through so the plan still
+    // has a lap to run.
+    const at = (timeS: number, dist: number, flag: boolean): TrackerFrame => ({
+      SessionTime: timeS,
+      Lap: dist < 0.5 && timeS >= 1 ? 10 : 9,
+      LapDistPct: dist,
+      FuelLevel: 20,
+      SessionNum: 2,
+      SessionState: SDK_STATE_RACING,
+      SessionFlags: flag ? GREEN_FLAGS | SDK_CHECKERED : GREEN_FLAGS,
+      SessionLapsRemainEx: flag ? 0 : 5,
+      OnPitRoad: false,
+      CarIdxLapDistPct: [dist],
+      CarIdxPosition: [1],
+    });
+    let state = initialTrackerState({ playerCarIdx: PLAYER });
+    for (const frame of [
+      at(0, 0.96, false),
+      at(0.5, 0.99, false),
+      at(1, 0.02, false),
+      at(1.5, 0.04, false),
+    ]) {
+      state = stepTracker(state, frame).state;
+    }
+    expect(state.cars[0]?.lastCrossS).not.toBeNull();
+    const jumped = stepTracker(state, at(1.5, 0.5, false)).state;
+    expect(jumped.cars[0]?.lastCrossS).toBeNull();
+    const flagFrame = at(2, 0.52, true);
+    const flagged = stepTracker(jumped, flagFrame).state;
+    expect(flagged.checkered).toEqual({
+      finished: false,
+      leaderTaken: false,
+    });
+    expect(lapsLeft(flagged, flagFrame)).toMatchObject({
+      kind: "checkered",
+      lapsRemaining: 1,
+      finished: false,
+    });
+  });
+
+  it("a dt-0 P1 jump with the flag on that same frame does not finish", () => {
+    // nextCheckered reads car clocks before updateCars. If the flag first
+    // shows on the jump frame, the old lastCrossS must already be gone or
+    // P1 is marked finished with 0 laps left.
+    const at = (timeS: number, dist: number, flag: boolean): TrackerFrame => ({
+      SessionTime: timeS,
+      Lap: dist < 0.5 && timeS >= 1 ? 10 : 9,
+      LapDistPct: dist,
+      FuelLevel: 20,
+      SessionNum: 2,
+      SessionState: SDK_STATE_RACING,
+      SessionFlags: flag ? GREEN_FLAGS | SDK_CHECKERED : GREEN_FLAGS,
+      SessionLapsRemainEx: flag ? 0 : 5,
+      OnPitRoad: false,
+      CarIdxLapDistPct: [dist],
+      CarIdxPosition: [1],
+    });
+    let state = initialTrackerState({ playerCarIdx: PLAYER });
+    for (const frame of [
+      at(0, 0.96, false),
+      at(0.5, 0.99, false),
+      at(1, 0.02, false),
+      at(1.5, 0.04, false),
+    ]) {
+      state = stepTracker(state, frame).state;
+    }
+    expect(state.cars[0]?.lastCrossS).not.toBeNull();
+    const jumpFlag = at(1.5, 0.5, true);
+    const jumped = stepTracker(state, jumpFlag).state;
+    expect(jumped.checkered).toEqual({
+      finished: false,
+      leaderTaken: false,
+    });
+    expect(lapsLeft(jumped, jumpFlag)).toMatchObject({
+      kind: "checkered",
+      lapsRemaining: 1,
+      finished: false,
+    });
+    const nextFlag = at(2, 0.52, true);
+    const next = stepTracker(jumped, nextFlag).state;
+    expect(next.checkered).toEqual({
+      finished: false,
+      leaderTaken: false,
+    });
+    expect(lapsLeft(next, nextFlag)).toMatchObject({
+      kind: "checkered",
+      lapsRemaining: 1,
+      finished: false,
+    });
+  });
+
+  it("an opponent P1 dt-0 jump does not take the flag from the old crossing", () => {
+    // Player is P2. The leader crosses, then jumps on a dt-0 frame while
+    // the flag first shows. leaderTaken must not come from that stale
+    // lastCrossS.
+    const at = (
+      timeS: number,
+      player: number,
+      leader: number,
+      flag: boolean,
+    ): TrackerFrame => ({
+      SessionTime: timeS,
+      Lap: player < 0.5 && timeS >= 1 ? 10 : 9,
+      LapDistPct: player,
+      FuelLevel: 20,
+      SessionNum: 2,
+      SessionState: SDK_STATE_RACING,
+      SessionFlags: flag ? GREEN_FLAGS | SDK_CHECKERED : GREEN_FLAGS,
+      SessionLapsRemainEx: flag ? 0 : 5,
+      OnPitRoad: false,
+      CarIdxLapDistPct: [player, leader],
+      CarIdxPosition: [2, 1],
+    });
+    let state = initialTrackerState({ playerCarIdx: PLAYER });
+    for (const frame of [
+      at(0, 0.8, 0.96, false),
+      at(0.5, 0.84, 0.99, false),
+      at(1, 0.88, 0.02, false),
+      at(1.5, 0.92, 0.04, false),
+    ]) {
+      state = stepTracker(state, frame).state;
+    }
+    expect(state.cars[1]?.lastCrossS).not.toBeNull();
+    const jumpFlag = at(1.5, 0.92, 0.5, true);
+    const jumped = stepTracker(state, jumpFlag).state;
+    expect(jumped.cars[1]?.lastCrossS).toBeNull();
+    expect(jumped.checkered).toEqual({
+      finished: false,
+      leaderTaken: false,
+    });
+    expect(lapsLeft(jumped, jumpFlag)).toMatchObject({
+      finished: false,
+    });
+  });
+
+  it("a dt-0 jump across the S/F line uses wrap distance, not the raw delta", () => {
+    // 0.04 to 0.90 looks like a wrap to wrapChange (raw delta 0.86), but
+    // the unwrapped step is 0.14, still past maxDistanceStep 0.05. A small
+    // wrap 0.99 to 0.01 is only 0.02 and must keep the clock.
+    let state = initialTrackerState();
+    const frame = (timeS: number, dist: number): TrackerFrame => ({
+      SessionTime: timeS,
+      Lap: dist < 0.5 && timeS >= 1 ? 2 : 1,
+      LapDistPct: dist,
+      FuelLevel: 10,
+      OnPitRoad: false,
+      CarIdxLapDistPct: [dist],
+    });
+    for (const [t, d] of [
+      [0, 0.96],
+      [0.5, 0.99],
+      [1, 0.02],
+      [1.5, 0.04],
+    ] as const) {
+      state = stepTracker(state, frame(t, d)).state;
+    }
+    const crossedAt = state.cars[0]?.lastCrossS;
+    expect(crossedAt).not.toBeNull();
+    const jumped = stepTracker(state, frame(1.5, 0.9)).state;
+    expect(jumped.cars[0]?.lastCrossS).toBeNull();
+
+    // Drive on from the crossing to 0.99 so lastCrossS is set, then a
+    // dt-0 sample at 0.01. Unwrapped step is 0.02, so the clock stays.
+    let nearLine = state;
+    let timeS = 2;
+    let dist = 0.08;
+    while (dist < 0.99) {
+      nearLine = stepTracker(nearLine, frame(timeS, dist)).state;
+      timeS += 0.5;
+      dist = Math.min(0.99, dist + 0.04);
+    }
+    nearLine = stepTracker(nearLine, frame(timeS, 0.99)).state;
+    const beforeWrap = nearLine.cars[0]?.lastCrossS;
+    expect(beforeWrap).toBe(crossedAt);
+    const smallWrap = stepTracker(nearLine, frame(timeS, 0.01)).state;
+    expect(smallWrap.cars[0]?.lastCrossS).toBe(beforeWrap);
+    expect(smallWrap.cars[0]?.lastDist).toBe(0.99);
+    expect(smallWrap.cars[0]?.lastTimeS).toBe(timeS);
   });
 
   it("a same-time caution sample keeps lastCrossS and keeps the leader lap out of the median", () => {
