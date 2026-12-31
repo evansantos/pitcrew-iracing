@@ -270,6 +270,13 @@ wait for a corrected one. Held messages outlive the relay by ten minutes.
 `SessionRecorder.sweep()` runs every 30 seconds, retries them, and writes
 recordings that have no socket left.
 
+What waits is bounded when a message comes in (`admit` in `recording.ts`),
+per socket and over all relays, so slow storage cannot fill the memory. A
+full queue drops frames, and a `session.info` replaces the one before it only
+when both have the same key and no frame lies between them. Past
+`OVERFLOW_INFO_MAX` other events, recording stops, the known recording ends,
+and later frames wait for the next `session.info`.
+
 ## Hot spots
 
 `packages/core/src/lap-tracker.ts` is a high-conflict file. Keep edits

@@ -51,6 +51,8 @@ function logger() {
 /** A store whose uploads fail while `down`, and that remembers each try. */
 class FlakyStore extends MemoryObjectStore {
   down = false;
+  /** While set, uploads and reads wait for it and then work. */
+  slow: Promise<void> | null = null;
   /** Uncompressed size of each chunk upload tried. */
   readonly tries: number[] = [];
 
@@ -61,6 +63,9 @@ class FlakyStore extends MemoryObjectStore {
   ): Promise<void> {
     if (key.includes("/chunks/")) {
       this.tries.push(gunzipSync(body).length);
+    }
+    if (this.slow !== null) {
+      await this.slow;
     }
     if (this.down) {
       throw new Error("503");
@@ -118,6 +123,8 @@ describe("recording through an outage", () => {
     chunkBytes?: number;
     bufferMaxBytes?: number;
     heldMaxBytes?: number;
+    queueMaxBytes?: number;
+    totalMaxBytes?: number;
   }): Server {
     const store = new FlakyStore();
     const flaky = flakyDatabase(database.db);
@@ -133,6 +140,8 @@ describe("recording through an outage", () => {
       undefined,
       options.bufferMaxBytes,
       options.heldMaxBytes,
+      options.queueMaxBytes,
+      options.totalMaxBytes,
     );
     return { recorder, store, flaky, logs, clock };
   }
@@ -146,6 +155,8 @@ describe("recording through an outage", () => {
       chunkBytes?: number;
       bufferMaxBytes?: number;
       heldMaxBytes?: number;
+      queueMaxBytes?: number;
+      totalMaxBytes?: number;
       startedAt?: Date;
     } = {},
   ) {
@@ -168,6 +179,7 @@ describe("recording through an outage", () => {
       options.beside?.server ?? options.server ?? newServer(options);
     const { recorder, store, clock } = server;
     let tick = (options.firstTick ?? 1) - 1;
+    const firstTicks = new Map<number, number>();
     const send = (type: string, payload: unknown) => {
       recorder.accept({
         ownerUserId: owner.id,
@@ -190,7 +202,8 @@ describe("recording through an outage", () => {
       server,
       ownerId: owner.id,
       sessionId: session.id,
-      info(trackId: number, name = `Track ${trackId}`) {
+      info(trackId: number, name = `Track ${trackId}`, driver = "Ada") {
+        firstTicks.set(trackId, tick + 1);
         send("session.info", {
           track: {
             name,
@@ -209,13 +222,13 @@ describe("recording through an outage", () => {
             carIdx: 1,
             carNumber: "7",
             carScreenName: "GT3",
-            displayName: "Ada",
+            displayName: driver,
           },
           drivers: [],
         });
       },
-      /** Sends one frame and moves the clock by a 20 Hz step. */
-      async frame(lap: number, lastLap = -1) {
+      /** Sends one frame and does not wait for it. */
+      push(lap: number, lastLap = -1) {
         tick += 1;
         send("relay.raw_frame", {
           ...fixture.payload,
@@ -224,8 +237,26 @@ describe("recording through an outage", () => {
           Lap: lap,
           LapLastLapTime: lastLap,
         });
-        await recorder.settled();
         clock.ms += 50;
+      },
+      /** Sends one frame and moves the clock by a 20 Hz step. */
+      async frame(lap: number, lastLap = -1) {
+        this.push(lap, lastLap);
+        await recorder.settled();
+      },
+      lastTick: () => tick,
+      /** The first tick sent after this track's session.info. */
+      tickOf: (trackId: number) => firstTicks.get(trackId),
+      /** Drivers' names in the stored session.info lines, by recording. */
+      async names(recordingId: string) {
+        const lines = await readRecordingLines(
+          store,
+          recordingPrefix(owner.id, recordingId),
+        );
+        return lines
+          .map((line) => JSON.parse(line))
+          .filter((line) => line.type === "session.info")
+          .map((line) => line.payload.player.displayName as string);
       },
       /** Stored frame ticks by recording, oldest recording first. */
       async ticks() {
@@ -417,6 +448,216 @@ describe("recording through an outage", () => {
     ]);
   }, 60_000);
 
+  /** JSON the recorder keeps in memory, wherever it waits. */
+  const waiting = (recorder: SessionRecorder) =>
+    (recorder as unknown as { waitingBytes(): number }).waitingBytes();
+
+  function gate() {
+    let open = () => {};
+    const closed = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    return { closed, open: () => open() };
+  }
+
+  /** Lets everything run that does not wait for the gate. */
+  const breathe = () => new Promise((resolve) => setTimeout(resolve, 50));
+
+  it("bounds what waits for a store that is slow but works", async () => {
+    const limit = 200_000;
+    const r = await rig({ queueMaxBytes: limit });
+    r.info(1);
+    await r.frame(1);
+    const { closed, open } = gate();
+    r.store.slow = closed;
+    let most = 0;
+    for (let i = 0; i < 2000; i += 1) {
+      r.push(1);
+      // The upload is on its way before the queue fills up.
+      if (i % 100 === 0 || (i < 40 && i % 5 === 0)) {
+        await breathe();
+      }
+      most = Math.max(most, waiting(r.recorder));
+    }
+    // The queue, and the chunk being written with the line that made it due.
+    expect(most).toBeLessThan(limit + CHUNK + 10_000);
+    r.store.slow = null;
+    open();
+    await r.recorder.settled();
+    expect(waiting(r.recorder)).toBeLessThan(CHUNK);
+    // It goes on as before, with the hole where the frames were dropped.
+    await r.frame(1);
+    await r.recorder.flushAll();
+    const [recording, ...others] = await r.ticks();
+    expect(others).toEqual([]);
+    const kept = (recording?.ticks.length ?? 0) - 1;
+    expect(kept).toBeGreaterThan(20);
+    expect(recording?.ticks).toEqual([...range(1, kept), 2002]);
+    expect(r.logs).toEqual([
+      "warn recording queue full, dropping frames",
+      "warn recording has a gap, messages were dropped",
+    ]);
+  }, 30_000);
+
+  it("shares one limit among all relays", async () => {
+    const limit = 300_000;
+    const first = await rig({ totalMaxBytes: limit });
+    const second = await rig({ server: first.server, firstTick: 5000 });
+    first.info(1);
+    second.info(2);
+    await first.recorder.settled();
+    const { closed, open } = gate();
+    first.store.slow = closed;
+    for (let i = 0; i < 500; i += 1) {
+      first.push(1);
+      second.push(1);
+      if (i % 100 === 0) {
+        await breathe();
+      }
+      expect(waiting(first.recorder)).toBeLessThan(limit + 20_000);
+    }
+    first.store.slow = null;
+    open();
+    await first.recorder.settled();
+    await second.frame(1);
+    expect((await second.ticks())[0]?.track).toBe("2");
+  }, 30_000);
+
+  it.each([
+    ["database", "queued behind it"],
+    ["store", "in the buffer"],
+  ])(
+    "bounds roster updates while the %s is down, %s",
+    async (part) => {
+      const limit = 40_000;
+      const r = await rig({ heldMaxBytes: limit, bufferMaxBytes: limit });
+      if (part === "database") {
+        r.flaky.down.add("select");
+        r.info(1);
+      } else {
+        r.info(1);
+        await r.frame(1);
+        r.store.down = true;
+      }
+      for (let i = 0; i < 60; i += 1) {
+        await r.frame(1);
+      }
+      for (let i = 0; i < 400; i += 1) {
+        r.info(1, "Track 1", `Driver ${i}`);
+        await r.recorder.settled();
+        expect(waiting(r.recorder)).toBeLessThan(limit + 2000);
+      }
+      r.flaky.down.clear();
+      r.store.down = false;
+      r.clock.ms += 60_000;
+      await r.frame(1);
+      await r.recorder.flushAll();
+      const recordings = await r.ticks();
+      expect(recordings.map(({ track }) => track)).toEqual(["1"]);
+      const names = await r.names(r.sessionId);
+      expect(names.at(-1)).toBe("Driver 399");
+    },
+    30_000,
+  );
+
+  it.each([
+    [{ queueMaxBytes: 30_000 }, "slow"],
+    [{ heldMaxBytes: 30_000 }, "down"],
+  ] as const)(
+    "stops at more events than it can keep, and mixes none (%j)",
+    async (options, how) => {
+      const r = await rig(options);
+      r.info(1);
+      await r.frame(3);
+      const { closed, open } = gate();
+      if (how === "slow") {
+        // The next frame is due for upload, and everything waits behind it.
+        r.store.slow = closed;
+        for (let i = 0; i < 40; i += 1) {
+          r.push(3);
+        }
+      } else {
+        r.flaky.down.add("select");
+      }
+      let most = 0;
+      for (let track = 2; track < 300; track += 1) {
+        r.info(track);
+        r.push(3);
+        if (how === "down") {
+          await r.recorder.settled();
+        }
+        most = Math.max(most, waiting(r.recorder));
+      }
+      expect(most).toBeLessThan(CHUNK + 60_000);
+      // The first event again, though not the same evening's.
+      r.info(1);
+      r.push(3);
+      const lastTick = r.lastTick();
+      open();
+      r.store.slow = null;
+      r.flaky.down.clear();
+      r.clock.ms += 60_000;
+      await r.recorder.settled();
+      // Nobody knows whose frames these are, until the next session.info.
+      await r.frame(3);
+      await r.frame(3);
+      r.info(500);
+      const next = lastTick + 3;
+      await r.frame(3);
+      await r.recorder.flushAll();
+
+      const recordings = await r.ticks();
+      const known = recordings.find(({ track }) => track === "500");
+      expect(known).toEqual({ track: "500", ended: false, ticks: [next] });
+      const all = recordings.flatMap(({ ticks }) => ticks);
+      expect(all).not.toContain(lastTick);
+      expect(all).not.toContain(lastTick + 1);
+      expect(all).not.toContain(lastTick + 2);
+      // Every other event has ended, with only its own frames.
+      expect(
+        recordings.filter(({ ended }) => !ended).map(({ track }) => track),
+      ).toEqual(["500"]);
+      for (const { track, ticks } of recordings) {
+        const own = Number(track);
+        if (own > 1 && own < 300 && ticks.length > 0) {
+          expect(ticks, `track ${track}`).toEqual([r.tickOf(own)]);
+        }
+      }
+      expect(r.logs).toContain(
+        "error recording stopped until the next session.info, queue full",
+      );
+    },
+    30_000,
+  );
+
+  it("opens a new recording for an event it knew before it lost count", async () => {
+    const r = await rig({ heldMaxBytes: 1 });
+    r.flaky.down.add("select");
+    for (let track = 1; track < 60; track += 1) {
+      r.info(track);
+    }
+    await r.recorder.settled();
+    r.flaky.down.clear();
+    r.clock.ms += 60_000;
+    await r.frame(3);
+    const known = Math.max(
+      ...(await r.ticks()).map((row) => Number(row.track)),
+    );
+    expect(known).toBeLessThan(59);
+    // The last event it knew, driven again after others it never saw.
+    r.info(known);
+    await r.frame(3);
+    await r.recorder.flushAll();
+    const rows = (await r.ticks()).filter((row) => row.track === `${known}`);
+    expect(rows).toHaveLength(2);
+    expect(rows).toContainEqual({ track: `${known}`, ended: true, ticks: [] });
+    expect(rows).toContainEqual({
+      track: `${known}`,
+      ended: false,
+      ticks: [2],
+    });
+  });
+
   it("drops frames past the hold limit but keeps every session.info", async () => {
     const r = await rig({ heldMaxBytes: 20_000 });
     r.flaky.down.add("select");
@@ -439,7 +680,8 @@ describe("recording through an outage", () => {
       "2",
     );
     expect(r.logs.filter((line) => line.startsWith("warn"))).toEqual([
-      "warn recording hold full, dropping frames",
+      "warn recording queue full, dropping frames",
+      "warn recording has a gap, messages were dropped",
     ]);
   });
 
