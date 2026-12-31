@@ -202,10 +202,10 @@ export const UNLIMITED_TIME_CUTOFF_S = 172800;
 export const LEADER_FLAG_GRACE_S = 5;
 
 /**
- * Green laps behind the recent fuel median. Three is the fewest that lets a
- * median ignore one odd lap.
+ * Green laps behind the recent fuel median. It shows harder driving after
+ * three such laps, and two odd laps do not move it.
  */
-export const RECENT_FUEL_LAPS = 3;
+export const RECENT_FUEL_LAPS = 5;
 
 /**
  * IRSDK_UNLIMITED_TIME, the `SessionTimeRemain` value for a session with no
@@ -1891,7 +1891,7 @@ export function stintFuelPerLap(
  * The stint median, or the median of the last `RECENT_FUEL_LAPS` green laps
  * when that is higher. A driver who stops saving fuel burns more at once,
  * and the stint median takes half the stint to show it. Never the lower
- * one, and one odd lap does not move either median far.
+ * one, and an odd lap or two does not move either median far.
  */
 function plannedSample(laps: readonly StintLap[]): FuelPerLapSample | null {
   const stint = stintSample(laps);

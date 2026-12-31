@@ -127,11 +127,12 @@ Never plan fewer laps than the driver still needs.
 - `planFuel` in `packages/core/src/fuel-strategy.ts` plans from that lap
   count. Missing inputs return `insufficient_data`, never a guessed plan.
   It plans on the higher of the stint median and the median of the last
-  three green laps. `canFinish` means that the plan has no stop: the
+  five green laps (`RECENT_FUEL_LAPS`). `canFinish` means that the plan has no stop: the
   reserve is met, give or take a fifth of it (`RESERVE_TOLERANCE`), and
   `reserveShortLiters` says how much is missing. On the last lap no
   reserve is asked for when the fuel on board reaches the flag at that same
-  fuel use.
+  fuel use. `lastLapShortOfReserve` then says that more than a fifth of it is
+  missing, and the card says to save fuel. Evandro agreed these rules.
 - Cover the extra-lap paths with tests that fail if those paths are
   removed.
 - `apps/server/src/fuel-trace.test.ts` keeps 14 synthetic races where the
