@@ -6,6 +6,7 @@ import {
   LIVE_BACKOFF,
   type LiveSocket,
   startLiveConnection,
+  UNREADABLE_LIMIT,
 } from "./connection";
 import { createLiveStore } from "./store";
 import { live, SESSION } from "./test-fixtures";
@@ -283,6 +284,50 @@ describe("startLiveConnection", () => {
     h.latest().send({ ...live("domain.snapshot", 0), version: 0 });
     expect(h.store.getState().endReason).toBe("upgrade_required");
     expect(h.latest().closedWith).toBe(1000);
+  });
+
+  it("stops when the server's protocol is newer than this page", async () => {
+    const h = harness();
+    await settle();
+    h.latest().open();
+    h.latest().send({ ...live("domain.snapshot", 0), version: 2 });
+    expect(h.store.getState().endReason).toBe("upgrade_required");
+  });
+
+  /** A fuel message with a field this page has never heard of. */
+  function newerFuel(seq: number) {
+    const message = live("strategy.recommendation", seq);
+    return { ...message, payload: { ...message.payload, fromTheFuture: 1 } };
+  }
+
+  it("asks for a reload when every fuel message is unreadable, though snapshots are fine", async () => {
+    const h = harness();
+    await settle();
+    h.latest().open();
+    for (let i = 0; i < UNREADABLE_LIMIT; i += 1) {
+      expect(h.store.getState().status).toBe("open");
+      h.latest().send(live("domain.snapshot", 2 * i));
+      h.latest().send(newerFuel(2 * i + 1));
+    }
+    expect(h.store.getState().status).toBe("ended");
+    expect(h.store.getState().endReason).toBe("upgrade_required");
+    expect(h.latest().closedWith).toBe(1000);
+  });
+
+  it("puts up with a few bad messages, and with types it doesn't show", async () => {
+    const h = harness();
+    await settle();
+    h.latest().open();
+    for (let round = 0; round < 3; round += 1) {
+      for (let i = 1; i < UNREADABLE_LIMIT; i += 1) {
+        h.latest().send(newerFuel(100 * round + i));
+      }
+      h.latest().send(live("strategy.recommendation", 100 * round + 99));
+    }
+    for (let i = 0; i < 2 * UNREADABLE_LIMIT; i += 1) {
+      h.latest().send({ ...live("event.lap", 400 + i), type: "event.new" });
+    }
+    expect(h.store.getState().status).toBe("open");
   });
 
   it("closes the socket and cancels a pending retry on stop", async () => {
