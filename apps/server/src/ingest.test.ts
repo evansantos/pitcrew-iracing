@@ -687,25 +687,39 @@ describe("refused messages", () => {
       expect(accepted.map(({ message }) => message.seq)).toEqual([0, 1, 2]);
     });
 
-    it("takes all of what it sends or nothing, so no new event goes missing", async () => {
+    it("keeps a session.info behind more frames than the rate allows", async () => {
+      const { accepted, connect } = setup({ burst: 3 });
+      const check = pending();
+      const relay = connect(check.confirm);
+      for (let i = 0; i < 20; i += 1) {
+        relay.deliver(frame(sessionId, i));
+      }
+      relay.deliver(info(20));
+      relay.deliver(frame(sessionId, 21));
+      check.resolve(true);
+      await settle();
+      // The frames over the rate go. What starts the next event does not.
+      expect(accepted.map(({ message }) => message.seq)).toEqual([0, 1, 2, 20]);
+    });
+
+    it("turns away a relay that sends more than can wait, and uses none of it", async () => {
       const { accepted, connect, gateway } = setup({ burst: 3 });
       const check = pending();
       const relay = connect(check.confirm);
       const codes = closes(relay);
-      for (let i = 0; i < 3; i += 1) {
+      for (let i = 0; i < 30; i += 1) {
         relay.deliver(frame(sessionId, i));
       }
       expect(codes).toEqual([]);
-      // The session.info of the next event is one too many.
-      relay.deliver(info(3));
+      relay.deliver(info(30));
       expect(codes).toEqual([INGEST_CLOSE.tryAgainLater]);
-      relay.deliver(frame(sessionId, 4));
+      relay.deliver(frame(sessionId, 31));
       check.resolve(true);
       await settle();
       expect(accepted).toEqual([]);
       expect(gateway.hasSession(sessionId)).toBe(false);
 
-      // It connects again and has room for everything.
+      // It connects again.
       const again = connect(async () => true);
       again.deliver(frame(sessionId, 0));
       await settle();

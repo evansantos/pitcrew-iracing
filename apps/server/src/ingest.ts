@@ -50,6 +50,13 @@ export const REJECT_NOTICE_MS = 5_000;
 /** How long a new relay connection may wait to be confirmed. */
 export const ADMISSION_TIMEOUT_MS = 5_000;
 
+/**
+ * What may wait for that: ten full bursts, so a relay that sends a backlog at
+ * once is not turned away each time it tries.
+ */
+const ADMISSION_MAX_BURSTS = 10;
+const ADMISSION_MAX_BYTES = 8 * 1024 * 1024;
+
 /** `error.detail` allows 500 characters. */
 const MAX_DETAIL_LENGTH = 500;
 
@@ -139,6 +146,7 @@ interface LiveConnection extends IngestConnection {
     data: Buffer | ArrayBuffer | Buffer[];
     isBinary: boolean;
   }> | null;
+  waitingBytes: number;
 }
 
 const REJECT_REASONS: readonly IngestRejectReason[] = [
@@ -286,6 +294,7 @@ export class IngestGateway {
       notifiedAt: new Map(),
       closed: false,
       waiting: confirm === undefined ? null : [],
+      waitingBytes: 0,
     };
 
     const previous = this.byDevice.get(connection.deviceId);
@@ -310,8 +319,14 @@ export class IngestGateway {
     socket.on("message", (data, isBinary) => {
       if (live.waiting === null) {
         this.receive(live, data, isBinary, log);
-      } else if (live.waiting.length < this.limits.burst) {
+      } else if (
+        live.waiting.length < this.limits.burst * ADMISSION_MAX_BURSTS &&
+        live.waitingBytes < ADMISSION_MAX_BYTES
+      ) {
+        // The rate limits apply once it is used, in the order it came in, so
+        // a session.info keeps its own budget and its place.
         live.waiting.push({ data, isBinary });
+        live.waitingBytes += textOf(data).length;
       } else if (!live.closed) {
         // Dropping some would hide a session.info that starts another event,
         // and what follows would go into the old one. The relay starts over.
