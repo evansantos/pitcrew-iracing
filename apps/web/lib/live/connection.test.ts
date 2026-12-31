@@ -314,6 +314,29 @@ describe("startLiveConnection", () => {
     expect(h.latest().closedWith).toBe(1000);
   });
 
+  it("says at once that the session details are unreadable, until they are not", async () => {
+    const h = harness();
+    await settle();
+    h.latest().open();
+    const info = live("session.info", 0);
+    h.latest().send({ ...info, payload: { ...info.payload, newField: 1 } });
+    expect(h.store.getState().sessionInfoUnreadable).toBe(true);
+    // Good numbers don't make up for it, and one bad message ends nothing.
+    h.latest().send(live("domain.snapshot", 1));
+    h.latest().send(live("strategy.recommendation", 2));
+    expect(h.store.getState()).toMatchObject({
+      status: "open",
+      sessionInfo: null,
+      sessionInfoUnreadable: true,
+    });
+    h.latest().send(live("session.info", 3));
+    expect(h.store.getState().sessionInfoUnreadable).toBe(false);
+    expect(h.store.getState().sessionInfo).not.toBeNull();
+    // Nor is another kind of message about the session details.
+    h.latest().send(newerFuel(4));
+    expect(h.store.getState().sessionInfoUnreadable).toBe(false);
+  });
+
   it("puts up with a few bad messages, and with types it doesn't show", async () => {
     const h = harness();
     await settle();
