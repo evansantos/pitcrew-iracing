@@ -410,6 +410,7 @@
       },
       "runsDry": "The tank runs dry before you can reach the pits. Save fuel.",
       "stopNow": "Box this lap. Add {amount} {unit}.",
+      "stopTight": "Box this lap and save fuel, it will be close. Add {amount} {unit}.",
       "stopBy": "Box by the end of lap {lap}. Add {amount} {unit}.",
       "unit": {
         "liters": "{count, plural, one {liter} other {liters}}",

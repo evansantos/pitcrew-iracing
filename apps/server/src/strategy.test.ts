@@ -202,6 +202,12 @@ describe("StrategyEngine", () => {
         litersPerLap: expect.closeTo(2, 6),
         lapsUntilEmpty: expect.closeTo(outLap.litersRemaining / 2, 6),
         source: "last_stint",
+        // The stop is planned on it, so a car is not left without one.
+        canFinish: true,
+        reachesFlag: true,
+        dryBeforeNextPit: false,
+        mayReachPits: true,
+        nextStop: null,
       },
     });
 
@@ -592,6 +598,7 @@ describe("StrategyEngine: the numbers on the card", () => {
       reachesFlag: false,
       reserveLiters: expect.closeTo(1.25, 6),
       dryBeforeNextPit: false,
+      mayReachPits: true,
       // 23.75 L less the reserve lasts 9 laps, to 16.5, so the last line the
       // car can pit at ends lap 15. There it has 5 L. The flag is 14 laps on:
       // 35 L and the reserve, less those 5 L.
@@ -614,6 +621,37 @@ describe("StrategyEngine: the numbers on the card", () => {
       lapsUntilEmpty: expect.closeTo(23.5, 6),
       canFinish: true,
       nextStop: null,
+    });
+  });
+
+  it.each([
+    // At 7.5 the line is half a lap away, and the pit entry a little less.
+    [18.75, 1, false, true],
+    [17.3, 0.42, true, true],
+    [17, 0.3, true, false],
+  ])(
+    "with %f L at the start of lap 1: %f laps left, short of the line %s, may reach the pits %s",
+    (fuelAtOne, laps, short, may) => {
+      const fuel = cardAt({ perLap: 2.5, fuelAtOne, until: 7.5 });
+      expect(fuel).toMatchObject({
+        lapsUntilEmpty: expect.closeTo(laps, 6),
+        dryBeforeNextPit: short,
+        mayReachPits: may,
+        nextStop: { inLap: 7, lapsFromNow: 0 },
+      });
+    },
+  );
+
+  it("plans the stop on the known fuel use when there is no plan", () => {
+    // One green lap is known by 2.5, and a plan takes two. 40 L less 1.5 laps
+    // of 2.5 L is 36.25 L: less the reserve, 14 laps, to the line at 16.
+    expect(cardAt({ perLap: 2.5, fuelAtOne: 40, until: 2.5 })).toMatchObject({
+      status: "insufficient_data",
+      known: {
+        source: "this_stint",
+        canFinish: false,
+        nextStop: { inLap: 15, lapsFromNow: 13 },
+      },
     });
   });
 

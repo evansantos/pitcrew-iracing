@@ -171,6 +171,7 @@ describe("RaceCallouts", () => {
     speech.finish();
     // Rounded up, like the fuel to add on the card.
     race.fuel({ nextStop: { inLap: 12, lapsFromNow: 3, addLiters: 33.71 } });
+    act(() => vi.advanceTimersByTime(3000));
     expect(speech.texts().at(-1)).toBe(text);
     expect(speech.said.at(-1)?.lang).toBe(locale);
     expect(speech.said.at(-1)?.voice).toMatchObject({
@@ -189,12 +190,12 @@ describe("RaceCallouts", () => {
     race.fuel({});
     race.snapshot({ lap: 7 });
     race.snapshot({ lap: 8 });
-    act(() => vi.advanceTimersByTime(1000));
+    act(() => vi.advanceTimersByTime(3000));
     expect(speech.texts().at(-1)).toBe("Lap 8. 8.1 laps of fuel.");
     speech.finish();
     race.fuel({ canFinish: true });
     race.snapshot({ lap: 9 });
-    act(() => vi.advanceTimersByTime(1000));
+    act(() => vi.advanceTimersByTime(3000));
     expect(speech.texts().at(-1)).toBe("Lap 9. Fuel looks good to the end.");
   });
 
@@ -308,10 +309,11 @@ describe("RaceCallouts", () => {
         lapsUntilEmpty: laps,
         nextStop: { inLap: 8, lapsFromNow: 1, addLiters: liters },
       });
+      act(() => vi.advanceTimersByTime(3000));
       expect(speech.texts().at(-1)).toContain(literWords);
       speech.finish();
       race.snapshot({ lap: 8 });
-      act(() => vi.advanceTimersByTime(1000));
+      act(() => vi.advanceTimersByTime(3000));
       expect(speech.texts().at(-1)).toContain(lapWords);
     },
   );

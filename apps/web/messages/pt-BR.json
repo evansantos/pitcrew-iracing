@@ -410,6 +410,7 @@
       },
       "runsDry": "O tanque seca antes de você chegar aos boxes. Economize combustível.",
       "stopNow": "Pare nesta volta. Coloque {amount} {unit}.",
+      "stopTight": "Pare nesta volta e economize, vai ser no limite. Coloque {amount} {unit}.",
       "stopBy": "Pare até o fim da volta {lap}. Coloque {amount} {unit}.",
       "unit": {
         "liters": "{count, plural, one {litro} other {litros}}",

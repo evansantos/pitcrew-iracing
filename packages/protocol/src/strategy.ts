@@ -48,6 +48,36 @@ export const FUEL_PLAN_ASSUMPTIONS = [
   "pit_time_unknown_until_measured",
 ] as const;
 
+const nextStopSchema = z
+  .strictObject({
+    inLap: z
+      .number()
+      .int()
+      .nonnegative()
+      .describe("Pit at the end of this lap, counted like Lap."),
+    lapsFromNow: z
+      .number()
+      .int()
+      .nonnegative()
+      .describe("0 when that is the lap in progress."),
+    addLiters: z
+      .number()
+      .nonnegative()
+      .describe("Fuel to take there, if the car stops no sooner."),
+  })
+  .nullable()
+  .optional()
+  .describe(
+    "The last lap the fuel allows the next stop on, reserve kept. Null when the car can finish, and on the last lap.",
+  );
+
+const mayReachPits = z
+  .boolean()
+  .optional()
+  .describe(
+    "With dryBeforeNextPit: short of the line by so little that the pit entry, which comes before it, may still be reached.",
+  );
+
 /**
  * Fuel use known without a full plan: after a stop, from the last stint, or
  * when the race distance is unknown, as in open practice.
@@ -56,6 +86,16 @@ const knownFuelUseSchema = z.strictObject({
   litersPerLap: z.number().positive(),
   lapsUntilEmpty: z.number().nonnegative(),
   source: z.enum(["this_stint", "last_stint"]),
+  canFinish: z
+    .boolean()
+    .optional()
+    .describe(
+      "This and the fields below are as in a plan, worked out from this fuel use. Missing when the race distance or the tank is unknown.",
+    ),
+  reachesFlag: z.boolean().optional(),
+  dryBeforeNextPit: z.boolean().optional(),
+  mayReachPits,
+  nextStop: nextStopSchema,
 });
 
 /**
@@ -99,28 +139,8 @@ const fuelSchema = z.discriminatedUnion("status", [
       .describe(
         "True when the tank runs dry before the car can reach the pits.",
       ),
-    nextStop: z
-      .strictObject({
-        inLap: z
-          .number()
-          .int()
-          .nonnegative()
-          .describe("Pit at the end of this lap, counted like Lap."),
-        lapsFromNow: z
-          .number()
-          .int()
-          .nonnegative()
-          .describe("0 when that is the lap in progress."),
-        addLiters: z
-          .number()
-          .nonnegative()
-          .describe("Fuel to take there, if the car stops no sooner."),
-      })
-      .nullable()
-      .optional()
-      .describe(
-        "The last lap the fuel allows the next stop on, reserve kept. Null when the car can finish, and on the last lap.",
-      ),
+    mayReachPits,
+    nextStop: nextStopSchema,
     assumptions: z.array(z.enum(FUEL_PLAN_ASSUMPTIONS)).optional(),
     fuelUseRate: fuelUseRateSchema,
   }),

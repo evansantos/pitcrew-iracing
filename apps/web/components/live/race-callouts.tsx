@@ -191,7 +191,12 @@ function useCalloutWords(units: UnitSystem): (callout: Callout) => string {
         return t("stopOff");
       case "stop": {
         const { value } = roundedFuel(callout.addLiters, units, "up");
-        return t(callout.lapsFromNow === 0 ? "stopNow" : "stopBy", {
+        const key = callout.tight
+          ? "stopTight"
+          : callout.lapsFromNow === 0
+            ? "stopNow"
+            : "stopBy";
+        return t(key, {
           lap: callout.inLap,
           amount: number(value, units === "imperial" ? 2 : 1),
           unit: t(`unit.${unit}`, { count: value }),
