@@ -47,6 +47,9 @@ export const DEFAULT_INGEST_LIMITS: IngestLimits = {
 /** A connection is told about each reject reason at most this often. */
 export const REJECT_NOTICE_MS = 5_000;
 
+/** How long a new relay connection may wait to be confirmed. */
+export const ADMISSION_TIMEOUT_MS = 5_000;
+
 /** `error.detail` allows 500 characters. */
 const MAX_DETAIL_LENGTH = 500;
 
@@ -105,6 +108,8 @@ export const INGEST_CLOSE = {
   replaced: 4000,
   revoked: 4001,
   sessionDeleted: 4002,
+  /** It could not be confirmed that the relay may still publish. */
+  tryAgainLater: 1013,
 } as const;
 
 export interface IngestConnection {
@@ -126,6 +131,14 @@ interface LiveConnection extends IngestConnection {
   notifiedAt: Map<IngestRejectReason, number>;
   /** The server closed it. Messages still arriving are ignored. */
   closed: boolean;
+  /**
+   * Messages that came before the relay was confirmed. Null once it is. They
+   * count for nothing until then.
+   */
+  waiting: Array<{
+    data: Buffer | ArrayBuffer | Buffer[];
+    isBinary: boolean;
+  }> | null;
 }
 
 const REJECT_REASONS: readonly IngestRejectReason[] = [
@@ -254,10 +267,16 @@ export class IngestGateway {
    * Binds a freshly upgraded socket to its relay device and session. A newer
    * connection for the same device closes the older one.
    */
+  /**
+   * Binds a relay socket to its session. With `confirm`, none of its messages
+   * is used until that says yes. The socket is registered at once, so a
+   * revoke or a delete in the meantime finds and closes it.
+   */
   attach(
     socket: WebSocket,
     connection: IngestConnection,
     log: FastifyBaseLogger,
+    confirm?: () => Promise<boolean>,
   ): void {
     const live: LiveConnection = {
       ...connection,
@@ -266,6 +285,7 @@ export class IngestGateway {
       serverSeq: 0,
       notifiedAt: new Map(),
       closed: false,
+      waiting: confirm === undefined ? null : [],
     };
 
     const previous = this.byDevice.get(connection.deviceId);
@@ -288,7 +308,13 @@ export class IngestGateway {
     );
 
     socket.on("message", (data, isBinary) => {
-      this.receive(live, data, isBinary, log);
+      if (live.waiting === null) {
+        this.receive(live, data, isBinary, log);
+      } else if (live.waiting.length < this.limits.burst) {
+        live.waiting.push({ data, isBinary });
+      } else if (!live.closed) {
+        this.reject("rate_limited", log, live);
+      }
     });
 
     socket.on("error", (error: Error & { code?: string }) => {
@@ -298,6 +324,7 @@ export class IngestGateway {
     });
 
     socket.on("close", (code) => {
+      live.closed = true;
       const current = this.byDevice.get(connection.deviceId);
       const wasCurrent = current === live;
       // A stale socket must not evict the newer connection that replaced it.
@@ -322,6 +349,72 @@ export class IngestGateway {
         "relay disconnected",
       );
     });
+
+    if (confirm !== undefined) {
+      void this.admit(live, confirm, log);
+    }
+  }
+
+  /** Uses what a relay sent so far once it is confirmed, or closes it. */
+  private async admit(
+    live: LiveConnection,
+    confirm: () => Promise<boolean>,
+    log: FastifyBaseLogger,
+  ): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let allowed: boolean;
+    try {
+      allowed = await Promise.race([
+        confirm(),
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error("relay confirmation timed out"));
+          }, ADMISSION_TIMEOUT_MS);
+        }),
+      ]);
+    } catch (error) {
+      if (!live.closed) {
+        log.warn(
+          { err: error, deviceId: live.deviceId },
+          "relay not confirmed",
+        );
+        this.dropUnconfirmed(
+          live,
+          INGEST_CLOSE.tryAgainLater,
+          "try_again_later",
+        );
+      }
+      return;
+    } finally {
+      clearTimeout(timer);
+    }
+    if (live.closed) {
+      return;
+    }
+    if (!allowed) {
+      this.counts.revokedConnections += 1;
+      this.dropUnconfirmed(live, INGEST_CLOSE.revoked, "revoked");
+      return;
+    }
+    const waiting = live.waiting ?? [];
+    live.waiting = null;
+    for (const { data, isBinary } of waiting) {
+      // A message can close the connection, and then the rest is ignored.
+      this.receive(live, data, isBinary, log);
+    }
+  }
+
+  private dropUnconfirmed(
+    live: LiveConnection,
+    code: number,
+    reason: string,
+  ): void {
+    // Not a newer connection of the same device.
+    if (this.byDevice.get(live.deviceId) === live) {
+      this.byDevice.delete(live.deviceId);
+    }
+    live.waiting = [];
+    this.end(live, code, reason);
   }
 
   /**
