@@ -162,6 +162,7 @@ export {
 } from "./rivals.js";
 export type {
   DomainSnapshot,
+  SessionFlag,
   SnapshotFrame,
   SnapshotIdentity,
   SnapshotRoster,
@@ -171,6 +172,7 @@ export type {
 export {
   domainSnapshot,
   nextSnapshotTires,
+  shownFlags,
   snapshotRoster,
 } from "./snapshot.js";
 export type {

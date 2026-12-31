@@ -7,7 +7,11 @@
  * zero (none set yet), an empty car slot, a clock not started and a session
  * without a limit never reach a viewer.
  */
-import { UNLIMITED_TIME_CUTOFF_S } from "./lap-tracker.js";
+import {
+  CAUTION_FLAGS,
+  CHECKERED_FLAG,
+  UNLIMITED_TIME_CUTOFF_S,
+} from "./lap-tracker.js";
 import {
   nextTireMeasurement,
   opponentsFromSlots,
@@ -19,6 +23,7 @@ import {
 export interface SnapshotFrame {
   SessionTime: number;
   SessionTimeRemain: number;
+  SessionFlags: number;
   SessionLapsRemainEx: number;
   Speed: number;
   RPM: number;
@@ -96,12 +101,40 @@ export interface SnapshotTires {
   rr: TireMeasurement;
 }
 
+/**
+ * The flags a driver acts on, by their irsdk_Flags bits from the iRacing SDK
+ * header. Assumed; to confirm against a real capture (EVA-63).
+ */
+const SHOWN_FLAGS = {
+  red: CAUTION_FLAGS.RED,
+  yellow: CAUTION_FLAGS.YELLOW | CAUTION_FLAGS.YELLOW_WAVING,
+  caution: CAUTION_FLAGS.CAUTION | CAUTION_FLAGS.CAUTION_WAVING,
+  oneLapToGreen: CAUTION_FLAGS.ONE_LAP_TO_GREEN,
+  green: 0x0004,
+  blue: 0x0020,
+  white: 0x0002,
+  checkered: CHECKERED_FLAG,
+  black: 0x0001_0000,
+  disqualified: 0x0002_0000,
+  repair: 0x0010_0000,
+} as const;
+
+export type SessionFlag = keyof typeof SHOWN_FLAGS;
+
+/** The flags out now, from `SessionFlags`. */
+export function shownFlags(bits: number): SessionFlag[] {
+  return (Object.keys(SHOWN_FLAGS) as SessionFlag[]).filter(
+    (flag) => (bits & SHOWN_FLAGS[flag]) !== 0,
+  );
+}
+
 export interface DomainSnapshot {
   sessionTimeSeconds: number;
   lap: number;
   lapDistPct: number;
   /** The sim's own counts, not the planner's. Null when it gives none. */
   session: { timeRemainSeconds: number | null; lapsRemaining: number | null };
+  flags: SessionFlag[];
   player: {
     speedMps: number;
     rpm: number;
@@ -227,6 +260,7 @@ export function domainSnapshot(
         sessionLapsRemaining(frame.SessionLapsRemainEx),
       ),
     },
+    flags: shownFlags(frame.SessionFlags),
     player: {
       speedMps: frame.Speed,
       rpm: frame.RPM,
