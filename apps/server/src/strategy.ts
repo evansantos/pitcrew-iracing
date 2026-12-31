@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   type FuelStrategyResult,
+  forgetRivals,
   fuelUseRate,
   initialRivalState,
   initialTrackerState,
@@ -103,8 +104,18 @@ interface SessionStrategy {
   releaseTimer: unknown;
 }
 
+type RivalSlotEntry = Pick<
+  SessionInfoPayload["drivers"][number],
+  "carNumber" | "carClass" | "carScreenName"
+>;
+
 interface RivalInfo {
   context: RivalContext;
+  /**
+   * The car last seen in each slot, kept after it leaves session info, so
+   * whoever takes the slot next is told apart from it.
+   */
+  entries: ReadonlyMap<number, RivalSlotEntry>;
   /** Display name for drivers whose session info says `consent: true`. */
   names: ReadonlyMap<number, string>;
 }
@@ -128,14 +139,66 @@ export function playerClassFrom(info: SessionInfoPayload): string | null {
 const BLANK_LABEL = "-";
 const orBlank = (value: string) => (value.trim() === "" ? BLANK_LABEL : value);
 
-function rivalInfoFrom(info: SessionInfoPayload): RivalInfo {
+/**
+ * Another number, class or car in the slot is another entry. A blank on
+ * either side says nothing. A driver swap in one car keeps all three, and
+ * the car's stops and stint with them.
+ */
+function sameEntry(a: RivalSlotEntry, b: RivalSlotEntry): boolean {
+  return (["carNumber", "carClass", "carScreenName"] as const).every(
+    (key) => a[key].trim() === "" || b[key].trim() === "" || a[key] === b[key],
+  );
+}
+
+/**
+ * The entry to remember for a slot. A blank keeps what was known about the
+ * same car, so it can't hide the next one. Another car's entry starts over.
+ */
+function rememberedEntry(
+  before: RivalSlotEntry | undefined,
+  now: RivalSlotEntry,
+): RivalSlotEntry {
+  if (before === undefined || !sameEntry(before, now)) {
+    return now;
+  }
+  const keep = (key: keyof RivalSlotEntry) =>
+    now[key].trim() === "" ? before[key] : now[key];
+  return {
+    carNumber: keep("carNumber"),
+    carClass: keep("carClass"),
+    carScreenName: keep("carScreenName"),
+  };
+}
+
+/** Slots that hold another entry than they last did. */
+function retakenSlots(
+  before: RivalInfo | null,
+  info: SessionInfoPayload,
+): number[] {
+  return info.drivers
+    .filter((driver) => {
+      const entry = before?.entries.get(driver.carIdx);
+      return entry !== undefined && !sameEntry(entry, driver);
+    })
+    .map((driver) => driver.carIdx);
+}
+
+function rivalInfoFrom(
+  info: SessionInfoPayload,
+  before: RivalInfo | null,
+): RivalInfo {
   const cars = new Map<number, RivalCarInfo>();
   const names = new Map<number, string>();
+  const entries = new Map(before?.entries);
   for (const driver of info.drivers) {
     cars.set(driver.carIdx, {
       carNumber: orBlank(driver.carNumber),
       carClass: orBlank(driver.carClass),
     });
+    entries.set(
+      driver.carIdx,
+      rememberedEntry(before?.entries.get(driver.carIdx), driver),
+    );
     if (driver.consent) {
       names.set(driver.carIdx, driver.displayName);
     }
@@ -145,7 +208,10 @@ function rivalInfoFrom(info: SessionInfoPayload): RivalInfo {
       playerCarIdx: info.player.carIdx,
       cars,
       playerClass: playerClassFrom(info),
+      // "unknown" is read as a race, as before the type was used here.
+      isRace: info.session.type === "race" || info.session.type === "unknown",
     },
+    entries,
     names,
   };
 }
@@ -153,13 +219,21 @@ function rivalInfoFrom(info: SessionInfoPayload): RivalInfo {
 /**
  * The core rival report as the wire's rivals block. Rivals go by label
  * ("#" + car number); a display name is added only where session info
- * says the driver consents. Member ids never reach the server.
+ * says the driver consents. Member ids never reach the server. No out-lap
+ * penalty is passed: none is measured yet, so gains carry
+ * `outLapPenaltyS: 0` and the web says no out-lap loss is included.
  */
-function rivalsBlock(state: SessionStrategy): StrategyPayload["rivals"] {
+function rivalsBlock(
+  state: SessionStrategy,
+  frame: RawSdkFrame,
+): StrategyPayload["rivals"] {
   if (state.rivalInfo === null) {
     return { status: "insufficient_data", reason: "no_session_info" };
   }
-  const report = rivalReport(state.rivals, state.rivalInfo.context);
+  const distance = lapsLeft(state.tracker, frame);
+  const report = rivalReport(state.rivals, state.rivalInfo.context, {
+    lapsRemaining: distance.status === "ok" ? distance.lapsRemaining : null,
+  });
   if (report.status !== "ok") {
     return { status: "insufficient_data", reason: report.reason };
   }
@@ -234,7 +308,11 @@ export class StrategyEngine {
       }
       state.playerDisplayName = displayName;
       state.fuelKgPerLiter = fuelKgPerLiter ?? null;
-      state.rivalInfo = rivalInfoFrom(message.payload);
+      state.rivals = forgetRivals(
+        state.rivals,
+        retakenSlots(state.rivalInfo, message.payload),
+      );
+      state.rivalInfo = rivalInfoFrom(message.payload, state.rivalInfo);
       return null;
     }
     return this.onFrame(message.sessionId, state, message.payload);
@@ -349,7 +427,7 @@ export class StrategyEngine {
         fuel,
         tires: null,
         pitWindow: null,
-        rivals: rivalsBlock(state),
+        rivals: rivalsBlock(state, frame),
       },
     };
     state.seq += 1;

@@ -911,6 +911,152 @@ describe("StrategyEngine rivals (EVA-19)", () => {
     });
   });
 
+  describe("when a slot in session info changes", () => {
+    const base = rivalInfo().payload.drivers;
+    /** Session info with car 0's entry changed. */
+    const withCar0 = (change: Partial<(typeof base)[number]>) =>
+      rivalInfo(
+        {},
+        base.map((driver) =>
+          driver.carIdx === 0
+            ? ({ ...driver, ...change } as typeof driver)
+            : driver,
+        ),
+      );
+    /** Cars 0 and 1 each stop for 2 s; then the infos arrive. */
+    const stopsAfter = (...infos: SessionInfoMessage[]) => {
+      const engine = new StrategyEngine();
+      engine.accept(rivalInfo());
+      for (let i = 0; i < 120; i += 1) {
+        const pit = i >= 70 && i < 78;
+        engine.accept(
+          rivalFrame(i, { CarIdxOnPitRoad: [pit, pit, false, false] }),
+        );
+      }
+      for (const info of infos) {
+        engine.accept(info);
+      }
+      const rivals = engine.accept(rivalFrame(120))?.payload.rivals;
+      if (rivals?.status !== "ok") {
+        throw new Error("expected a rivals block");
+      }
+      return [0, 1].map((carIdx) => {
+        const row = rivals.rivals.find((r) => r.carIdx === carIdx);
+        return [row?.pit.stops, row?.recentPaceS === null];
+      });
+    };
+    const kept = [1, false];
+    const dropped = [0, true];
+
+    it.each([
+      ["number", { carNumber: "777" }],
+      ["class", { carClass: "GT4" }],
+      ["car", { carScreenName: "Other GT3" }],
+    ])("drops that slot's history on another %s", (_name, change) => {
+      expect(stopsAfter(withCar0(change))).toEqual([dropped, kept]);
+    });
+
+    it("keeps it through a driver swap, a repeat and a blank", () => {
+      const swapped = withCar0({ consent: true, displayName: "Second Driver" });
+      expect(stopsAfter(swapped)).toEqual([kept, kept]);
+      expect(stopsAfter(rivalInfo())).toEqual([kept, kept]);
+      expect(stopsAfter(withCar0({ carNumber: "" }))).toEqual([kept, kept]);
+    });
+
+    it("tells the next car after a blank entry for the one before", () => {
+      const blank = withCar0({
+        carNumber: "",
+        carClass: " ",
+        carScreenName: "",
+      });
+      const next = withCar0({ carNumber: "777" });
+      expect(stopsAfter(blank, next)).toEqual([dropped, kept]);
+      expect(stopsAfter(blank, blank, next)).toEqual([dropped, kept]);
+      expect(stopsAfter(blank, withCar0({ carClass: "GT4" }))).toEqual([
+        dropped,
+        kept,
+      ]);
+      expect(stopsAfter(blank, rivalInfo())).toEqual([kept, kept]);
+    });
+
+    it("remembers nothing of the car before for a blank in the next one's entry", () => {
+      // #777 comes without a car name, stops once, then its name arrives.
+      const engine = new StrategyEngine();
+      engine.accept(rivalInfo());
+      engine.accept(rivalFrame(0));
+      engine.accept(withCar0({ carNumber: "777", carScreenName: "" }));
+      for (let i = 1; i < 120; i += 1) {
+        const pit = i >= 70 && i < 78;
+        engine.accept(
+          rivalFrame(i, { CarIdxOnPitRoad: [pit, false, false, false] }),
+        );
+      }
+      engine.accept(withCar0({ carNumber: "777", carScreenName: "Other GT3" }));
+      const rivals = engine.accept(rivalFrame(120))?.payload.rivals;
+      expect(
+        rivals?.status === "ok" &&
+          rivals.rivals.find((r) => r.carIdx === 0)?.pit.stops,
+      ).toBe(1);
+    });
+
+    it("tells the next car in a slot that was empty for a while", () => {
+      const without = rivalInfo(
+        {},
+        base.filter((driver) => driver.carIdx !== 0),
+      );
+      expect(stopsAfter(without, rivalInfo())).toEqual([kept, kept]);
+      expect(stopsAfter(without, withCar0({ carNumber: "777" }))).toEqual([
+        dropped,
+        kept,
+      ]);
+    });
+  });
+
+  it("ranks a class by the SDK position and makes no pit call in practice", () => {
+    const engine = new StrategyEngine();
+    const info = rivalInfo();
+    engine.accept({
+      ...info,
+      payload: {
+        ...info.payload,
+        session: { ...info.payload.session, type: "practice" },
+      },
+    });
+    // By best lap: car 0, the player, car 1. On the road car 1 is first.
+    const rivals = engine.accept(
+      rivalFrame(0, { CarIdxPosition: [1, 3, 2, 4] }),
+    )?.payload.rivals;
+    expect(rivals).toMatchObject({
+      player: { classPosition: 2 },
+      rivals: [
+        { carIdx: 0, classPosition: 1 },
+        { carIdx: 1, classPosition: 3 },
+        { carIdx: 3, classPosition: 1 },
+      ],
+      undercut: { status: "insufficient_data", reason: "not_racing" },
+      overcut: { status: "insufficient_data", reason: "not_racing" },
+    });
+  });
+
+  it("makes no pit call with too few laps left", () => {
+    const engine = new StrategyEngine();
+    engine.accept(rivalInfo());
+    lastRivals(engine);
+    const undercutWith = (i: number, SessionLapsRemainEx: number) => {
+      const rivals = engine.accept(rivalFrame(i, { SessionLapsRemainEx }))
+        ?.payload.rivals;
+      return rivals?.status === "ok" ? rivals.undercut : null;
+    };
+    expect(undercutWith(120, 2)).toEqual({
+      status: "insufficient_data",
+      reason: "too_few_laps_left",
+      targetCarIdx: 0,
+    });
+    expect(undercutWith(121, 3)).not.toMatchObject({
+      reason: "too_few_laps_left",
+    });
+  });
+
   it("starts the rival state over when the player's car changes", () => {
     const engine = new StrategyEngine();
     engine.accept(rivalInfo());
