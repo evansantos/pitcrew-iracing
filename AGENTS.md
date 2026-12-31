@@ -71,11 +71,20 @@ There is no sim reader in this tree. A paired relay (outside the repo) opens
    `timedRaceEndSeconds`, or the rival functions
    (`apps/web/lib/no-strategy-math.test.ts`).
 4. **Live UI.** Session info and strategy go to viewers through
-   `apps/server/src/live.ts`. Domain snapshots (`domain.snapshot`) are on
-   the protocol and the hub, but ingest does not yet normalize raw frames
-   into snapshots (EVA-16; see the comment in `apps/server/src/app.ts`).
-   The browser checks live messages with `parseWireMessage`
-   (`apps/web/lib/live/connection.ts`).
+   `apps/server/src/live.ts`. `SnapshotEngine`
+   (`apps/server/src/snapshot.ts`) turns each new raw frame plus the latest
+   `session.info` into `domain.snapshot`, using `domainSnapshot` in
+   `packages/core/src/snapshot.ts`. Nothing is sent before `session.info`,
+   and a car that `session.info` does not name is left out, because the
+   wire cannot identify the pace car. The mapping is not yet checked
+   against a real recording (EVA-9, EVA-16). Its optional `session` block
+   carries the sim's own time and laps left; web shows those and derives no
+   clock. The browser checks live messages with `parseWireMessage`
+   (`apps/web/lib/live/connection.ts`), and dates them on the viewer's
+   clock. Use `useNotLive` or `useLiveNow`
+   (`apps/web/lib/live/plan-age.ts`) for anything that shows the car, so it
+   does not look live once it is old. Message objects are strict, so deploy
+   web before the server when a wire schema gains a field.
 5. **Replay.** The replay page reads `GET /api/sessions/:id/frames`. The
    page schema leaves `frames` as `unknown[]`
    (`packages/protocol/src/api.ts`). `apps/web/lib/api.ts` keeps
@@ -83,10 +92,12 @@ There is no sim reader in this tree. A paired relay (outside the repo) opens
    `relayRawFrameMessageSchema`. Lap analysis uses `@pitcrew/core`
    (`splitLaps`, `lapTrace`, `lapDelta`, `analyzeSectors`).
 
-Normalization helpers that already exist in core:
-`opponentsFromSlots` and `sessionLapsRemaining` in
-`packages/core/src/telemetry.ts`. Empty `CarIdx` slots (`-1`) never become
-opponents. `SessionLapsRemainEx` `32767` becomes `null` (not lap-limited).
+Normalization helpers in core: `opponentsFromSlots`, `nextTireMeasurement`
+and `sessionLapsRemaining` in `packages/core/src/telemetry.ts`, and
+`domainSnapshot`, `nextSnapshotTires` and `snapshotRoster` in
+`packages/core/src/snapshot.ts`. Empty `CarIdx` slots (any distance below
+0) never become opponents. `SessionLapsRemainEx` `32767` becomes `null`
+(not lap-limited).
 
 ## Invariants
 
@@ -128,7 +139,7 @@ Never plan fewer laps than the driver still needs.
 `CarIdxLapDistPct` allows `-1` (`packages/protocol/src/raw-frame.ts`). That
 value is an empty slot, not a lap distance.
 
-- `opponentsFromSlots` skips `distance === -1`.
+- `opponentsFromSlots` skips `distance < 0`.
 - In the tracker, a `-1` car sample does not move that car's clock
   (`acceptedWrap` / `updateCars` in `lap-tracker.ts`). A return from `-1`
   after a gap is not treated as a crossing.
