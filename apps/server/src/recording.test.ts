@@ -6233,9 +6233,13 @@ describe("session recordings", () => {
       const claimBy = Date.now() + 10_000;
       for (;;) {
         const rows = await listSessionsForOwner(database.db, owner.id);
+        // The key comes first and the claim's own mark after it. Arming between
+        // the two would hold that one and block this connection for good.
+        const claimed = rows.find((row) => row.id === other.id);
         if (
-          rows.find((row) => row.id === other.id)?.iracingSessionKey ===
-          iracingSessionKey(sessionPayload(spa))
+          claimed?.iracingSessionKey ===
+            iracingSessionKey(sessionPayload(spa)) &&
+          claimed.recordingObjectKey !== null
         ) {
           break;
         }
