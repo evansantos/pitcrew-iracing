@@ -87,9 +87,10 @@ describe("session info player car class", () => {
   it("is optional", () => {
     expect(check(undefined)).toEqual([true, true]);
     expect(check("GT3")).toEqual([true, true]);
+    expect(check("")).toEqual([true, true]);
   });
 
-  it.each([[""], [3], [null]])("rejects %j", (value) => {
+  it.each([[3], [null]])("rejects %j", (value) => {
     expect(check(value)).toEqual([false, false]);
   });
 });

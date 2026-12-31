@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 import { protocolErrorMessageSchema } from "@pitcrew/protocol";
@@ -31,6 +32,7 @@ import {
   type IngestedMessage,
   IngestGateway,
   type IngestLimits,
+  REJECT_NOTICE_MS,
 } from "./ingest.js";
 
 const testVerifier: AuthVerifier = {
@@ -580,6 +582,176 @@ describe("relay ingest gateway", () => {
         Object.values(gateway.metrics().rejected).reduce((a, b) => a + b, 0),
       ).toBe(0);
     }, 30_000);
+  });
+});
+
+describe("refused messages", () => {
+  const sessionId = "session-a";
+  const canonicalInfo = (
+    JSON.parse(
+      readFileSync(
+        new URL(
+          "../../../packages/protocol/fixtures/canonical.json",
+          import.meta.url,
+        ),
+        "utf8",
+      ),
+    ) as { sessionInfo: Record<string, unknown> }
+  ).sessionInfo;
+
+  function info(seq: number) {
+    return { ...canonicalInfo, streamId: "relay-stream", sessionId, seq };
+  }
+
+  class FakeRelay extends EventEmitter {
+    readyState = 1;
+    readonly got: Array<ReturnType<typeof protocolErrorMessageSchema.parse>> =
+      [];
+    send(data: string): void {
+      this.got.push(protocolErrorMessageSchema.parse(JSON.parse(data)));
+    }
+    close(code = 1000): void {
+      this.readyState = 3;
+      this.emit("close", code);
+    }
+    deliver(message: unknown): void {
+      const text =
+        typeof message === "string" ? message : JSON.stringify(message);
+      this.emit("message", Buffer.from(text), false);
+    }
+  }
+
+  function setup(limits: Partial<IngestLimits> = {}) {
+    const clock = { now: 0 };
+    const gateway = new IngestGateway(
+      { ...DEFAULT_INGEST_LIMITS, ...limits },
+      () => clock.now,
+    );
+    const warned: Array<Record<string, unknown>> = [];
+    const debugged: Array<Record<string, unknown>> = [];
+    const log = {
+      info() {},
+      error() {},
+      warn: (fields: Record<string, unknown>) => warned.push(fields),
+      debug: (fields: Record<string, unknown>) => debugged.push(fields),
+    } as unknown as FastifyBaseLogger;
+    const accepted: IngestedMessage[] = [];
+    gateway.onAccepted((ingested) => accepted.push(ingested));
+    const connect = () => {
+      const relay = new FakeRelay();
+      gateway.attach(
+        relay as unknown as WebSocket,
+        { ownerUserId: "owner", deviceId: "device", sessionId },
+        log,
+      );
+      return relay;
+    };
+    return { clock, gateway, warned, debugged, accepted, connect };
+  }
+
+  it("tells the relay which fields failed, without their values", () => {
+    const { connect, warned } = setup();
+    const relay = connect();
+
+    relay.deliver(
+      frame(sessionId, 0, {
+        payload: { FuelLevel: "secret-value", NewSdkVar: "other-secret" },
+      }),
+    );
+
+    expect(relay.got).toHaveLength(1);
+    expect(relay.got[0]).toMatchObject({
+      type: "error",
+      streamId: "server",
+      sessionId,
+      seq: 0,
+      payload: { code: "message_rejected", reason: "invalid_message" },
+    });
+    const detail = relay.got[0]?.payload.detail ?? "";
+    expect(detail.split(", ").sort()).toEqual([
+      "payload.FuelLevel",
+      "payload.NewSdkVar",
+    ]);
+    expect(warned).toHaveLength(1);
+    expect(warned[0]).toMatchObject({ reason: "invalid_message" });
+    expect(JSON.stringify([relay.got, warned])).not.toContain("secret");
+  });
+
+  it("repeats a notice at most every few seconds per reason, and warns once", () => {
+    const { clock, connect, warned, debugged } = setup();
+    const relay = connect();
+    const reasons = () => relay.got.map((error) => error.payload.reason);
+
+    for (let i = 0; i < 10; i += 1) {
+      relay.deliver("{not json");
+    }
+    relay.deliver(frame(sessionId, 3));
+    relay.deliver(frame(sessionId, 3));
+    expect(reasons()).toEqual(["invalid_json", "out_of_order"]);
+
+    clock.now = REJECT_NOTICE_MS - 1;
+    relay.deliver("{not json");
+    expect(reasons()).toHaveLength(2);
+    clock.now = REJECT_NOTICE_MS;
+    relay.deliver("{not json");
+    expect(reasons()).toEqual(["invalid_json", "out_of_order", "invalid_json"]);
+    expect(relay.got.map((error) => error.seq)).toEqual([0, 1, 2]);
+
+    expect(warned.map((fields) => fields.reason)).toEqual([
+      "invalid_json",
+      "out_of_order",
+    ]);
+    // 13 refusals in all, less the two warnings.
+    expect(debugged).toHaveLength(11);
+
+    // A new connection has heard nothing yet.
+    const next = connect();
+    next.deliver("{not json");
+    expect(next.got).toHaveLength(1);
+    expect(warned).toHaveLength(3);
+  });
+
+  it("tells a relay that floods its backlog, and keeps its session info", () => {
+    const { connect, accepted, gateway } = setup();
+    const relay = connect();
+
+    // The clock stands still, so the 40 message burst is all there is.
+    for (let seq = 0; seq < 100; seq += 1) {
+      relay.deliver(seq === 60 ? info(seq) : frame(sessionId, seq));
+    }
+
+    expect(accepted.map((ingested) => ingested.message.seq)).toEqual([
+      ...Array.from({ length: 40 }, (_, seq) => seq),
+      60,
+    ]);
+    expect(accepted[40]?.message.type).toBe("session.info");
+    expect(gateway.metrics().rejected.rate_limited).toBe(59);
+    expect(relay.got.map((error) => error.payload.reason)).toEqual([
+      "rate_limited",
+    ]);
+  });
+
+  it("limits session info too, and a frame cannot use its budget", () => {
+    const { clock, connect, accepted, gateway } = setup({
+      messagesPerSecond: 0,
+      burst: 0,
+      sessionInfoPerSecond: 1,
+      sessionInfoBurst: 2,
+    });
+    const relay = connect();
+
+    relay.deliver({ ...frame(sessionId, 0), streamId: "session.info" });
+    expect(accepted).toHaveLength(0);
+    expect(gateway.metrics().rejected.rate_limited).toBe(1);
+
+    // That frame used one of the two.
+    for (let seq = 0; seq < 3; seq += 1) {
+      relay.deliver(info(seq));
+    }
+    expect(accepted).toHaveLength(1);
+    clock.now = 1000;
+    relay.deliver(info(3));
+    expect(accepted.map((ingested) => ingested.message.seq)).toEqual([0, 3]);
   });
 });
 
