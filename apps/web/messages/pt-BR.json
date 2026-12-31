@@ -163,9 +163,13 @@
       "player_not_classified": "Você ainda não está classificado.",
       "no_car_ahead": "Não há carro à frente na classe.",
       "no_gap": "Ainda não há gap para o carro à frente.",
-      "no_degradation_model": "Ainda não há voltas suficientes para modelar o desgaste.",
-      "no_pace": "É preciso o ritmo recente dos dois carros.",
-      "stint_unknown": "O início do stint atual não foi visto."
+      "no_degradation_model": "Ainda não há voltas constantes suficientes para uma chamada confiável.",
+      "no_pace": "São necessárias mais voltas constantes dos dois carros.",
+      "stint_unknown": "O início do stint atual não foi visto.",
+      "not_racing": "As chamadas de box só funcionam durante uma corrida.",
+      "caution": "Sem chamada de box sob bandeira amarela.",
+      "in_pits": "Você ou o carro à frente está no pit lane.",
+      "too_few_laps_left": "Faltam poucas voltas para funcionar."
     },
     "lastUpdate": {
       "second": "Última atualização há {count, plural, one {# segundo} other {# segundos}}.",

@@ -4,6 +4,10 @@ import { describe, expect, it } from "vitest";
 import { protocolJsonSchemas } from "./json-schema.js";
 import { strategyMessageSchema } from "./strategy.js";
 
+const canonical = JSON.parse(
+  readFileSync(new URL("../fixtures/canonical.json", import.meta.url), "utf8"),
+) as { strategy: { payload: { fuel: Record<string, unknown> } } };
+
 const firstLap = JSON.parse(
   readFileSync(
     new URL("../fixtures/first-lap-strategy.json", import.meta.url),
@@ -54,5 +58,24 @@ describe("first-lap fuel contract", () => {
 
     expect(strategyMessageSchema.safeParse(message).success).toBe(false);
     expect(validator()(message)).toBe(false);
+  });
+});
+
+describe("estimated fuel contract", () => {
+  it("takes reachesFlag as an optional boolean", () => {
+    // Without it, as an older server sends.
+    expect(strategyMessageSchema.safeParse(canonical.strategy).success).toBe(
+      true,
+    );
+    for (const [reachesFlag, valid] of [
+      [true, true],
+      [false, true],
+      [null, false],
+    ] as const) {
+      const message = structuredClone(canonical.strategy);
+      message.payload.fuel.reachesFlag = reachesFlag;
+      expect(strategyMessageSchema.safeParse(message).success).toBe(valid);
+      expect(validator()(message)).toBe(valid);
+    }
   });
 });

@@ -2,11 +2,17 @@ import * as z from "zod";
 import { withDriverConsent } from "./consent.js";
 import { withEnvelope } from "./envelope.js";
 
+/**
+ * Refusing a blank would refuse the whole message, and without session info
+ * nothing is recorded.
+ */
+const blank = "As in the session YAML. Empty when iRacing leaves it blank.";
+
 const otherDriverSchema = withDriverConsent({
   carIdx: z.number().int().nonnegative(),
-  carNumber: z.string().min(1),
-  carClass: z.string().min(1),
-  carScreenName: z.string().min(1),
+  carNumber: z.string().describe(blank),
+  carClass: z.string().describe(blank),
+  carScreenName: z.string().describe(blank),
 });
 
 /**
@@ -17,7 +23,9 @@ const otherDriverSchema = withDriverConsent({
 export const sessionInfoPayloadSchema = z.strictObject({
   track: z.strictObject({
     name: z.string().min(1),
-    configName: z.string().min(1),
+    configName: z
+      .string()
+      .describe(`${blank} Some tracks have a single, unnamed layout.`),
     id: z.number().int(),
     lengthMeters: z.number().positive(),
   }),
@@ -46,15 +54,14 @@ export const sessionInfoPayloadSchema = z.strictObject({
   }),
   player: z.strictObject({
     carIdx: z.number().int().nonnegative(),
-    carNumber: z.string().min(1),
+    carNumber: z.string().describe(blank),
     carScreenName: z.string().min(1),
     displayName: z.string().min(1).describe("The racer's own name."),
     carClass: z
       .string()
-      .min(1)
       .optional()
       .describe(
-        "The player's car class, as in drivers[].carClass. Optional until the relay sends it; without it the rivals block says player_class_unknown.",
+        "The player's car class, as in drivers[].carClass, blank included. Optional until the relay sends it; without it the rivals block says player_class_unknown.",
       ),
     fuelKgPerLiter: z
       .number()
