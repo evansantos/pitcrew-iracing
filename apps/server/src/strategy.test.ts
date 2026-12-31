@@ -1460,6 +1460,45 @@ describe("StrategyEngine rivals (EVA-19)", () => {
     });
   });
 
+  describe("with a blank class", () => {
+    const drivers = rivalInfo().payload.drivers;
+    const classes = (car3: string, car1: string, car0: string) =>
+      drivers.map((driver, i) => ({
+        ...driver,
+        carClass: [car3, car1, car0][i] ?? "",
+      }));
+
+    it.each([
+      ["some rivals have one", classes("GT4", "", "")],
+      ["nobody has one", classes("", " ", "")],
+    ])("does not guess the player's when %s", (_name, cars) => {
+      for (const carClass of ["", "  "]) {
+        const engine = new StrategyEngine();
+        engine.accept(rivalInfo({ carClass }, cars));
+        expect(lastRivals(engine, 4)).toEqual({
+          status: "insufficient_data",
+          reason: "player_class_unknown",
+        });
+      }
+    });
+
+    it("races only cars known to be in the player's class", () => {
+      const engine = new StrategyEngine();
+      // Car 0 is directly ahead on the road, but its class is blank.
+      engine.accept(rivalInfo({}, classes("GT4", "GT3", "")));
+      const rivals = lastRivals(engine);
+      if (rivals?.status !== "ok") {
+        throw new Error("expected a rivals block");
+      }
+      expect(rivals.player).toMatchObject({ carIdx: 2, classPosition: 2 });
+      expect(rivals.undercut).toMatchObject({ targetCarIdx: 1 });
+      expect(rivals.overcut).toMatchObject({ targetCarIdx: 1 });
+      expect(rivals.rivals.find((r) => r.carIdx === 0)).toMatchObject({
+        carClass: "-",
+      });
+    });
+  });
+
   it("starts the rival state over when the player's car changes", () => {
     const engine = new StrategyEngine();
     engine.accept(rivalInfo());
