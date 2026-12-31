@@ -760,6 +760,71 @@ function validLapDist(dist: number): boolean {
 }
 
 /**
+ * True when a same-time sample moved this car farther than
+ * `maxDistanceStep`. Wrap-aware, so a small step across S/F is not a jump.
+ */
+function sameTimeDistanceJump(
+  previous: CarClock | null,
+  dist: number,
+  timeS: number,
+  timeWentBack: boolean,
+  belowRacing: boolean,
+  maxDistanceStep: number,
+): boolean {
+  return (
+    previous !== null &&
+    timeS === previous.lastTimeS &&
+    !timeWentBack &&
+    !belowRacing &&
+    previous.lastDist !== null &&
+    validLapDist(dist) &&
+    Math.abs(dist + wrapChange(previous.lastDist, dist) - previous.lastDist) >
+      maxDistanceStep
+  );
+}
+
+/**
+ * `nextCheckered` reads clocks before `updateCars`. A dt-0 jump must drop
+ * that car's last crossing first, or the flag can treat the stale
+ * `lastCrossS` as a finish. Small same-time wraps keep the crossing.
+ */
+function carsForCheckered(
+  cars: readonly (CarClock | null)[],
+  frame: TrackerFrame,
+  options: ResolvedOptions,
+  previousTimeS: number | null,
+): readonly (CarClock | null)[] {
+  const dists = frame.CarIdxLapDistPct;
+  if (dists === undefined) {
+    return cars;
+  }
+  const timeWentBack =
+    previousTimeS !== null && frame.SessionTime < previousTimeS;
+  const belowRacing =
+    frame.SessionState !== undefined &&
+    frame.SessionState < SESSION_STATE.RACING;
+  return cars.map((clock, carIdx) => {
+    const dist = dists[carIdx];
+    if (
+      clock === null ||
+      dist === undefined ||
+      !validLapDist(dist) ||
+      !sameTimeDistanceJump(
+        clock,
+        dist,
+        frame.SessionTime,
+        timeWentBack,
+        belowRacing,
+        options.maxDistanceStep,
+      )
+    ) {
+      return clock;
+    }
+    return { ...clock, lastCrossS: null };
+  });
+}
+
+/**
  * Wrap the car clock accepts: 0 for forward progress on the same lap, 1 for
  * a line crossing. Null when the sample is out of range, late, backward, or
  * farther than `maxDistanceStep`. `updateCars` keeps a dt 0 clock when
@@ -1046,18 +1111,22 @@ function updateCars(
     // change while SessionTime stays put. An identical repeat is a no-op.
     // Below racing still falls through and drops the lap start, matching
     // v2. Wrap-aware step: a small move across S/F is not a jump.
+    const jumped =
+      validLapDist(dist) &&
+      sameTimeDistanceJump(
+        previous,
+        dist,
+        time,
+        timeWentBack,
+        belowRacing,
+        options.maxDistanceStep,
+      );
     if (
       previous !== null &&
       time === previous.lastTimeS &&
       !timeWentBack &&
       !belowRacing &&
-      !(
-        previous.lastDist !== null &&
-        validLapDist(dist) &&
-        Math.abs(
-          dist + wrapChange(previous.lastDist, dist) - previous.lastDist,
-        ) > options.maxDistanceStep
-      )
+      !jumped
     ) {
       return latchSameTimeClock(previous, onPit, onCaution);
     }
@@ -1605,7 +1674,10 @@ export function stepTracker(
     checkered,
     frame,
     options,
-    cars,
+    // Drop a jumped car's last crossing before the flag reads it.
+    // `updateCars` runs after this call, so a dt-0 jump would otherwise
+    // still look like a recent finish. A position jump is not a time gap.
+    carsForCheckered(cars, frame, options, last?.timeS ?? null),
     crossed,
     // Any gap reconnect: do not finish from the clock before the gap.
     // Pit road, the stall, unknown pit status, and a tow are already
