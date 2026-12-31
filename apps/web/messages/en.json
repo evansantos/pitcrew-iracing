@@ -217,7 +217,13 @@
     "copied": "Copied",
     "revoke": "Revoke",
     "revoked": "Revoked",
-    "viewers": "{count, plural, one {# viewer} other {# viewers}}"
+    "viewers": "{count, plural, one {# viewer} other {# viewers}}",
+    "loadFailed": "Couldn't load your share links. Try again in a moment.",
+    "retry": "Try again",
+    "createFailed": "Couldn't create a link. Try again in a moment.",
+    "createRefused": "Couldn't create a link. This session has ended, or you have too many active links and need to revoke one.",
+    "revokeFailed": "Couldn't revoke the link, so it may still work. Try again in a moment.",
+    "copyFailed": "Couldn't copy the link. Select it and copy it yourself:"
   },
   "fuel": {
     "title": "Fuel",
@@ -263,7 +269,11 @@
     "codeOnce": "Enter this code in the relay. It is shown only now:",
     "empty": "No relay is paired yet.",
     "revoke": "Revoke",
-    "revoked": "Revoked"
+    "revoked": "Revoked",
+    "loadFailed": "Couldn't load your relays. Try again in a moment.",
+    "retry": "Try again",
+    "pairFailed": "Couldn't create a pairing code. Try again in a moment.",
+    "revokeFailed": "Couldn't revoke the relay, so it may still be connected. Try again in a moment."
   },
   "replay": {
     "metaTitle": "Replay · PitCrew",

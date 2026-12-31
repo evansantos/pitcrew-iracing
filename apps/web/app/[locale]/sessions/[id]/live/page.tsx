@@ -46,10 +46,9 @@ export default async function LiveSessionPage({
         </Link>
       </div>
       {webEnv.clerkEnabled ? (
-        <>
-          <OwnerLiveDashboard sessionId={id} units={units} />
+        <OwnerLiveDashboard sessionId={id} units={units}>
           <SessionShareLinks sessionId={id} />
-        </>
+        </OwnerLiveDashboard>
       ) : (
         <p>{t("signInRequired")}</p>
       )}

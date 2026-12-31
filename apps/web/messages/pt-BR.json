@@ -217,7 +217,13 @@
     "copied": "Copiado",
     "revoke": "Revogar",
     "revoked": "Revogado",
-    "viewers": "{count, plural, one {# espectador} other {# espectadores}}"
+    "viewers": "{count, plural, one {# espectador} other {# espectadores}}",
+    "loadFailed": "Não foi possível carregar seus links. Tente de novo em instantes.",
+    "retry": "Tentar de novo",
+    "createFailed": "Não foi possível criar o link. Tente de novo em instantes.",
+    "createRefused": "Não foi possível criar o link. Esta sessão terminou, ou você tem links ativos demais e precisa revogar um.",
+    "revokeFailed": "Não foi possível revogar o link, então ele ainda pode funcionar. Tente de novo em instantes.",
+    "copyFailed": "Não foi possível copiar o link. Selecione e copie você mesmo:"
   },
   "fuel": {
     "title": "Combustível",
@@ -263,7 +269,11 @@
     "codeOnce": "Digite este código no relay. Ele aparece só agora:",
     "empty": "Nenhum relay pareado ainda.",
     "revoke": "Revogar",
-    "revoked": "Revogado"
+    "revoked": "Revogado",
+    "loadFailed": "Não foi possível carregar seus relays. Tente de novo em instantes.",
+    "retry": "Tentar de novo",
+    "pairFailed": "Não foi possível criar um código de pareamento. Tente de novo em instantes.",
+    "revokeFailed": "Não foi possível revogar o relay, então ele ainda pode estar conectado. Tente de novo em instantes."
   },
   "replay": {
     "metaTitle": "Replay · PitCrew",
