@@ -200,7 +200,11 @@
   },
   "spectator": {
     "metaTitle": "Watch · PitCrew",
-    "title": "Shared session"
+    "title": "Shared session",
+    "code": "Share code",
+    "codeHint": "Enter the six-character code or paste the link the driver sent you.",
+    "codeInvalid": "That isn't a share code. It has six letters and numbers, like AB23CD.",
+    "watch": "Watch"
   },
   "share": {
     "label": "Share links",

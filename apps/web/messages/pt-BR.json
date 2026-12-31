@@ -200,7 +200,11 @@
   },
   "spectator": {
     "metaTitle": "Assistir · PitCrew",
-    "title": "Sessão compartilhada"
+    "title": "Sessão compartilhada",
+    "code": "Código de compartilhamento",
+    "codeHint": "Digite o código de seis caracteres ou cole o link que o piloto enviou.",
+    "codeInvalid": "Isso não é um código de compartilhamento. Ele tem seis letras e números, como AB23CD.",
+    "watch": "Assistir"
   },
   "share": {
     "label": "Links de compartilhamento",

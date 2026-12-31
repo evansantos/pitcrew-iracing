@@ -1,5 +1,12 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { NextIntlClientProvider } from "next-intl";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SpectatorFromHash } from "@/components/live/spectator-live";
@@ -70,7 +77,76 @@ describe("spectator fragment", () => {
     expect(screen.getByText(/share link/)).toBeTruthy();
   });
 
-  it.each(["/en/view", "/en/view#", "/en/view#nope"])(
+  /** Answers every ticket request with a 404 and records the codes asked for. */
+  function refuseAll() {
+    const codes: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        codes.push((JSON.parse(String(init?.body)) as { code: string }).code);
+        return new Response("{}", { status: 404 });
+      }),
+    );
+    vi.stubGlobal("WebSocket", QuietSocket);
+    return codes;
+  }
+
+  it("follows a new link pasted into the same tab", async () => {
+    window.history.replaceState(null, "", "/en/view#ZZZZZZ");
+    const codes = refuseAll();
+    renderSpectator();
+    await waitFor(() => expect(codes).toEqual(["ZZZZZZ"]));
+
+    act(() => {
+      window.history.replaceState(null, "", "/en/view#AB23CD");
+      window.dispatchEvent(new HashChangeEvent("hashchange"));
+    });
+    await waitFor(() => expect(codes).toEqual(["ZZZZZZ", "AB23CD"]));
+  });
+
+  function enter(value: string) {
+    fireEvent.change(screen.getByRole("textbox", { name: "Share code" }), {
+      target: { value },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Watch" }));
+  }
+
+  it.each(["/en/view", "/en/view#"])(
+    "asks for a code at %s instead of saying not found",
+    async (href) => {
+      window.history.replaceState(null, "", href);
+      const codes = refuseAll();
+      renderSpectator();
+      expect(screen.queryByRole("alert")).toBeNull();
+
+      enter("nope");
+      expect(screen.getByRole("alert").textContent).toMatch(
+        /isn't a share code/,
+      );
+      expect(codes).toEqual([]);
+
+      enter(" ab23cd");
+      await waitFor(() => expect(codes).toEqual(["AB23CD"]));
+      expect(window.location.hash).toBe("#AB23CD");
+      expect(window.location.pathname).toBe("/en/view");
+    },
+  );
+
+  it("takes another code, or the same one again, after a refusal", async () => {
+    window.history.replaceState(null, "", "/en/view#ZZZZZZ");
+    const codes = refuseAll();
+    renderSpectator();
+    expect((await screen.findByRole("alert")).textContent).toMatch(
+      /wasn't found/,
+    );
+    enter("ZZZZZZ");
+    await waitFor(() => expect(codes).toEqual(["ZZZZZZ", "ZZZZZZ"]));
+    await screen.findByRole("alert");
+    enter("AB23CD");
+    await waitFor(() => expect(codes).toEqual(["ZZZZZZ", "ZZZZZZ", "AB23CD"]));
+  });
+
+  it.each(["/en/view#nope"])(
     "shows not found for %s and does not send a code",
     async (href) => {
       window.history.replaceState(null, "", href);
