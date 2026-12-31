@@ -128,16 +128,17 @@ interface RivalInfo {
  * null, and the block says `player_class_unknown`. Nothing else in session
  * info says it: `drivers` holds the other cars, not the player's, and the
  * protocol does not tie a car model to one class, so a guess from other
- * drivers can confidently pick the wrong class (Parker and MCP, #74).
+ * drivers can confidently pick the wrong class (Parker and MCP, #74). A
+ * blank class is no class either, even when every car's is blank.
  */
 export function playerClassFrom(info: SessionInfoPayload): string | null {
   const { carClass } = info.player;
-  return carClass === undefined ? null : orBlank(carClass);
+  return carClass === undefined || carClass.trim() === "" ? null : carClass;
 }
 
 /**
- * iRacing can leave a class or number blank. Blank classes compare equal, so
- * a session where nobody has one is still one class.
+ * Shown where iRacing leaves a class or number blank. The player's class is
+ * never this, so a car without a class is never one they race for position.
  */
 const BLANK_LABEL = "-";
 const orBlank = (value: string) => (value.trim() === "" ? BLANK_LABEL : value);
