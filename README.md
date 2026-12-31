@@ -20,9 +20,9 @@ packages/setup-parser   placeholder until the setup fixture work
 - Node.js 24 (see `.nvmrc`)
 - pnpm 10 (see `packageManager` in `package.json`)
 - Postgres 16 or newer, local, for `pnpm dev`
-- Optional S3-compatible object storage (`OBJECT_STORAGE_*` in `.env.example`). Production requires it. Recordings are kept for `RECORDING_RETENTION_DAYS` (default 30, not 90).
+- Optional S3-compatible object storage (`OBJECT_STORAGE_*` in `.env.example`). Production requires it. Recordings are kept for `RECORDING_RETENTION_DAYS` (default 30, not 90). A recording a relay is writing to is never removed.
 
-The server reads the process environment only. It does not load a `.env` file. `.env.example` lists the variables. `DATABASE_URL` is required in every environment, including dev. Production startup (`pnpm --filter @pitcrew/server start`, and the container) also requires `NODE_ENV`. `pnpm dev` sets `NODE_ENV=development` only when it is unset. Host, port, log level, and CORS stay on the Zod defaults. Turbo passes `NODE_ENV`, `HOST`, `PORT`, `LOG_LEVEL`, `CORS_ORIGINS`, `DATABASE_URL`, `DATABASE_POOL_MAX`, and the `AUTH_*` variables through to that dev task when they are already set.
+The server reads the process environment only. It does not load a `.env` file. `.env.example` lists the variables. `DATABASE_URL` is required in every environment, including dev. Production startup (`pnpm --filter @pitcrew/server start`, and the container) also requires `NODE_ENV`. `pnpm dev` sets `NODE_ENV=development` only when it is unset. Host, port, log level, and CORS stay on the Zod defaults. Turbo passes `NODE_ENV`, `HOST`, `PORT`, `LOG_LEVEL`, `CORS_ORIGINS`, `DATABASE_URL`, `DATABASE_POOL_MAX`, `RECORDING_RETENTION_DAYS`, `TRUST_PROXY`, the `OBJECT_STORAGE_*` variables, `CLERK_SECRET_KEY`, and the `AUTH_*` variables through to that dev task when they are already set. Without `OBJECT_STORAGE_*`, dev keeps recordings in memory and loses them at exit. `TRUST_PROXY` is off by default. Behind a reverse proxy, set it to the proxy's IPs or CIDRs (or how many proxies there are), or every client shares one rate limit.
 
 ```bash
 pnpm install --frozen-lockfile
@@ -108,15 +108,18 @@ The desktop relay pairs once with a code from the web app: the user creates a co
 With its token, the relay creates a session with `POST /relay/sessions` (`{ "trackName", "carName", "sessionType", "startedAt" }`) and gets back a `sessionId`. It then opens a WebSocket to `GET /relay/ingest?sessionId=<id>` with the same `Authorization` header and sends one JSON wire message per frame: `relay.raw_frame` or `session.info`, each naming that session.
 
 - The token decides the owner and the session. A session of another user answers 404 before the upgrade, and a message that names another session closes the socket (1008).
-- Every message is checked against `@pitcrew/protocol` before anything else sees it. Bad JSON, binary, invalid, repeated or out-of-order messages are dropped and counted; the socket stays open. An old protocol version gets an `error` message with `upgrade_required`, then the socket closes.
-- Limits per token: 40 messages a second with a burst of 40 (twice the ADR's provisional 20 Hz), 64 KiB per message (larger closes with 1009), and 4 streams per connection.
-- One live socket per token: a new connection closes the older one (4000), and revoking the device closes it (4001).
+- Every message is checked against `@pitcrew/protocol` before anything else sees it. Bad JSON, binary, invalid, repeated or out-of-order messages are dropped and counted; the socket stays open. The relay gets an `error` message with `message_rejected`, a `reason` such as `rate_limited` or `invalid_message`, and for an invalid message a `detail` naming the fields that failed, never their values. Each reason is repeated at most every 5 seconds. An old protocol version gets an `error` message with `upgrade_required`, then the socket closes.
+- Limits per token: 40 messages a second with a burst of 40 (twice the ADR's provisional 20 Hz), 64 KiB per message once unpacked (larger closes with 1009), and 4 streams per connection. When that budget is empty, `session.info` may still use a small one of its own (1 a second, burst of 5). A relay clearing a backlog must pace itself under 40 a second, live frames included, or the rest is dropped.
+- One live socket per token: a new connection closes the older one (4000), and revoking the device closes it (4001). Deleting the session it records closes it too (4002).
+- The server pings every relay and viewer socket each 20 seconds and drops one that sent nothing back by the next ping. A socket the server closes has 1.5 seconds to answer before it is destroyed.
 
 The gateway keeps its state in memory, so it serves one server process. Sharing it across instances waits on the hosting choice (EVA-7).
 
 ### Recording storage
 
 The recorder writes each recording's frames as gzipped NDJSON chunks of 64 KiB (uncompressed) under `{ownerUserId}/sessions/{sessionId}/chunks/`. Two relay sockets on the same recording share that buffer, so the chunk size is per recording. Beside each chunk it writes an empty index object whose key holds the chunk's lap counts (`chunk-laps/{chunk}/3x120_4x80`), so a lap read skips chunks without opening them (EVA-74).
+
+A storage request is given up after 10 seconds. While uploads fail, the recorder tries again on the next frame and then after 0.5 to 15 seconds, one chunk per try, and keeps up to 64 MB per recording in memory (about 12 minutes of a 60-car field). When the database refuses a `session.info`, that message and the frames after it wait in order, up to 32 MB (about 6 minutes). A stored chunk that cannot be read is skipped and logged, like a missing one.
 
 Cost at the provisional 20 Hz with the synthetic frame (about 2.2 KB a line, 31 frames a chunk, a chunk every 1.55 s), checked for EVA-76 against [Cloudflare R2 pricing](https://developers.cloudflare.com/r2/pricing/) in December 2026 (Class A, which includes PutObject and ListObjects, is $4.50 per million with 1 million free a month; Class B, which includes GetObject, is $0.36 per million with 10 million free):
 
@@ -132,8 +135,8 @@ A signed-in owner asks `POST /api/sessions/<id>/live-ticket` for a ticket, then 
 - Only the session's owner gets a ticket (404 otherwise). On connect the server checks the ticket (401), the page's origin against `CORS_ORIGINS` (403) and that the session still exists (404).
 - The server sends `session.info`, `domain.snapshot`, `strategy.recommendation` and `event.*` messages, each with the session's `sessionId`, on the viewer's own `live` stream with `seq` from 0.
 - Snapshots and strategy are latest-wins, at most 15 a second (ADR range 10–20 Hz). A viewer that connects or reconnects gets the latest session info, snapshot and strategy first. Events are sent once, in order, and never replayed. A message already sent is never sent again.
-- A backed-up viewer skips snapshots until it drains, and one far behind is closed (1013). Each session takes up to 8 viewers (1013 after that). Deleting the session closes its viewers (4004).
-- Today the relay's `session.info` reaches viewers. Snapshots arrive once raw frames are normalized (EVA-16), and strategy once the engine exists (EVA-18).
+- A backed-up viewer skips snapshots and strategy until it drains, never session info or events, and one far behind is closed (1013). Messages are compressed when the client offers it, as browsers do. Each session takes up to 8 viewers (1013 after that). Deleting the session closes its viewers (4004).
+- The relay's `session.info` reaches viewers as sent. Each new raw frame becomes a `domain.snapshot` and a `strategy.recommendation`. Snapshots start once `session.info` has arrived. Their mapping is not yet checked against a real iRacing recording (EVA-9, EVA-16).
 
 ### Sharing a live session
 

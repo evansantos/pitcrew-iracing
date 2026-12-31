@@ -6,12 +6,14 @@ A friend opens `/<locale>/view#CODE` on a phone and follows a driver's fuel with
 | ---------------------- | ------------------------------------------------------------------------------ | ----------------------------------------------------------- |
 | `watch-open`           | Open a share link and see the driver, track and car                            | Proven                                                      |
 | `watch-status-line`    | See that the page waits for the car, but only until its first data arrives     | Proven                                                      |
-| `watch-fuel-plan`      | See fuel on board, use per lap, fuel to add and whether the car can finish     | Proven                                                      |
+| `watch-fuel-plan`      | See fuel on board, use per lap, fuel to add, the reserve and if it can finish  | Proven                                                      |
 | `watch-relay-drop`     | Keep the plan while the driver's relay drops out, and carry on when it returns | Proven                                                      |
 | `watch-stale-plan`     | See that the plan is old, and how old, when no newer one comes for 10 seconds  | Proven                                                      |
 | `watch-pit-stop`       | See the plan clear after a pit stop and come back after two clean laps         | Proven                                                      |
 | `watch-wrong-code`     | Be told when a share code is wrong                                             | Proven                                                      |
 | `watch-speed-position` | See speed, gear, lap, position and the other cars                              | Proven                                                      |
+| `watch-enter-code`     | Type a share code, or paste the link, on the page                              | Not proven: component tests only                                                 |
+| `watch-full`           | Be told when too many people are watching                                      | Not proven: unit tests only                                                      |
 | `watch-revoked`        | Be told when the owner stops sharing                                           | Not proven: revoking needs a signed-in owner, so Clerk keys |
 
 ## Gotchas

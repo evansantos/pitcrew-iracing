@@ -64,14 +64,14 @@ Residual: the hash is unsalted. A copy of the database can be searched offline f
 Ingest limits come from ADR 0001's 20 Hz upstream rate (`apps/server/src/ingest.ts`):
 
 - 64 KiB max message. Larger frames close the socket with 1009. The WebSocket server uses the same `maxPayload`.
-- 40 messages per second sustained, burst 40.
+- 40 messages per second sustained, burst 40. Past that, `session.info` alone may use 1 per second, burst 5.
 - 4 stream ids per connection.
 - One live connection per relay token. The newest replaces the previous.
 - Binary frames, bad JSON, bad versions, and non-relay types are rejected before listeners run. A listener error does not drop the socket.
 
 `/api` allows 120 requests a minute per IP. Share join and relay pairing allow 10. Live sends to browsers are capped at 10–20 Hz, and a viewer that falls behind is skipped or closed.
 
-Rate limits key on the connection IP. `trustProxy` is off, so `X-Forwarded-For` is not trusted. Behind a reverse proxy every client would share the proxy's address until EVA-7 picks the host. That fails closed (one shared bucket) rather than letting a client pick its own key.
+Rate limits key on the connection IP. `X-Forwarded-For` is ignored unless `TRUST_PROXY` names the proxies, as IPs or CIDRs or a count from 1 to 10. Values that trust everyone are refused, and a count only applies when the connection comes from a private address. Unset behind a reverse proxy, every client shares one bucket, which fails closed.
 
 ## Path traversal
 
@@ -102,9 +102,9 @@ Checked against the merged EVA-25 code (`229f5fd`, [PR #25](https://github.com/e
 - The iRacing identity is `track.id:session.num:session.type` (`SessionUniqueID` is still not on the wire). `findOwnedSessionByIracingKey` matches only a row with `ended_at` null. The unique index is partial on that same condition, so a later race at the same track is a new session and does not append to last week's objects.
 - `GET /api/sessions/:id/frames` loads the session with `getSessionForOwner`. Another user's id is 404. The handler refuses a stored key that does not start with `{ownerUserId}/`. The session id in the route is a UUID. The object key comes from the row, not from a path built out of the request, so there is no path traversal into another prefix. Pages use `fromLap`, `toLap`, `every`, `limit`, and `cursor`. A cursor the server cannot read is a 400 with `invalid_cursor` (EVA-71). A cursor names only a chunk file name and line numbers, never the storage path.
 - Each chunk has an empty index object at `{ownerUserId}/sessions/{sessionId}/chunk-laps/{chunk}/{lap counts}` (EVA-74). Its key holds only lap numbers and frame counts. Reads use it to skip chunks outside the requested laps. It sits under the same owner prefix, so delete and retention remove it with the chunks.
-- Deleting a session lists and deletes only keys under that owner prefix. Retention (`RECORDING_RETENTION_DAYS`, default 30, not 90) does the same, and also closes an open recording whose `started_at` is older than the window before deleting its objects.
+- Deleting a session first closes the relay recording it and drops the open chunk, then lists and deletes only keys under that owner prefix. Retention (`RECORDING_RETENTION_DAYS`, default 30, not 90) does the same, and also closes an open recording whose `started_at` is older than the window before deleting its objects.
 - Served frames null a driver's `displayName` unless `consent` is true, and drop keys that look like a user name or member id. `carScreenName` stays: it is the car, not the driver. The racer's own name may remain. Raw gzip chunks are not a download route.
-- Frames that arrive before `session.info` sit in a pending buffer capped at 1 MiB. That buffer is not freed when the socket closes without `session.info`, and `socketRecording` is not dropped on close. That leak is [EVA-52](https://linear.app/evandros-madness/issue/EVA-52/s-09-free-recording-buffers-for-relays-that-never-send-sessioninfo), not part of this review.
+- Frames that arrive before `session.info` sit in a pending buffer capped at 1 MiB, which goes when the relay socket closes. Frames behind a message the database or store refused are capped at 32 MiB per socket, and a recording that storage does not accept at 64 MiB.
 
 ## Dependency audit and secrets
 
@@ -114,9 +114,8 @@ CI runs gitleaks 8.30.1 over the full git history (`gitleaks detect`), without r
 
 ## Follow-ups
 
-- Free a pending recording buffer when its relay socket closes without `session.info` ([EVA-52](https://linear.app/evandros-madness/issue/EVA-52/s-09-free-recording-buffers-for-relays-that-never-send-sessioninfo)). The cap is already 1 MiB.
 - Pepper share-code hashes, or lengthen the code, so a database copy is not an offline search of 2^30 values.
-- Set `trustProxy` only after EVA-7 names the proxy. Do not trust `X-Forwarded-For` before that.
+- Set `TRUST_PROXY` for the chosen host at the first deploy, after checking which address the proxy connects from and what it writes in `X-Forwarded-For`.
 - Bump the moderate `esbuild`, `minimatch`, and `glob` advisories via Renovate.
 - Replace `'unsafe-inline'` in `script-src` with a nonce only if every document is rendered per request. Static pages cannot carry a matching nonce.
 - Fan-out and ingest limits are per process until EVA-7.
