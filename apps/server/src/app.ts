@@ -25,6 +25,7 @@ import {
 import { ConfigError, type ServerConfig } from "./config.js";
 import { type AppDatabase, openDatabase } from "./db/client.js";
 import { moveShareLinks } from "./db/records.js";
+import { startHeartbeat } from "./heartbeat.js";
 import { IngestGateway, type IngestLimits } from "./ingest.js";
 import { LiveHub, LiveTicketStore } from "./live.js";
 import { registerLive } from "./live-socket.js";
@@ -47,6 +48,13 @@ export const noInputSchema = {
   params: emptyObject,
   querystring: emptyObject,
 };
+
+/**
+ * How long a peer has to answer a close before its socket is destroyed. `ws`
+ * waits 30 s by default, so one phone that dropped off the network would
+ * outlast SHUTDOWN_DRAIN_MS and a revoked relay could hold its socket open.
+ */
+export const CLOSE_TIMEOUT_MS = 1_500;
 
 const BODYLESS_METHODS = new Set(["GET", "HEAD", "TRACE"]);
 
@@ -75,6 +83,8 @@ export interface BuildServerOptions {
   objectStore?: ObjectStore;
   /** Reconnect grace and timers for the strategy engine, for tests. */
   strategy?: Pick<StrategyEngineOptions, "releaseGraceMs" | "timers">;
+  /** How often sockets are pinged. Defaults to HEARTBEAT_MS. */
+  heartbeatMs?: number;
 }
 
 export async function buildServer(
@@ -243,14 +253,32 @@ export async function buildServer(
   gateway.onClosed((connection) => {
     strategy.releaseLater(connection.sessionId);
   });
+  // Not inline: `closeTimeout` is a `ws` option @types/ws does not know yet.
+  const socketOptions = {
+    // Counted after decompression too, so a small message cannot unpack into
+    // a large one.
+    maxPayload: gateway.limits.maxMessageBytes,
+    closeTimeout: CLOSE_TIMEOUT_MS,
+    // A strategy message with 60 cars is about 32 KB of JSON, 15 times a
+    // second, and nearly the same each time. Keeping the server's window
+    // between messages (context takeover) sends only what changed. It costs
+    // about 200 KB per viewer. Relays do not get to keep one here.
+    perMessageDeflate: {
+      threshold: 1024,
+      zlibDeflateOptions: { memLevel: 7 },
+      clientNoContextTakeover: true,
+    },
+  };
+  let stopHeartbeat = () => {};
   await app.register(websocket, {
-    options: { maxPayload: gateway.limits.maxMessageBytes },
+    options: socketOptions,
     errorHandler(error, socket, request) {
       // Socket errors are the client's doing, such as an oversized message.
       request.log.info({ err: error }, "websocket error");
       socket.terminate();
     },
     preClose(done) {
+      stopHeartbeat();
       gateway.closeAll();
       hub.closeAll();
       for (const client of this.websocketServer.clients) {
@@ -260,6 +288,12 @@ export async function buildServer(
       done();
     },
   });
+
+  stopHeartbeat = startHeartbeat(
+    app.websocketServer,
+    app.log,
+    options.heartbeatMs,
+  );
 
   const apiRateLimit = options.apiRateLimit ?? DEFAULT_API_RATE_LIMIT;
   await registerApi(app, {
