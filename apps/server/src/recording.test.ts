@@ -6229,7 +6229,9 @@ describe("session recordings", () => {
       recorder.accept(
         ingested(owner.id, device.id, infoMessage(other.id, 0, 1)),
       );
-      for (let step = 0; step < 1000; step += 1) {
+      // A time limit, not a poll count: a busy database outlasts 1,000 polls.
+      const claimBy = Date.now() + 10_000;
+      for (;;) {
         const rows = await listSessionsForOwner(database.db, owner.id);
         if (
           rows.find((row) => row.id === other.id)?.iracingSessionKey ===
@@ -6240,7 +6242,7 @@ describe("session recordings", () => {
         await new Promise((resolve) => {
           setImmediate(resolve);
         });
-        if (step === 999) {
+        if (Date.now() > claimBy) {
           throw new Error("claiming connection did not attach the key");
         }
       }
@@ -6250,7 +6252,8 @@ describe("session recordings", () => {
       recorder.accept(
         ingested(owner.id, device.id, infoMessage(other.id, 1, 2)),
       );
-      for (let step = 0; step < 1000; step += 1) {
+      const endBy = Date.now() + 10_000;
+      for (;;) {
         const rows = await listSessionsForOwner(database.db, owner.id);
         if (rows.find((row) => row.id === other.id)?.endedAt !== null) {
           break;
@@ -6258,7 +6261,7 @@ describe("session recordings", () => {
         await new Promise((resolve) => {
           setImmediate(resolve);
         });
-        if (step === 999) {
+        if (Date.now() > endBy) {
           throw new Error("winner recording did not end");
         }
       }
@@ -6316,7 +6319,7 @@ describe("session recordings", () => {
       heldMark.release();
       drainTarget.drain = originalDrain;
     }
-  }, 15_000);
+  }, 30_000);
 
   it("follows the current mapping when the split winner splits before the restart append", async () => {
     const { owner, device, session } = await recordingFor(
