@@ -416,14 +416,14 @@
       },
       "car": "P{position}, number {number}",
       "carWithoutNumber": "P{position}",
-      "catching": "You're catching {car}. {seconds} seconds.",
-      "caught": "{car} is closing in behind. {seconds} seconds.",
+      "catching": "You're catching {car}. {seconds} {count, plural, one {seconds} other {seconds}}.",
+      "caught": "{car} is closing in behind. {seconds} {count, plural, one {seconds} other {seconds}}.",
       "lap": "Lap {lap}.",
       "fuelGood": "Fuel looks good to the end.",
       "fuelShort": "Fuel should reach the flag, but save some.",
       "fuelLaps": "{count, plural, one {{laps} lap} other {{laps} laps}} of fuel.",
-      "ahead": "Ahead, {car}, {seconds} seconds.",
-      "behind": "Behind, {car}, {seconds} seconds.",
+      "ahead": "Ahead, {car}, {seconds} {count, plural, one {seconds} other {seconds}}.",
+      "behind": "Behind, {car}, {seconds} {count, plural, one {seconds} other {seconds}}.",
       "stopOff": "Fuel should now reach the flag without that stop."
     }
   }
