@@ -305,6 +305,7 @@ export async function buildServer(
         objectStore,
         config.recordingRetentionDays,
         new Date(),
+        (recordingId) => recorder.isRecording(recordingId),
       ).catch((error: unknown) => {
         app.log.error({ err: error }, "recording retention failed");
       });

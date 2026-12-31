@@ -1538,18 +1538,12 @@ export class SessionRecorder {
     const rows: LapRow[] = [];
     try {
       for (const key of lapLineChunks(prefix, listed)) {
-        for (const line of await chunkLines(this.store, key)) {
-          const message = JSON.parse(line) as {
-            type?: string;
-            payload?: RawLap;
-          };
-          if (
-            message.type !== "relay.raw_frame" ||
-            message.payload?.Lap === undefined
-          ) {
+        for (const line of await chunkLines(this.store, key, this.log)) {
+          const message = storedMessage(line);
+          const lap = message?.payload?.Lap;
+          if (message?.payload === undefined || lap === undefined) {
             continue;
           }
-          const lap = message.payload.Lap;
           if (firstLap === null) {
             firstLap = lap;
             // The value before this lap is not in these frames.
@@ -1731,19 +1725,95 @@ export class SessionRecorder {
     }
   }
 
-  /** Writes every open chunk, including frames still waiting for session.info. */
+  /**
+   * Writes every open chunk, including frames still waiting for session.info,
+   * and tries messages held after a failure once more. Each recording waits
+   * only for its own relay sessions, so one that fails or hangs does not keep
+   * the others from being saved. A failed write is retried once. Rejects at
+   * the end when something was lost.
+   */
   async flushAll(): Promise<void> {
-    await this.settled();
-    for (const [key, buffer] of this.buffers) {
-      const ownerUserId = buffer.ownerUserId;
-      if (ownerUserId === undefined || buffer.lines.length === 0) {
-        continue;
+    const failed = new Map<string, unknown>();
+    const save = async (key: string): Promise<void> => {
+      const buffer = this.buffers.get(key);
+      const ownerUserId = buffer?.ownerUserId;
+      if (buffer === undefined || ownerUserId === undefined) {
+        return;
       }
-      const sessionId = key.startsWith("pending:")
-        ? key.slice(key.lastIndexOf(":") + 1)
-        : key;
-      await this.writeChunk(ownerUserId, sessionId, buffer);
+      const sessionId = key.startsWith("pending:") ? socketSessionId(key) : key;
+      const write = () => this.flushBuffer(ownerUserId, sessionId, buffer);
+      try {
+        await write().catch(write);
+        failed.delete(key);
+      } catch (error) {
+        failed.set(key, error);
+      }
+    };
+    const mapped = new Set(this.socketRecording.values());
+    const unmapped = [...this.buffers.keys()].filter(
+      (key) => !mapped.has(key) && !key.startsWith("pending:"),
+    );
+    await Promise.all([
+      ...unmapped.map(save),
+      ...[...this.tail.keys()].map(async (relaySessionId) => {
+        await this.tail.get(relaySessionId)?.catch(() => undefined);
+        for (const socket of this.socketsOf(relaySessionId)) {
+          if (!(await this.drainHeld(socket))) {
+            const frames = this.held.get(socket)?.messages.length;
+            const error = new Error("recording messages were never accepted");
+            this.log.error(
+              { err: error, sessionId: relaySessionId, frames },
+              "recording not saved",
+            );
+            failed.set(`held:${socket}`, error);
+          }
+          await save(`pending:${socket}`);
+          const recordingId = this.socketRecording.get(socket);
+          if (recordingId !== undefined) {
+            await save(recordingId);
+          }
+        }
+      }),
+    ]);
+    // A recording a queued split or key change left behind while this ran.
+    await Promise.all(
+      [...this.buffers.keys()].filter((key) => !failed.has(key)).map(save),
+    );
+    for (const [key, error] of failed) {
+      const buffer = this.buffers.get(key);
+      if (buffer !== undefined) {
+        this.log.error(
+          {
+            err: error,
+            sessionId: key,
+            lines: buffer.lines.length,
+            lapRows: buffer.rows.length,
+          },
+          "recording not saved",
+        );
+      }
     }
+    if (failed.size > 0) {
+      throw new AggregateError(
+        [...failed.values()],
+        `${failed.size} recordings were not saved completely`,
+      );
+    }
+  }
+
+  /** The sockets of one relay session that this process knows about. */
+  private socketsOf(relaySessionId: string): string[] {
+    const sockets = new Set<string>();
+    for (const key of [
+      ...this.socketRecording.keys(),
+      ...this.held.keys(),
+      ...this.buffers.keys(),
+    ]) {
+      if (key.endsWith(`:${relaySessionId}`)) {
+        sockets.add(key.replace(/^pending:/, ""));
+      }
+    }
+    return [...sockets];
   }
 
   /**
@@ -1840,6 +1910,14 @@ export class SessionRecorder {
     await this.waitForOpen(recordingId);
     await this.buffers.get(recordingId)?.writing?.catch(() => undefined);
     this.buffers.delete(recordingId);
+  }
+
+  /** Whether a relay is writing to this recording now. */
+  isRecording(recordingId: string): boolean {
+    return (
+      this.hasSocket(recordingId) ||
+      [...this.splitBySocket.values()].includes(recordingId)
+    );
   }
 
   /** How many relay sockets still point at a recording. */
@@ -2562,25 +2640,52 @@ export class SessionRecorder {
 export async function readRecordingLines(
   store: ObjectStore,
   prefix: string,
+  log?: WarnLog,
 ): Promise<string[]> {
   const keys = sortChunkKeys(await store.list(`${prefix}chunks/`));
   const lines: string[] = [];
   for (const key of keys) {
-    lines.push(...(await chunkLines(store, key)));
+    lines.push(...(await chunkLines(store, key, log)));
   }
   return lines;
 }
 
-/** A chunk's lines, without the empty one at the end. None when it is gone. */
-async function chunkLines(store: ObjectStore, key: string): Promise<string[]> {
+type WarnLog = Pick<FastifyBaseLogger, "warn">;
+
+/**
+ * A chunk's lines, without the empty one at the end. A chunk that is gone or
+ * cannot be decompressed has none, so it costs its own frames and not the
+ * whole read.
+ */
+async function chunkLines(
+  store: ObjectStore,
+  key: string,
+  log?: WarnLog,
+): Promise<string[]> {
   const bytes = await store.get(key);
   if (bytes === null) {
     return [];
   }
-  return gunzipSync(bytes)
-    .toString("utf8")
-    .split("\n")
-    .filter((line) => line.length > 0);
+  let text: string;
+  try {
+    text = gunzipSync(bytes).toString("utf8");
+  } catch (error) {
+    log?.warn({ err: error, key }, "recording chunk unreadable, skipped");
+    return [];
+  }
+  return text.split("\n").filter((line) => line.length > 0);
+}
+
+/** A stored line, or null when it is not a whole message. */
+function storedMessage(
+  line: string,
+): { type?: string; payload?: RawLap } | null {
+  try {
+    const message: unknown = JSON.parse(line);
+    return typeof message === "object" ? message : null;
+  } catch {
+    return null;
+  }
 }
 
 export interface FramePageQuery {
@@ -2695,6 +2800,7 @@ export async function pageFrames(
   store: ObjectStore,
   prefix: string,
   query: FramePageQuery,
+  log?: WarnLog,
 ): Promise<{ frames: unknown[]; nextCursor: string | null }> {
   // One list returns the chunks and their lap index (EVA-74).
   const listed = await store.list(prefix);
@@ -2767,7 +2873,8 @@ export async function pageFrames(
     if (key === undefined || wanted[index] !== true) {
       continue;
     }
-    const lines = await chunkLines(store, key);
+    const lines = await chunkLines(store, key, log);
+    let torn = 0;
     for (
       let line = index === startChunk ? startLine : 0;
       line < lines.length;
@@ -2777,10 +2884,14 @@ export async function pageFrames(
       if (raw === undefined) {
         continue;
       }
-      const message = JSON.parse(raw) as {
-        type?: string;
-        payload?: { Lap?: number };
-      };
+      const message = storedMessage(raw);
+      if (message === null) {
+        torn += 1;
+        if (torn === 1) {
+          log?.warn({ key, line }, "recording line unreadable, skipped");
+        }
+        continue;
+      }
       const lap = message.payload?.Lap;
       if (neighbours !== undefined && lap !== undefined) {
         if (lap === previousLap) {
@@ -2922,15 +3033,26 @@ function chunksToRead(
   return wanted;
 }
 
+/**
+ * Ends and empties recordings older than the window. An open recording counts
+ * from its start, and a relay can come back to one weeks later, so
+ * `isRecording` names the ones being written now. Those are left alone.
+ */
 export async function applyRetention(
   db: AppDatabase,
   store: ObjectStore,
   retentionDays: number,
   now: Date,
+  isRecording: (recordingId: string) => boolean = () => false,
 ): Promise<number> {
   const cutoff = new Date(now.getTime() - retentionDays * 24 * 60 * 60 * 1000);
   const expired = await listExpiredRecordings(db, cutoff);
+  let removed = 0;
   for (const session of expired) {
+    if (isRecording(session.id)) {
+      continue;
+    }
+    removed += 1;
     if (session.endedAt === null) {
       await endOwnedSession(db, session.ownerUserId, session.id, now);
     }
@@ -2946,7 +3068,7 @@ export async function applyRetention(
     }
     await clearRecording(db, session.ownerUserId, session.id);
   }
-  return expired.length;
+  return removed;
 }
 
 export interface RawLap {
