@@ -77,6 +77,15 @@ export {
 } from "./snapshot.js";
 export type { StrategyMessage, StrategyPayload } from "./strategy.js";
 export { strategyMessageSchema, strategyPayloadSchema } from "./strategy.js";
+export type {
+  TrackOutlineMessage,
+  TrackOutlinePayload,
+} from "./track-outline.js";
+export {
+  trackOutlineMessageSchema,
+  trackOutlinePayloadSchema,
+  trackOutlinePointsSchema,
+} from "./track-outline.js";
 export type { RejectedVersionDecision, VersionDecision } from "./version.js";
 export {
   acceptedProtocolVersions,

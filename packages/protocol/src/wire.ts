@@ -9,6 +9,7 @@ import { relayRawFrameMessageSchema } from "./raw-frame.js";
 import { sessionInfoMessageSchema } from "./session-info.js";
 import { domainSnapshotMessageSchema } from "./snapshot.js";
 import { strategyMessageSchema } from "./strategy.js";
+import { trackOutlineMessageSchema } from "./track-outline.js";
 import {
   inspectProtocolVersion,
   type RejectedVersionDecision,
@@ -20,6 +21,7 @@ export const wireMessageSchema = z.discriminatedUnion("type", [
   sessionInfoMessageSchema,
   domainSnapshotMessageSchema,
   strategyMessageSchema,
+  trackOutlineMessageSchema,
   pitEventMessageSchema,
   incidentEventMessageSchema,
   lapEventMessageSchema,
