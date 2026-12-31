@@ -4,17 +4,22 @@
  * `domain.snapshot` in `@pitcrew/protocol`, which this package can't import.
  *
  * SDK sentinels end here: position 0 (not classified), a lap time at or below
- * zero (none set yet) and an empty car slot never reach a viewer.
+ * zero (none set yet), an empty car slot, a clock not started and a session
+ * without a limit never reach a viewer.
  */
+import { UNLIMITED_TIME_CUTOFF_S } from "./lap-tracker.js";
 import {
   nextTireMeasurement,
   opponentsFromSlots,
+  sessionLapsRemaining,
   type TireMeasurement,
 } from "./telemetry.js";
 
 /** The fields of a `relay.raw_frame` payload the snapshot reads. SDK names. */
 export interface SnapshotFrame {
   SessionTime: number;
+  SessionTimeRemain: number;
+  SessionLapsRemainEx: number;
   Speed: number;
   RPM: number;
   Gear: number;
@@ -95,6 +100,8 @@ export interface DomainSnapshot {
   sessionTimeSeconds: number;
   lap: number;
   lapDistPct: number;
+  /** The sim's own counts, not the planner's. Null when it gives none. */
+  session: { timeRemainSeconds: number | null; lapsRemaining: number | null };
   player: {
     speedMps: number;
     rpm: number;
@@ -211,6 +218,15 @@ export function domainSnapshot(
     sessionTimeSeconds: frame.SessionTime,
     lap: frame.Lap,
     lapDistPct: frame.LapDistPct,
+    session: {
+      timeRemainSeconds:
+        frame.SessionTimeRemain >= UNLIMITED_TIME_CUTOFF_S
+          ? null
+          : nonNegativeOrNull(frame.SessionTimeRemain),
+      lapsRemaining: nonNegativeOrNull(
+        sessionLapsRemaining(frame.SessionLapsRemainEx),
+      ),
+    },
     player: {
       speedMps: frame.Speed,
       rpm: frame.RPM,
@@ -235,6 +251,10 @@ export function domainSnapshot(
 
 function mean([a, b, c]: readonly [number, number, number]): number {
   return (a + b + c) / 3;
+}
+
+function nonNegativeOrNull(value: number | null): number | null {
+  return value !== null && value >= 0 ? value : null;
 }
 
 function positiveOrNull(value: number): number | null {

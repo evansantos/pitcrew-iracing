@@ -110,6 +110,27 @@ describe("SnapshotEngine", () => {
     expect(first.payload.player.displayName).toBe("PitCrew Dev");
   });
 
+  it("carries the sim's time and laps left in a message the wire accepts", () => {
+    const engine = new SnapshotEngine();
+    engine.accept(info());
+    const left = (i: number, time: number, laps: number) => {
+      const message = published(
+        engine,
+        frame(i, { SessionTimeRemain: time, SessionLapsRemainEx: laps }),
+      );
+      expect(parseWireMessage(message).ok).toBe(true);
+      return message.payload.session;
+    };
+    expect(left(0, 180, 17)).toEqual({
+      timeRemainSeconds: 180,
+      lapsRemaining: 17,
+    });
+    expect(left(1, -1, 32767)).toEqual({
+      timeRemainSeconds: null,
+      lapsRemaining: null,
+    });
+  });
+
   it("skips a repeated frame, and one that is only half the same is new", () => {
     const engine = new SnapshotEngine();
     engine.accept(info());
