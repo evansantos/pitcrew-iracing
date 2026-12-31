@@ -121,7 +121,10 @@ export interface LiveMetrics {
 interface Viewer {
   socket: LiveSocket;
   userId: string;
+  /** The room the viewer is in: the session id the relay streams under. */
   sessionId: string;
+  /** The session the viewer opened. Their messages carry this id. */
+  viewedSessionId: string;
   /** The share link a spectator joined through, or null for the owner. */
   shareLinkId: string | null;
   seq: number;
@@ -157,8 +160,8 @@ const PRUNE_EVERY_MS = 60_000;
  * once. Events go out once, in order, as they arrive. A message whose source
  * stream and seq were already published is dropped, so nothing is sent twice.
  *
- * Every message keeps its session's `sessionId` and source `sentAt`, and is
- * re-stamped onto the viewer's own `live` stream with its own `seq`.
+ * Every message keeps its source `sentAt`, carries the id of the session the
+ * viewer opened, and is re-stamped onto the viewer's own `live` stream with its own `seq`.
  *
  * State is in memory, so it covers one server process. Fan-out across
  * instances waits on EVA-7's hosting choice.
@@ -169,6 +172,8 @@ export class LiveHub {
   private readonly now: () => number;
   private readonly sessions = new Map<string, SessionState>();
   private readonly links = new Map<string, LinkState>();
+  /** Recording session id to the relay session id that streams into it. */
+  private readonly feeds = new Map<string, string>();
   private prunedAt: number;
   private readonly counts: Omit<LiveMetrics, "sessions" | "viewers"> = {
     published: 0,
@@ -206,9 +211,75 @@ export class LiveHub {
     return { sessions: this.sessions.size, viewers, ...this.counts };
   }
 
+  /**
+   * Says that the relay streaming as `relaySessionId` now records into
+   * `recordingId`. Viewers of either id then watch that relay, including any
+   * who opened the recording before the relay reached it. Returns the
+   * recording the relay fed before, or null.
+   */
+  follow(relaySessionId: string, recordingId: string): string | null {
+    let previous: string | null = null;
+    for (const [fed, relay] of this.feeds) {
+      if (relay === relaySessionId) {
+        previous = fed;
+        this.feeds.delete(fed);
+      }
+    }
+    if (recordingId === relaySessionId) {
+      return previous;
+    }
+    // A relay session that recorded elsewhere must not redirect its own room.
+    this.feeds.delete(relaySessionId);
+    this.feeds.set(recordingId, relaySessionId);
+    const now = this.now();
+    const target = this.stateFor(relaySessionId, now);
+    const waiting = this.sessions.get(recordingId);
+    if (waiting === undefined) {
+      return previous;
+    }
+    for (const timer of waiting.timers.values()) {
+      clearTimeout(timer);
+    }
+    this.sessions.delete(recordingId);
+    for (const viewer of waiting.viewers) {
+      viewer.sessionId = relaySessionId;
+      viewer.delivered.clear();
+      target.viewers.add(viewer);
+      this.replayLatest(target, viewer);
+    }
+    if (waiting.viewers.size > 0) {
+      this.notifyOwners(relaySessionId, target);
+    }
+    return previous;
+  }
+
+  /** The session a relay session records into now. Itself when it has not moved. */
+  recordingFor(relaySessionId: string): string {
+    for (const [recordingId, relay] of this.feeds) {
+      if (relay === relaySessionId) {
+        return recordingId;
+      }
+    }
+    return relaySessionId;
+  }
+
+  /** The room for a session: the relay session that feeds it, or itself. */
+  private roomFor(sessionId: string): string {
+    return this.feeds.get(sessionId) ?? sessionId;
+  }
+
+  private replayLatest(state: SessionState, viewer: Viewer): void {
+    for (const type of LATEST_TYPES) {
+      const latest = state.latest.get(type);
+      if (latest !== undefined) {
+        this.deliver(viewer, latest, type);
+      }
+    }
+  }
+
   /** How many viewers, owner tabs and spectators, are watching a session right now. */
   viewerCount(sessionId: string): number {
-    return this.sessions.get(sessionId)?.viewers.size ?? 0;
+    return this.sessions.get(this.roomFor(sessionId))?.viewers.size ?? 0;
   }
 
   /** How many spectators are watching through one share link right now. */
@@ -271,7 +342,8 @@ export class LiveHub {
       socket.close(LIVE_CLOSE.shareExpired, "share_expired");
       return false;
     }
-    const state = this.stateFor(grant.sessionId, now);
+    const room = this.roomFor(grant.sessionId);
+    const state = this.stateFor(room, now);
     if (!this.hasRoom(state, grant, share)) {
       this.counts.refusedViewers += 1;
       socket.close(LIVE_CLOSE.tryAgainLater, "too_many_viewers");
@@ -281,7 +353,8 @@ export class LiveHub {
     const viewer: Viewer = {
       socket,
       userId: grant.userId,
-      sessionId: grant.sessionId,
+      sessionId: room,
+      viewedSessionId: grant.sessionId,
       shareLinkId: share?.id ?? null,
       seq: 0,
       delivered: new Map(),
@@ -302,19 +375,14 @@ export class LiveHub {
       }
     });
 
-    for (const type of LATEST_TYPES) {
-      const latest = state.latest.get(type);
-      if (latest !== undefined) {
-        this.deliver(viewer, latest, type);
-      }
-    }
+    this.replayLatest(state, viewer);
     if (share === null) {
-      const watching = this.viewersMessage(grant.sessionId, state);
+      const watching = this.viewersMessage(room, state);
       if (watching.payload.spectators > 0) {
         this.deliver(viewer, watching, null);
       }
     } else {
-      this.notifyOwners(grant.sessionId, state);
+      this.notifyOwners(room, state);
     }
     return true;
   }
@@ -326,7 +394,9 @@ export class LiveHub {
 
   /** Closes a session's viewers and forgets it, for example once it is deleted. */
   endSession(sessionId: string): void {
-    const state = this.sessions.get(sessionId);
+    const room = this.roomFor(sessionId);
+    this.feeds.delete(sessionId);
+    const state = this.sessions.get(room);
     if (state === undefined) {
       return;
     }
@@ -337,7 +407,7 @@ export class LiveHub {
       this.drop(viewer);
       viewer.socket.close(LIVE_CLOSE.sessionEnded, "session_ended");
     }
-    this.sessions.delete(sessionId);
+    this.sessions.delete(room);
   }
 
   /** Closes every viewer and drops all state, for shutdown. */
@@ -354,6 +424,7 @@ export class LiveHub {
       clearTimeout(link.expiry);
     }
     this.links.clear();
+    this.feeds.clear();
     this.sessions.clear();
   }
 
@@ -548,7 +619,12 @@ export class LiveHub {
       }
       viewer.delivered.set(latestType, source);
     }
-    const stamped = { ...message, streamId: LIVE_STREAM_ID, seq: viewer.seq };
+    const stamped = {
+      ...message,
+      sessionId: viewer.viewedSessionId,
+      streamId: LIVE_STREAM_ID,
+      seq: viewer.seq,
+    };
     viewer.seq += 1;
     socket.send(JSON.stringify(stamped));
     this.counts.delivered += 1;
@@ -566,6 +642,11 @@ export class LiveHub {
         now - state.touchedAt >= this.limits.idleSessionMs
       ) {
         this.sessions.delete(sessionId);
+      }
+    }
+    for (const [recordingId, relaySessionId] of this.feeds) {
+      if (!this.sessions.has(relaySessionId)) {
+        this.feeds.delete(recordingId);
       }
     }
   }

@@ -23,6 +23,7 @@ import {
 } from "./auth.js";
 import { ConfigError, type ServerConfig } from "./config.js";
 import { type AppDatabase, openDatabase } from "./db/client.js";
+import { moveShareLinks } from "./db/records.js";
 import { IngestGateway, type IngestLimits } from "./ingest.js";
 import { LiveHub, LiveTicketStore } from "./live.js";
 import { registerLive } from "./live-socket.js";
@@ -141,6 +142,9 @@ export async function buildServer(
   await app.register(cors, {
     credentials: true,
     exposedHeaders: ["x-request-id"],
+    // The plugin's default leaves out DELETE and PATCH, so a browser would
+    // never send a revoke or a delete.
+    methods: ["GET", "HEAD", "POST", "PATCH", "DELETE"],
     origin(origin, callback) {
       if (origin !== undefined && config.corsOrigins.includes(origin)) {
         callback(null, origin);
@@ -195,6 +199,18 @@ export async function buildServer(
   });
   const hub = options.liveHub ?? new LiveHub();
   const liveTickets = options.liveTickets ?? new LiveTicketStore();
+  // The relay streams under one session id while each event records into its
+  // own row, so viewers and share links follow the recording.
+  recorder.onMapped = ({ ownerUserId, relaySessionId, recordingId }) => {
+    const previous = hub.follow(relaySessionId, recordingId);
+    const left =
+      previous === null ? [relaySessionId] : [relaySessionId, previous];
+    void moveShareLinks(database, ownerUserId, left, recordingId).catch(
+      (error: unknown) => {
+        app.log.error({ err: error, recordingId }, "moving share links failed");
+      },
+    );
+  };
   // A relay that drops and reconnects keeps its tracker for a grace period
   // (EVA-72). A session another relay connection still streams is never
   // released.
@@ -245,6 +261,19 @@ export async function buildServer(
     rateLimit: apiRateLimit,
     onRelayDeviceRevoked: (deviceId) => {
       gateway.disconnectDevice(deviceId);
+    },
+    recordingSessionFor: (sessionId) => hub.recordingFor(sessionId),
+    beforeSessionDeleted: async (ownerUserId, sessionId) => {
+      // Stop the relay and forget the unwritten frames first, or the recorder
+      // would keep writing objects that no session row points at.
+      for (const relaySessionId of recorder.relaySessionsFor(
+        ownerUserId,
+        sessionId,
+      )) {
+        gateway.disconnectSession(ownerUserId, relaySessionId);
+        strategy.release(relaySessionId);
+      }
+      await recorder.discard(ownerUserId, sessionId);
     },
     onSessionDeleted: (sessionId) => {
       strategy.release(sessionId);

@@ -82,6 +82,7 @@ export const INGEST_CLOSE = {
   goingAway: 1001,
   replaced: 4000,
   revoked: 4001,
+  sessionDeleted: 4002,
 } as const;
 
 export interface IngestConnection {
@@ -99,6 +100,8 @@ interface LiveConnection extends IngestConnection {
   socket: WebSocket;
   lastSeq: Map<string, number>;
   serverSeq: number;
+  /** The server closed it. Messages still arriving are ignored. */
+  closed: boolean;
 }
 
 const REJECT_REASONS: readonly IngestRejectReason[] = [
@@ -227,13 +230,14 @@ export class IngestGateway {
       socket,
       lastSeq: new Map(),
       serverSeq: 0,
+      closed: false,
     };
 
     const previous = this.byDevice.get(connection.deviceId);
     this.byDevice.set(connection.deviceId, live);
     if (previous !== undefined) {
       this.counts.replacedConnections += 1;
-      previous.socket.close(INGEST_CLOSE.replaced, "replaced");
+      this.end(previous, INGEST_CLOSE.replaced, "replaced");
     }
 
     log.info(
@@ -290,8 +294,24 @@ export class IngestGateway {
     }
     this.byDevice.delete(deviceId);
     this.counts.revokedConnections += 1;
-    live.socket.close(INGEST_CLOSE.revoked, "revoked");
+    this.end(live, INGEST_CLOSE.revoked, "revoked");
     return true;
+  }
+
+  /** Closes the relays streaming one of the owner's sessions, once it is deleted. */
+  disconnectSession(ownerUserId: string, sessionId: string): void {
+    for (const [deviceId, live] of this.byDevice) {
+      if (live.ownerUserId === ownerUserId && live.sessionId === sessionId) {
+        this.byDevice.delete(deviceId);
+        this.end(live, INGEST_CLOSE.sessionDeleted, "session_deleted");
+      }
+    }
+  }
+
+  /** Closes a relay socket and ignores what it still sends. */
+  private end(live: LiveConnection, code: number, reason: string): void {
+    live.closed = true;
+    live.socket.close(code, reason);
   }
 
   private notifyClosed(
@@ -322,6 +342,9 @@ export class IngestGateway {
     isBinary: boolean,
     log: FastifyBaseLogger,
   ): void {
+    if (live.closed) {
+      return;
+    }
     const receivedAt = this.now();
 
     // The budget is checked before parsing, so a flood costs no JSON work.
@@ -352,7 +375,7 @@ export class IngestGateway {
       // The relay is too old or too new to talk to this server at all.
       this.reject("unsupported_version", log, live);
       this.sendVersionError(live, parsed);
-      live.socket.close(INGEST_CLOSE.policyViolation, parsed.code);
+      this.end(live, INGEST_CLOSE.policyViolation, parsed.code);
       return;
     }
 
@@ -366,7 +389,7 @@ export class IngestGateway {
       // The token decides the session. A frame naming another one is refused
       // and the connection ends, since the relay is misbehaving.
       this.reject("session_mismatch", log, live);
-      live.socket.close(INGEST_CLOSE.policyViolation, "session_mismatch");
+      this.end(live, INGEST_CLOSE.policyViolation, "session_mismatch");
       return;
     }
 

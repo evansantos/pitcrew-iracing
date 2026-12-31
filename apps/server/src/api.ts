@@ -50,6 +50,19 @@ export interface ApiDependencies {
   rateLimit: ApiRateLimit;
   /** Called after a device is revoked, so its live socket can be closed. */
   onRelayDeviceRevoked?: (deviceId: string) => void;
+  /**
+   * Called before a session's objects are deleted, so a relay still recording
+   * into it is stopped and nothing is written afterwards.
+   */
+  beforeSessionDeleted?: (
+    ownerUserId: string,
+    sessionId: string,
+  ) => Promise<void>;
+  /**
+   * The session a relay session records into now. A page opened in practice
+   * keeps that session's id after the race moves to its own row.
+   */
+  recordingSessionFor?: (sessionId: string) => string;
   /** Called after a session is deleted, so its live viewers can be closed. */
   onSessionDeleted?: (sessionId: string) => void;
   /** Issues a ticket for the live socket. Without it, live tickets answer 404. */
@@ -378,6 +391,9 @@ export async function registerApi(
             ownerUserId,
             request.params.id,
           );
+          if (session !== null) {
+            await deps.beforeSessionDeleted?.(ownerUserId, session.id);
+          }
           if (
             session?.recordingObjectKey != null &&
             deps.objectStore !== undefined &&
@@ -455,7 +471,7 @@ export async function registerApi(
           const session = await getSessionForOwner(
             deps.db,
             ownerUserId,
-            request.params.id,
+            deps.recordingSessionFor?.(request.params.id) ?? request.params.id,
           );
           if (session === null) {
             throw httpError(404);
@@ -507,7 +523,7 @@ export async function registerApi(
           const session = await getSessionForOwner(
             deps.db,
             ownerUserId,
-            request.params.id,
+            deps.recordingSessionFor?.(request.params.id) ?? request.params.id,
           );
           if (session === null) {
             throw httpError(404);

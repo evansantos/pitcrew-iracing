@@ -40,6 +40,8 @@ export interface LiveState {
    * hold a share code, so the first message pins it.
    */
   sessionId: string | null;
+  /** The owner's session. Null for a share link, which can move to the next event. */
+  pinnedSessionId: string | null;
   sessionInfo: SessionInfoPayload | null;
   snapshot: DomainSnapshotPayload | null;
   strategy: StrategyPayload | null;
@@ -88,6 +90,7 @@ export function initialLiveState(sessionId: string | null = null): LiveState {
     status: "idle",
     endReason: null,
     sessionId,
+    pinnedSessionId: sessionId,
     sessionInfo: null,
     snapshot: null,
     strategy: null,
@@ -130,7 +133,15 @@ export function reduceLive(
       if (state.status === "ended") {
         return state;
       }
-      return { ...state, status: "open", lastSeq: -1, strategyIsLive: false };
+      return {
+        ...state,
+        status: "open",
+        // A share link follows the relay from practice into the race, so a
+        // reconnect can land on the race's session.
+        sessionId: state.pinnedSessionId,
+        lastSeq: -1,
+        strategyIsLive: false,
+      };
     case "server_time":
       return {
         ...state,
@@ -142,7 +153,7 @@ export function reduceLive(
     case "ended":
       return { ...state, status: "ended", endReason: action.reason };
     case "reset":
-      return initialLiveState(state.sessionId);
+      return initialLiveState(state.pinnedSessionId);
     case "message":
       return applyMessage(state, action.message, now);
   }

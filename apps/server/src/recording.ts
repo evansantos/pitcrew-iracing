@@ -390,7 +390,22 @@ export function redactForViewer(message: unknown): unknown {
   return redactValue(structuredClone(message));
 }
 
+/** A relay's session now writes to this recording. */
+export interface RecordingMapping {
+  ownerUserId: string;
+  /** The session id the relay connected with. Live messages carry it. */
+  relaySessionId: string;
+  recordingId: string;
+}
+
 export class SessionRecorder {
+  /**
+   * Called when a relay session starts writing to a recording, and each time
+   * that recording changes. A key change or a reused key records into another
+   * session row, while the relay keeps streaming under its own session id, so
+   * live viewing and share links need this to follow the recording.
+   */
+  onMapped: ((mapping: RecordingMapping) => void) | null = null;
   private readonly tail = new Map<string, Promise<void>>();
   private readonly buffers = new Map<string, ChunkBuffer>();
   /**
@@ -970,8 +985,8 @@ export class SessionRecorder {
     } else {
       this.departedBySocket.delete(socket);
     }
-    this.socketRecording.set(socket, recordingId);
     this.lastSessionInfo.set(socket, message);
+    this.pointSocket(socket, recordingId);
     return true;
   }
 
@@ -1293,6 +1308,48 @@ export class SessionRecorder {
         this.log.error({ err: error, sessionId }, "recording release failed");
       }),
     );
+  }
+
+  /** The relay sessions writing to one of the owner's recordings now. */
+  relaySessionsFor(ownerUserId: string, recordingId: string): string[] {
+    const prefix = socketKeyOf(ownerUserId, "");
+    const found = new Set([recordingId]);
+    for (const [socket, mapped] of this.socketRecording) {
+      if (mapped === recordingId && socket.startsWith(prefix)) {
+        found.add(socket.slice(prefix.length));
+      }
+    }
+    return [...found];
+  }
+
+  /**
+   * Forgets a recording that is about to be deleted, without writing its open
+   * chunk. Frames already queued go first and are dropped with it, and an
+   * upload in flight is waited out, so its object exists before the caller
+   * lists what to delete. Close the relay sockets first.
+   */
+  async discard(ownerUserId: string, recordingId: string): Promise<void> {
+    await Promise.all(
+      this.relaySessionsFor(ownerUserId, recordingId).map(
+        async (relaySessionId) => {
+          const socket = socketKeyOf(ownerUserId, relaySessionId);
+          const previous = this.tail.get(relaySessionId) ?? Promise.resolve();
+          const next = previous
+            .catch(() => undefined)
+            .then(() => {
+              this.socketRecording.delete(socket);
+              this.departedBySocket.delete(socket);
+              this.lastSessionInfo.delete(socket);
+              this.buffers.delete(`pending:${socket}`);
+            });
+          this.tail.set(relaySessionId, next);
+          await next;
+        },
+      ),
+    );
+    await this.waitForOpen(recordingId);
+    await this.buffers.get(recordingId)?.writing?.catch(() => undefined);
+    this.buffers.delete(recordingId);
   }
 
   /** How many relay sockets still point at a recording. */
@@ -1680,7 +1737,7 @@ export class SessionRecorder {
             if (mappedId !== undefined && mappedId !== previousId) {
               continue;
             }
-            this.socketRecording.set(socket, watchedId);
+            this.pointSocket(socket, watchedId);
           }
           this.remapSplitSocket(message, previousId, watchedId);
           if (stored) {
@@ -1773,7 +1830,29 @@ export class SessionRecorder {
     if (current !== undefined && current !== previousId && current !== nextId) {
       return;
     }
-    this.socketRecording.set(socket, nextId);
+    this.pointSocket(socket, nextId);
+  }
+
+  /** Points a relay socket at a recording and says so when it changed. */
+  private pointSocket(socket: string, recordingId: string): void {
+    const changed = this.socketRecording.get(socket) !== recordingId;
+    this.socketRecording.set(socket, recordingId);
+    const info = this.lastSessionInfo.get(socket);
+    if (!changed || info === undefined) {
+      return;
+    }
+    try {
+      this.onMapped?.({
+        ownerUserId: info.ownerUserId,
+        relaySessionId: info.sessionId,
+        recordingId,
+      });
+    } catch (error) {
+      this.log.error(
+        { err: error, recordingId },
+        "recording mapped hook failed",
+      );
+    }
   }
 
   private async waitForOpen(sessionId: string): Promise<void> {
