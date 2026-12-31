@@ -128,30 +128,41 @@ capture confirms them (EVA-63).
   clock's in-progress lap (`markCarsOnCaution`). The player's own lap is
   excluded as `invalid_frame`, not as `caution`. Debris, blue, and
   start-light bits are not caution. `YELLOW` (`0x0008`) and
-  `YELLOW_WAVING` (`0x0100`) are usually local yellows; whether they should
-  count as caution is open under EVA-63. On a frame with no session
-  change, when `SessionState` is missing, or is racing, checkered, or
-  cool-down, `updateCars` takes its same-time keep branch when that car
-  already has a clock, `frame.SessionTime` equals that clock's
-  `lastTimeS`, the session clock did not step back from the previous
-  valid frame, and that car's wrap-aware lap distance step is within
-  `maxDistanceStep`. That branch keeps `lastDist`, `lastTimeS`,
-  `lastCrossS`, and `lapTimes`. The compare is against that car's last
-  accepted timestamp, which can be older than the previous input sample
-  after `-1` slots. A car returning from `-1` can therefore update its
-  clock on a racing frame whose timestamp equals the previous sample.
-  That same-time branch can still latch caution and per-car pit marks
-  on those clocks. A same-time jump past `maxDistanceStep` skips the
-  keep, drops `lastCrossS`, and `nextCheckered` does not use that car's
-  previous crossing. Outside that branch, a missing `CarIdxLapDistPct`
-  array or an invalid car distance also leaves that clock's timing in
-  place, and a later-time sample on those paths latches caution only.
+  `YELLOW_WAVING` (`0x0100`) are usually local yellows. Whether they
+  should count as caution is EVA-99 item 1, tracked separately in EVA-63.
+  On a frame with no session change, when `SessionState` is missing, or
+  is racing, checkered, or cool-down, `updateCars` takes its same-time
+  keep branch when that car already has a clock, `frame.SessionTime`
+  equals that clock's `lastTimeS`, the session clock did not step back
+  from the previous valid frame, and that car's wrap-aware lap distance
+  does not jump past `maxDistanceStep`. That branch keeps `lastDist`,
+  `lastTimeS`, `lastCrossS`, and `lapTimes`. The compare is against
+  that car's last accepted timestamp, which can be older than the
+  previous input sample after `-1` slots. A car returning from `-1` can
+  therefore update its clock on a racing frame whose timestamp equals
+  the previous sample. That same-time branch can still latch caution
+  and per-car pit marks on those clocks. When that keep can apply, a
+  same-time jump past `maxDistanceStep` skips the keep, drops
+  `lastCrossS`, and `nextCheckered` does not use that car's previous
+  crossing. Outside that branch, a missing `CarIdxLapDistPct` array or
+  an invalid car distance also leaves that clock's timing in place, and
+  a later-time sample on those paths latches caution only.
   A same-time sample whose `SessionState` is below racing skips that
   keep. On a valid tracker frame with a valid car distance it builds a
   fresh clock, drops `lastCrossS`, and retains that car's `lapTimes`.
   It keeps the existing clock when the player frame is invalid, when
   `CarIdxLapDistPct` is absent, or when that car's distance is invalid,
-  such as `-1`.
+  such as `-1`. A valid sample whose `SessionNum` changed also resets
+  the clocks: `stepTracker` clears every car clock, including
+  `lapTimes`, on a session change before `updateCars` runs. An invalid
+  session-change frame does not clear the clocks. A session change
+  requires the tracker to have started and both tags to be present and
+  different. `SessionNum` 0 is a present tag. The previous tag is the
+  last valid `SessionNum`, or, when that is still unknown, the pending
+  formation tag. A missing `SessionNum` keeps the last known session
+  and is not a change. The first tagged `SessionNum` after untagged
+  frames is not a change if no prior session tag is known, or if it
+  matches the pending formation tag.
 - **Checkered** (`CHECKERED_FLAG` `0x0001`, or `SessionState` checkered /
   cool-down). Working assumption: the flag starts at the leader's finish.
   EVA-63 still has to verify whether the bit can precede the leader
@@ -191,8 +202,18 @@ extra-lap paths until then.
 A `SessionNum` change (practice → qualifying → race) is handled in
 `stepTracker` (`packages/core/src/lap-tracker.ts`):
 
-- Ends the stint and clears fuel median, lap times, car clocks, checkered
-  state, and the retained checkered plan.
+- Ends the stint and clears fuel median, lap times, car clocks
+  (including each car's `lapTimes`), checkered state, and the retained
+  checkered plan. Invalid frames do not apply this reset.
+- A missing `SessionNum` keeps the last known session. A change is seen
+  only after the tracker has started, and only when both the frame tag
+  and the previous tag are present and different (`sessionTagsDiffer`).
+  The previous tag is `sessionNum`, or, when that is still null and a
+  formation observation is pending, `sawNonRacingSessionNum`. A valid
+  untagged start, then an invalid formation frame tagged 2, then a valid
+  untagged frame, then a valid racing frame tagged 3, is a session
+  change: the first valid tagged frame compares against the pending
+  formation tag 2.
 - Invalid frames do not move `sessionNum`. Formation (`SessionState` below
   racing) seen only on invalid frames is kept for that `SessionNum`.
 - `StrategyEngine` also starts a new tracker when `player.carIdx` changes.
