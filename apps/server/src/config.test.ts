@@ -13,6 +13,7 @@ describe("loadConfig", () => {
       port: 3001,
       logLevel: "info",
       corsOrigins: [],
+      trustProxy: null,
       databaseUrl,
       migrationDatabaseUrl: null,
       databasePoolMax: 10,
@@ -20,6 +21,41 @@ describe("loadConfig", () => {
       objectStorage: null,
       auth: null,
     });
+  });
+
+  it("trusts no proxy unless TRUST_PROXY names one or says how many", () => {
+    const trust = (TRUST_PROXY: string) =>
+      loadConfig({ NODE_ENV: "test", DATABASE_URL: databaseUrl, TRUST_PROXY })
+        .trustProxy;
+
+    expect(trust("")).toBeNull();
+    expect(trust("2")).toBe(2);
+    expect(trust("172.16.0.0/12, 10.0.0.1,fdaa::/16")).toEqual([
+      "172.16.0.0/12",
+      "10.0.0.1",
+      "fdaa::/16",
+    ]);
+  });
+
+  it.each([
+    "true",
+    "TRUE",
+    "*",
+    "all",
+    "0",
+    "-1",
+    "11",
+    "0.0.0.0/0",
+    "::/0",
+    "10.0.0.1,0.0.0.0/1",
+    "10.0.0.0/33",
+    "10.0.0.0/",
+    "10.0.0.1,",
+    "proxy.example",
+  ])("refuses TRUST_PROXY=%s", (TRUST_PROXY) => {
+    expect(() =>
+      loadConfig({ NODE_ENV: "test", DATABASE_URL: databaseUrl, TRUST_PROXY }),
+    ).toThrow(/TRUST_PROXY: must be/);
   });
 
   it("refuses to boot when NODE_ENV is missing", () => {
@@ -49,6 +85,7 @@ describe("loadConfig", () => {
       port: 4000,
       logLevel: "warn",
       corsOrigins: ["https://pit.example", "http://localhost:3000"],
+      trustProxy: null,
       databaseUrl,
       migrationDatabaseUrl: null,
       databasePoolMax: 10,

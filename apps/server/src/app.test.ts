@@ -415,6 +415,64 @@ function lineIsJson(record: { level?: number }): boolean {
   return typeof record.level === "number";
 }
 
+describe("client address behind a proxy", () => {
+  /**
+   * 13 joins with a code that is malformed, so no database is needed. Joining
+   * allows 10 tries a minute per client address.
+   */
+  async function join13(
+    trustProxy: string,
+    peer: string,
+    forwardedFor: (attempt: number) => string,
+  ) {
+    const app = await createApp({ TRUST_PROXY: trustProxy });
+    const statuses: number[] = [];
+    for (let attempt = 0; attempt < 13; attempt += 1) {
+      const response = await app.inject({
+        method: "POST",
+        url: "/share/live-ticket",
+        remoteAddress: peer,
+        headers: { "x-forwarded-for": forwardedFor(attempt) },
+        payload: { code: "x" },
+      });
+      statuses.push(response.statusCode);
+    }
+    return {
+      refused: statuses.filter((status) => status === 429).length,
+      served: statuses.filter((status) => status === 404).length,
+    };
+  }
+
+  const eachItsOwn = (attempt: number) => `198.51.100.${attempt + 1}`;
+  const limited = { served: 10, refused: 3 };
+  const separate = { served: 13, refused: 0 };
+
+  it("ignores X-Forwarded-For when no proxy is trusted", async () => {
+    expect(await join13("", "10.0.0.5", eachItsOwn)).toEqual(limited);
+  });
+
+  it("gives each client behind a trusted proxy its own limit", async () => {
+    expect(await join13("10.0.0.0/8", "10.0.0.5", eachItsOwn)).toEqual(
+      separate,
+    );
+    expect(await join13("1", "10.0.0.5", eachItsOwn)).toEqual(separate);
+  });
+
+  it("ignores the header from a peer that is not the trusted proxy", async () => {
+    expect(await join13("10.0.0.0/8", "203.0.113.9", eachItsOwn)).toEqual(
+      limited,
+    );
+    // A hop count names no address, so a public peer is never the proxy.
+    expect(await join13("1", "203.0.113.9", eachItsOwn)).toEqual(limited);
+  });
+
+  it("ignores addresses a client puts in front of its own", async () => {
+    const spoofed = (attempt: number) => `${eachItsOwn(attempt)}, 203.0.113.77`;
+    expect(await join13("10.0.0.0/8", "10.0.0.5", spoofed)).toEqual(limited);
+    expect(await join13("1", "10.0.0.5", spoofed)).toEqual(limited);
+  });
+});
+
 describe("live strategy wiring", () => {
   const canonical = JSON.parse(
     readFileSync(
@@ -505,6 +563,71 @@ describe("live strategy wiring", () => {
       tires: null,
       pitWindow: null,
     });
+  });
+
+  it("shows the new session info of a relay that restarts its stream at 0", async () => {
+    const gateway = new IngestGateway();
+    const hub = new LiveHub();
+    const app = await buildServer(loadConfig(env()), {
+      ingestGateway: gateway,
+      liveHub: hub,
+    });
+    apps.push(app);
+    const sessionId = "session-restart";
+    const watch = () => {
+      const viewer = new Viewer();
+      hub.attach(viewer, { userId: "user-1", sessionId }, silentLog);
+      return viewer;
+    };
+    const names = (viewer: Viewer) =>
+      viewer.sent
+        .filter((sent) => sent.type === "session.info")
+        .map(
+          (sent) =>
+            (sent.payload as { session: { name: string } }).session.name,
+        );
+    const connectAndSend = (name: string) => {
+      const relay = new FakeRelaySocket();
+      gateway.attach(
+        relay as unknown as WebSocket,
+        { ownerUserId: "user-1", deviceId: "device-1", sessionId },
+        silentLog,
+      );
+      const base = relayMessage("sessionInfo", sessionId, 0);
+      const session = { ...(base.payload?.session as object), name };
+      relay.deliver({ ...base, payload: { ...base.payload, session } });
+    };
+
+    const viewer = watch();
+    connectAndSend("PRACTICE");
+    connectAndSend("RACE");
+
+    expect(names(viewer)).toEqual(["PRACTICE", "RACE"]);
+    expect(names(watch())).toEqual(["RACE"]);
+  });
+
+  it("keeps a quiet relay's session info for a viewer who comes much later", async () => {
+    const clock = { now: 0 };
+    const gateway = new IngestGateway();
+    const hub = new LiveHub(undefined, () => clock.now);
+    const app = await buildServer(loadConfig(env()), {
+      ingestGateway: gateway,
+      liveHub: hub,
+    });
+    apps.push(app);
+    const sessionId = "session-quiet";
+    const relay = new FakeRelaySocket();
+    gateway.attach(
+      relay as unknown as WebSocket,
+      { ownerUserId: "user-1", deviceId: "device-1", sessionId },
+      silentLog,
+    );
+    relay.deliver(relayMessage("sessionInfo", sessionId, 0));
+
+    clock.now = 16 * 60_000;
+    const viewer = new Viewer();
+    hub.attach(viewer, { userId: "user-1", sessionId }, silentLog);
+    expect(viewer.sent.map((sent) => sent.type)).toEqual(["session.info"]);
   });
 
   /** Timers that only fire when a test says so. */

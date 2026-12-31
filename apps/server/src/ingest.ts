@@ -1,6 +1,8 @@
 import { performance } from "node:perf_hooks";
 import {
+  acceptedProtocolVersions,
   CURRENT_PROTOCOL_VERSION,
+  type ProtocolErrorMessage,
   parseWireMessage,
   type RejectedVersionDecision,
   type RelayRawFrameMessage,
@@ -22,6 +24,12 @@ export interface IngestLimits {
   messagesPerSecond: number;
   /** Short bursts above the sustained rate, in messages. */
   burst: number;
+  /**
+   * Extra `session.info` messages per second, used only once the budget above
+   * is empty. Losing one records the next session under the previous one.
+   */
+  sessionInfoPerSecond: number;
+  sessionInfoBurst: number;
   /** Distinct streamIds one connection may use. */
   maxStreamsPerConnection: number;
 }
@@ -31,8 +39,19 @@ export const DEFAULT_INGEST_LIMITS: IngestLimits = {
   maxMessageBytes: 64 * 1024,
   messagesPerSecond: ADR_UPSTREAM_SEND_HZ * 2,
   burst: ADR_UPSTREAM_SEND_HZ * 2,
+  sessionInfoPerSecond: 1,
+  sessionInfoBurst: 5,
   maxStreamsPerConnection: 4,
 };
+
+/** A connection is told about each reject reason at most this often. */
+export const REJECT_NOTICE_MS = 5_000;
+
+/** `error.detail` allows 500 characters. */
+const MAX_DETAIL_LENGTH = 500;
+
+/** `WebSocket.OPEN`. The `ws` import is types only. */
+const OPEN = 1;
 
 /** Message types a relay may send. Everything else is server to client. */
 export type RelayMessage = RelayRawFrameMessage | SessionInfoMessage;
@@ -51,6 +70,9 @@ export interface IngestedMessage {
 }
 
 export type IngestListener = (ingested: IngestedMessage) => void;
+
+/** A relay socket was bound to its session. */
+export type IngestAttachListener = (connection: IngestConnection) => void;
 
 /** A relay socket closed. The connection is the one that just went away. */
 export type IngestCloseListener = (connection: IngestConnection) => void;
@@ -100,6 +122,8 @@ interface LiveConnection extends IngestConnection {
   socket: WebSocket;
   lastSeq: Map<string, number>;
   serverSeq: number;
+  /** When the relay was last told about each reject reason. */
+  notifiedAt: Map<IngestRejectReason, number>;
   /** The server closed it. Messages still arriving are ignored. */
   closed: boolean;
 }
@@ -130,8 +154,10 @@ export class IngestGateway {
   private readonly now: () => number;
   private readonly byDevice = new Map<string, LiveConnection>();
   private readonly buckets = new Map<string, Bucket>();
+  private readonly infoBuckets = new Map<string, Bucket>();
   private readonly listeners = new Map<string, Set<IngestListener>>();
   private readonly allListeners = new Set<IngestListener>();
+  private readonly attachListeners = new Set<IngestAttachListener>();
   private readonly closeListeners = new Set<IngestCloseListener>();
   private readonly counts: Omit<IngestMetrics, "openConnections"> = {
     accepted: 0,
@@ -172,6 +198,14 @@ export class IngestGateway {
     this.allListeners.add(listener);
     return () => {
       this.allListeners.delete(listener);
+    };
+  }
+
+  /** Fires for every new relay connection, before its first message. */
+  onAttached(listener: IngestAttachListener): () => void {
+    this.attachListeners.add(listener);
+    return () => {
+      this.attachListeners.delete(listener);
     };
   }
 
@@ -230,6 +264,7 @@ export class IngestGateway {
       socket,
       lastSeq: new Map(),
       serverSeq: 0,
+      notifiedAt: new Map(),
       closed: false,
     };
 
@@ -238,6 +273,13 @@ export class IngestGateway {
     if (previous !== undefined) {
       this.counts.replacedConnections += 1;
       this.end(previous, INGEST_CLOSE.replaced, "replaced");
+    }
+    for (const listener of this.attachListeners) {
+      try {
+        listener(connection);
+      } catch (error) {
+        log.error({ err: error }, "ingest attach listener failed");
+      }
     }
 
     log.info(
@@ -288,6 +330,7 @@ export class IngestGateway {
    */
   disconnectDevice(deviceId: string): boolean {
     this.buckets.delete(deviceId);
+    this.infoBuckets.delete(deviceId);
     const live = this.byDevice.get(deviceId);
     if (live === undefined) {
       return false;
@@ -348,7 +391,27 @@ export class IngestGateway {
     const receivedAt = this.now();
 
     // The budget is checked before parsing, so a flood costs no JSON work.
-    if (!this.take(live.deviceId, receivedAt)) {
+    // Over it, only what looks like session info may use the small extra one.
+    const { limits } = this;
+    const overBudget = !take(
+      this.buckets,
+      live.deviceId,
+      limits.messagesPerSecond,
+      limits.burst,
+      receivedAt,
+    );
+    if (
+      overBudget &&
+      (isBinary ||
+        !textOf(data).includes('"session.info"') ||
+        !take(
+          this.infoBuckets,
+          live.deviceId,
+          limits.sessionInfoPerSecond,
+          limits.sessionInfoBurst,
+          receivedAt,
+        ))
+    ) {
       this.reject("rate_limited", log, live);
       return;
     }
@@ -369,7 +432,7 @@ export class IngestGateway {
     const parsed = parseWireMessage(input);
     if (!parsed.ok) {
       if (parsed.code === "invalid_message") {
-        this.reject("invalid_message", log, live);
+        this.reject("invalid_message", log, live, parsed.paths);
         return;
       }
       // The relay is too old or too new to talk to this server at all.
@@ -380,6 +443,10 @@ export class IngestGateway {
     }
 
     const message = parsed.message;
+    if (overBudget && message.type !== "session.info") {
+      this.reject("rate_limited", log, live);
+      return;
+    }
     if (message.type !== "relay.raw_frame" && message.type !== "session.info") {
       this.reject("unsupported_type", log, live);
       return;
@@ -434,57 +501,98 @@ export class IngestGateway {
     }
   }
 
-  private take(deviceId: string, now: number): boolean {
-    const { messagesPerSecond, burst } = this.limits;
-    const bucket = this.buckets.get(deviceId) ?? {
-      tokens: burst,
-      updatedAt: now,
-    };
-    const refill = ((now - bucket.updatedAt) / 1000) * messagesPerSecond;
-    bucket.tokens = Math.min(burst, bucket.tokens + refill);
-    bucket.updatedAt = now;
-    this.buckets.set(deviceId, bucket);
-    if (bucket.tokens < 1) {
-      return false;
-    }
-    bucket.tokens -= 1;
-    return true;
-  }
-
+  /**
+   * Counts a refused message, logs it, and tells the relay, which otherwise
+   * could not know that a whole race is being dropped. `paths` names the
+   * fields that failed. Values are never logged or sent back.
+   */
   private reject(
     reason: IngestRejectReason,
     log: FastifyBaseLogger,
     live: LiveConnection,
+    paths?: readonly string[],
   ): void {
     this.counts.rejected[reason] += 1;
-    log.debug(
-      { reason, deviceId: live.deviceId, sessionId: live.sessionId },
+    const notifiedAt = live.notifiedAt.get(reason);
+    const now = this.now();
+    // The first of each reason is worth a warning; a stream of them is not.
+    const level = notifiedAt === undefined ? "warn" : "debug";
+    log[level](
+      { reason, paths, deviceId: live.deviceId, sessionId: live.sessionId },
       "relay message rejected",
     );
+    if (notifiedAt !== undefined && now - notifiedAt < REJECT_NOTICE_MS) {
+      return;
+    }
+    live.notifiedAt.set(reason, now);
+    // An old or new version gets its own error, just before the close.
+    if (reason === "unsupported_version") {
+      return;
+    }
+    const detail = (paths ?? []).join(", ").slice(0, MAX_DETAIL_LENGTH);
+    this.sendError(live, {
+      code: "message_rejected",
+      reason,
+      ...(detail === "" ? {} : { detail }),
+      message: `The server refused a message: ${reason}.`,
+      rejectedVersion: null,
+      currentVersion: CURRENT_PROTOCOL_VERSION,
+      acceptedVersions: acceptedProtocolVersions(),
+    });
   }
 
   private sendVersionError(
     live: LiveConnection,
     decision: RejectedVersionDecision,
   ): void {
-    const error = {
+    this.sendError(live, {
+      code: decision.code,
+      message: decision.message,
+      rejectedVersion: decision.rejectedVersion,
+      currentVersion: decision.currentVersion,
+      acceptedVersions: [...decision.acceptedVersions],
+    });
+  }
+
+  private sendError(
+    live: LiveConnection,
+    payload: ProtocolErrorMessage["payload"],
+  ): void {
+    if (live.socket.readyState !== OPEN) {
+      return;
+    }
+    const error: ProtocolErrorMessage = {
       version: CURRENT_PROTOCOL_VERSION,
       type: "error",
       streamId: "server",
       sessionId: live.sessionId,
       seq: live.serverSeq,
       sentAt: new Date().toISOString(),
-      payload: {
-        code: decision.code,
-        message: decision.message,
-        rejectedVersion: decision.rejectedVersion,
-        currentVersion: decision.currentVersion,
-        acceptedVersions: [...decision.acceptedVersions],
-      },
+      payload,
     };
     live.serverSeq += 1;
     live.socket.send(JSON.stringify(error));
   }
+}
+
+/** Takes one message from a device's token bucket. False when it is empty. */
+function take(
+  buckets: Map<string, Bucket>,
+  deviceId: string,
+  perSecond: number,
+  burst: number,
+  now: number,
+): boolean {
+  const bucket = buckets.get(deviceId) ?? { tokens: burst, updatedAt: now };
+  const refill = ((now - bucket.updatedAt) / 1000) * perSecond;
+  bucket.tokens = Math.min(burst, bucket.tokens + refill);
+  bucket.updatedAt = now;
+  buckets.set(deviceId, bucket);
+  if (bucket.tokens < 1) {
+    return false;
+  }
+  bucket.tokens -= 1;
+  return true;
 }
 
 function textOf(data: Buffer | ArrayBuffer | Buffer[]): string {
