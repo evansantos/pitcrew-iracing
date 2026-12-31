@@ -219,7 +219,14 @@ function applyMessage(
     state.shownSessionId !== null && state.shownSessionId !== message.sessionId;
   const base: LiveState = {
     ...state,
-    ...(moved ? NOTHING_SHOWN : null),
+    ...(moved
+      ? {
+          ...NOTHING_SHOWN,
+          // It came before this message, so it is about the new session. Only
+          // a session.info that can be read settles it.
+          sessionInfoUnreadable: state.sessionInfoUnreadable,
+        }
+      : null),
     sessionId: message.sessionId,
     shownSessionId: message.sessionId,
     lastSeq: message.seq,

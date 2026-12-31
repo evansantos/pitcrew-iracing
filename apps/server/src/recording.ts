@@ -45,7 +45,11 @@ export const HELD_MAX_BYTES = 32 * 1024 * 1024;
  */
 export const QUEUE_MAX_BYTES = 32 * 1024 * 1024;
 
-/** Everything the recorder keeps in memory, over all relays. */
+/**
+ * Everything the recorder keeps, over all relays, counted as JSON. It is a
+ * high-water mark and not a limit on the process: parsed messages take more
+ * memory than their JSON, and `OVERFLOW_INFO_MAX` can go a little past it.
+ */
 export const TOTAL_MAX_BYTES = 256 * 1024 * 1024;
 
 /**
@@ -765,7 +769,8 @@ export class SessionRecorder {
    * Adds a message to a queue, or returns null when it is not to be added.
    *
    * A full queue drops frames. The stored ones then skip in `seq` and
-   * `SessionTime`, and a lap with a hole gets no time. A session.info is what
+   * `SessionTime`. iRacing's own time for that lap can still be right, so its
+   * row is kept, but the trace has a hole. A session.info is what
    * tells one event's frames from the next one's, so it takes the place of
    * the one just before it only when both are about the same event and no
    * frame is between them. Others are added up to `OVERFLOW_INFO_MAX`. After
