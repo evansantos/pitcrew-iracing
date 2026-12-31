@@ -220,7 +220,13 @@ export async function buildServer(
   // A relay may reuse its streamId from seq 0 after a restart.
   gateway.onAttached((connection) => {
     hub.relayAttached(connection.sessionId);
+    recorder.attach(connection.ownerUserId, connection.sessionId);
   });
+  // Runs inside `recorder.accept`, which is the first to see each message, so
+  // a spectator is held before the message that raised the doubt goes out.
+  recorder.onUncertain = (relaySessionId, uncertain) => {
+    hub.holdSpectators(relaySessionId, uncertain);
+  };
   hub.isRelayConnected = (sessionId) => gateway.hasSession(sessionId);
   const liveTickets = options.liveTickets ?? new LiveTicketStore();
   const shareMoves = new ShareLinkMoves(

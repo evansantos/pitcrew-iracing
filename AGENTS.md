@@ -318,7 +318,10 @@ who are already watching move with it (`ShareLinkMoves`, one move at a time
 per owner). It stays where it is when another connected relay still records
 there, and when the same event starts over (a Lap-restart split). Spectators
 who are watching then get "session ended": the relay's session id can be the
-old recording's id, and that is no invitation to the new one.
+old recording's id, and that is no invitation to the new one. From the
+moment a relay may have gone on to another event until the recorder has
+mapped it (`onUncertain`), spectators get nothing at all, however long the
+database takes.
 
 What waits is bounded when a message comes in (`admit` in `recording.ts`),
 per socket and over all relays, so slow storage cannot fill the memory. A

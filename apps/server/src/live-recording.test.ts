@@ -54,6 +54,67 @@ function upgrade(headers: Record<string, string> = {}) {
 }
 
 /** The app with real relay and viewer sockets, from practice into the race. */
+/** A database whose new and changed rows wait while it is held. */
+function holdWrites(db: AppDatabase) {
+  let closed: Promise<void> | null = null;
+  let open = () => {};
+  let waiting = 0;
+  const later = (query: () => PromiseLike<unknown>, gate: Promise<void>) => {
+    waiting += 1;
+    return gate.then(query);
+  };
+  /** Keeps the builder's chain and delays only the moment it is awaited. */
+  const delayed = (builder: object): object =>
+    new Proxy(builder, {
+      get(target, property) {
+        const value: unknown = Reflect.get(target, property, target);
+        if (typeof value !== "function") {
+          return value;
+        }
+        if (property === "then") {
+          return (...args: Parameters<PromiseLike<unknown>["then"]>) => {
+            const query = target as PromiseLike<unknown>;
+            const gate = closed;
+            return (
+              gate === null ? query : later(async () => query, gate)
+            ).then(...args);
+          };
+        }
+        return (...args: unknown[]) => {
+          const next: unknown = value.apply(target, args);
+          return typeof next === "object" && next !== null
+            ? delayed(next)
+            : next;
+        };
+      },
+    });
+  const proxy = new Proxy(db, {
+    get(target, property) {
+      const value: unknown = Reflect.get(target, property);
+      if (typeof value !== "function") {
+        return value;
+      }
+      const method = value.bind(target) as (...args: unknown[]) => object;
+      return property === "insert" || property === "update"
+        ? (...args: unknown[]) => delayed(method(...args))
+        : method;
+    },
+  });
+  return {
+    db: proxy as AppDatabase,
+    waiting: () => waiting,
+    hold() {
+      closed = new Promise((resolve) => {
+        open = resolve;
+      });
+    },
+    release() {
+      closed = null;
+      open();
+    },
+  };
+}
+
 describe("live view, share links and deletion follow the recording", () => {
   let database: AppDatabase;
   let closeDatabase: () => Promise<void> = async () => {};
@@ -79,7 +140,7 @@ describe("live view, share links and deletion follow the recording", () => {
 
   let subjects = 0;
 
-  async function rig(store = new MemoryObjectStore()) {
+  async function rig(store = new MemoryObjectStore(), db = database) {
     subjects += 1;
     const subject = `user_follow_${subjects}`;
     const user = await createUser(database, subject);
@@ -96,7 +157,7 @@ describe("live view, share links and deletion follow the recording", () => {
         CORS_ORIGINS: APP_ORIGIN,
       }),
       {
-        database,
+        database: db,
         verifier: testVerifier,
         objectStore: store,
         apiRateLimit: { max: 10_000, timeWindow: 60_000 },
@@ -655,6 +716,145 @@ describe("live view, share links and deletion follow the recording", () => {
     expect((await test.watch("/share/live-ticket", { code })).status).toBe(404);
     const links = await test.api("GET", `/api/sessions/${again}/share-links`);
     expect(links.json().links).toEqual([]);
+  });
+
+  it("shows a spectator nothing of a new event while its recording is not known", async () => {
+    const gate = holdWrites(database);
+    const test = await rig(new MemoryObjectStore(), gate.db);
+    const session = await test.relaySession("race");
+    const relay = await test.relay(session);
+    relay.info(2, "race");
+    for (const lap of [1, 5, 9]) {
+      relay.frame(2, lap, lap * 90);
+    }
+    await test.openSession("race");
+    const { code } = (
+      await test.api("POST", `/api/sessions/${session}/share-links`)
+    ).json();
+    const spectator = await test.watch("/share/live-ticket", { code });
+    const owner = await test.watch(`/api/sessions/${session}/live-ticket`);
+    await waitFor(async () =>
+      plans(spectator.received).length > 0 ? true : null,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    const seen = spectator.received.length;
+    const shown = owner.received.length;
+
+    // The event starts over while the database takes its time.
+    gate.hold();
+    for (let i = 0; i < 10; i += 1) {
+      relay.frame(2, 1, 5 + i);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    }
+    await waitFor(async () => (owner.received.length > shown ? true : null));
+    expect(gate.waiting()).toBeGreaterThan(0);
+    // Not to those who watch, and not from the cache to one who comes now.
+    const late = await test.watch("/share/live-ticket", { code });
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(spectator.received).toHaveLength(seen);
+    expect(late.received).toEqual([]);
+    expect(spectator.closed).toEqual([]);
+
+    gate.release();
+    await waitFor(async () => (spectator.closed.length > 0 ? true : null));
+    expect(spectator.closed).toEqual([LIVE_CLOSE.sessionEnded]);
+    expect(spectator.received).toHaveLength(seen);
+    expect(late.received).toEqual([]);
+    expect((await test.watch("/share/live-ticket", { code })).status).toBe(404);
+
+    // A code for the new event works.
+    const next = (
+      await test.api("POST", `/api/sessions/${session}/share-links`)
+    ).json();
+    const invited = await test.watch("/share/live-ticket", { code: next.code });
+    relay.frame(2, 1, 30);
+    await waitFor(async () =>
+      plans(invited.received).length > 0 ? true : null,
+    );
+  });
+
+  it.each(["with its first message", "after its session info"])(
+    "holds spectators of a relay that comes back to a new event, %s",
+    async (when) => {
+      const gate = holdWrites(database);
+      const test = await rig(new MemoryObjectStore(), gate.db);
+      const session = await test.relaySession("race");
+      const before = await test.relay(session);
+      before.info(2, "race");
+      for (const lap of [1, 5, 9]) {
+        before.frame(2, lap, lap * 90);
+      }
+      await test.openSession("race");
+      const { code } = (
+        await test.api("POST", `/api/sessions/${session}/share-links`)
+      ).json();
+      const spectator = await test.watch("/share/live-ticket", { code });
+      await waitFor(async () =>
+        plans(spectator.received).length > 0 ? true : null,
+      );
+      before.socket.close();
+      await before.closed;
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      const frames = () =>
+        spectator.received.filter(({ type }) => type !== "session.info").length;
+      const seen = frames();
+
+      const relay = await test.relay(session);
+      // The server confirms the relay first, and that writes to the database.
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      if (when === "with its first message") {
+        gate.hold();
+      }
+      relay.info(2, "race");
+      if (when !== "with its first message") {
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        gate.hold();
+      }
+      for (let i = 0; i < 5; i += 1) {
+        relay.frame(2, 1, 5 + i);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect(gate.waiting()).toBeGreaterThan(0);
+      expect(frames()).toBe(seen);
+      gate.release();
+      await waitFor(async () => (spectator.closed.length > 0 ? true : null));
+      expect(frames()).toBe(seen);
+    },
+  );
+
+  it("holds a spectator between practice and race until their link is there", async () => {
+    const gate = holdWrites(database);
+    const test = await rig(new MemoryObjectStore(), gate.db);
+    const session = await test.relaySession();
+    const relay = await test.relay(session);
+    relay.info(0, "practice");
+    relay.frame(0, 1, 10);
+    await test.openSession("practice");
+    const { code } = (
+      await test.api("POST", `/api/sessions/${session}/share-links`)
+    ).json();
+    const spectator = await test.watch("/share/live-ticket", { code });
+    await waitFor(async () =>
+      plans(spectator.received).length > 0 ? true : null,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    const seen = spectator.received.length;
+
+    gate.hold();
+    relay.info(2, "race");
+    relay.frame(2, 1, 5);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(spectator.received).toHaveLength(seen);
+    gate.release();
+    // Then they get what they missed, and go on.
+    await waitFor(async () =>
+      spectator.received.some(
+        (message) => message.payload.session?.type === "race",
+      )
+        ? true
+        : null,
+    );
+    expect(spectator.closed).toEqual([]);
   });
 
   it("does not open a later evening to an earlier evening's code", async () => {

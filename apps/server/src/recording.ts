@@ -626,6 +626,18 @@ export class SessionRecorder {
    * live viewing and share links need this to follow the recording.
    */
   onMapped: ((mapping: RecordingMapping) => void) | null = null;
+  /**
+   * Called with true as soon as a relay session may have gone on to another
+   * event, before its messages reach anyone else, and with false once the
+   * recording for what it sends now is known. In between, `onMapped` has run
+   * if the recording changed. A slow database can make that take long, so
+   * whoever was invited to one event must not be shown the stream meanwhile.
+   */
+  onUncertain: ((relaySessionId: string, uncertain: boolean) => void) | null =
+    null;
+  /** What each connected relay socket has sent, as it came in. */
+  private readonly epochs = new Map<string, SocketEpoch>();
+  private accepted = 0;
   private readonly tail = new Map<string, Promise<void>>();
   private readonly buffers = new Map<string, ChunkBuffer>();
   /**
@@ -725,8 +737,11 @@ export class SessionRecorder {
       return;
     }
     const socket = socketKey(message);
+    this.accepted += 1;
+    const index = this.accepted;
+    this.noteEpoch(socket, message, index);
     const queue = this.queued.get(socket) ?? emptyQueue();
-    const entry = this.admit(queue, message, this.queueMaxBytes);
+    const entry = this.admit(queue, message, index, this.queueMaxBytes);
     if (entry === null) {
       return;
     }
@@ -774,6 +789,7 @@ export class SessionRecorder {
   private admit(
     queue: MessageQueue,
     message: IngestedMessage,
+    index: number,
     maxBytes: number,
   ): QueuedMessage | null {
     const bytes = Buffer.byteLength(JSON.stringify(message.message));
@@ -781,7 +797,7 @@ export class SessionRecorder {
       queue.dropped += 1;
       return null;
     }
-    const entry = { message, bytes, started: false, lost: false };
+    const entry = { message, index, bytes, started: false, lost: false };
     if (
       queue.bytes + bytes > maxBytes ||
       this.waitingBytes() + bytes > this.totalMaxBytes
@@ -806,6 +822,7 @@ export class SessionRecorder {
       ) {
         queue.bytes += bytes - last.bytes;
         last.message = message;
+        last.index = index;
         last.bytes = bytes;
         return null;
       }
@@ -896,15 +913,21 @@ export class SessionRecorder {
       held.last = lost;
       return;
     }
-    const waiting = this.admit(held, entry.message, this.heldMaxBytes);
+    const waiting = this.admit(
+      held,
+      entry.message,
+      entry.index,
+      this.heldMaxBytes,
+    );
     if (waiting !== null) {
       held.messages.push(waiting);
     }
   }
 
-  private async processEntry({ message, lost }: QueuedMessage): Promise<void> {
+  private async processEntry(entry: QueuedMessage): Promise<void> {
+    const { message, lost } = entry;
     if (!lost) {
-      await this.process(message);
+      await this.process(message, entry.index);
       return;
     }
     // More events went by than could be kept. The frames that come now belong
@@ -977,7 +1000,94 @@ export class SessionRecorder {
     return !this.held.has(socket);
   }
 
-  private async process(message: IngestedMessage): Promise<void> {
+  /**
+   * A relay socket was connected. It can carry on with an event from before,
+   * or have another one, and its first messages show which.
+   */
+  attach(ownerUserId: string, sessionId: string): void {
+    const socket = socketKeyOf(ownerUserId, sessionId);
+    this.epochs.set(socket, {
+      key: null,
+      highestLap: null,
+      uncertainSince: this.accepted + 1,
+    });
+    this.onUncertain?.(sessionId, true);
+  }
+
+  /**
+   * Looks at a message as it comes in, by the same rule that later splits the
+   * recording. It can only be too careful: a frame that turns out to belong
+   * to the same recording ends the doubt.
+   */
+  private noteEpoch(
+    socket: string,
+    message: IngestedMessage,
+    index: number,
+  ): void {
+    const epoch = this.epochs.get(socket);
+    if (epoch === undefined) {
+      return;
+    }
+    let changed: boolean;
+    if (message.message.type === "session.info") {
+      const key = iracingSessionKey(message.message.payload);
+      changed = epoch.key !== null && epoch.key !== key;
+      epoch.key = key;
+      if (changed) {
+        epoch.highestLap = null;
+      }
+    } else if (message.message.type === "relay.raw_frame") {
+      const { Lap } = message.message.payload;
+      changed = isLapRestart(this.highestLapFor(socket, epoch), Lap);
+      epoch.highestLap = changed ? Lap : Math.max(epoch.highestLap ?? Lap, Lap);
+    } else {
+      return;
+    }
+    if (changed) {
+      epoch.uncertainSince = index;
+      this.onUncertain?.(message.sessionId, true);
+    }
+  }
+
+  /** Counts the frames that still wait, and those of relays on the same recording. */
+  private highestLapFor(socket: string, own: SocketEpoch): number | null {
+    let highest = own.highestLap;
+    const recordingId = this.socketRecording.get(socket);
+    if (recordingId === undefined) {
+      return highest;
+    }
+    const laps = [this.buffers.get(recordingId)?.laps.highestLap];
+    for (const [other, epoch] of this.epochs) {
+      if (this.socketRecording.get(other) === recordingId) {
+        laps.push(epoch.highestLap);
+      }
+    }
+    for (const lap of laps) {
+      if (lap !== null && lap !== undefined) {
+        highest = Math.max(highest ?? lap, lap);
+      }
+    }
+    return highest;
+  }
+
+  /** The recording for this message is known, and the socket is mapped to it. */
+  private settleEpoch(message: IngestedMessage, index: number | null): void {
+    const epoch = this.epochs.get(socketKey(message));
+    if (
+      index !== null &&
+      epoch !== undefined &&
+      epoch.uncertainSince !== null &&
+      index >= epoch.uncertainSince
+    ) {
+      epoch.uncertainSince = null;
+      this.onUncertain?.(message.sessionId, false);
+    }
+  }
+
+  private async process(
+    message: IngestedMessage,
+    index: number | null = null,
+  ): Promise<void> {
     if (message.message.type === "session.info") {
       const key = socketKey(message);
       const unchanged = this.unchangedRecording(message);
@@ -988,6 +1098,7 @@ export class SessionRecorder {
           unchanged,
           JSON.stringify(message.message),
         );
+        this.settleEpoch(message, index);
         return;
       }
       const work = this.onSessionInfo(message);
@@ -995,6 +1106,7 @@ export class SessionRecorder {
       this.sessionInfoBySocket.set(key, work);
       try {
         await work;
+        this.settleEpoch(message, index);
       } catch (error) {
         if (!isRefusedForGood(error)) {
           throw error;
@@ -1070,6 +1182,7 @@ export class SessionRecorder {
         recordingId,
       );
     }
+    this.settleEpoch(message, index);
     await this.appendFrame(
       message.ownerUserId,
       recordingId,
@@ -2166,7 +2279,12 @@ export class SessionRecorder {
    */
   release(ownerUserId: string, sessionId: string): void {
     const socket = socketKeyOf(ownerUserId, sessionId);
+    const epoch = this.epochs.get(socket);
     this.enqueue(sessionId, "recording release failed", async () => {
+      // Not the one of a relay that is back already.
+      if (this.epochs.get(socket) === epoch) {
+        this.epochs.delete(socket);
+      }
       if (await this.drainHeld(socket)) {
         await this.forgetSocket(socket);
         return;
@@ -3551,8 +3669,22 @@ function unblockSessionInfo(state: SessionInfoState): void {
 /** Matches no event's key, so only a new session.info can follow it. */
 const UNKNOWN_EVENT = "";
 
+interface SocketEpoch {
+  /** Key of the last session.info that came in. */
+  key: string | null;
+  /** Highest `Lap` that came in for this event. */
+  highestLap: number | null;
+  /**
+   * The first message that may belong to another event. Null once one from
+   * there on has been given its recording.
+   */
+  uncertainSince: number | null;
+}
+
 interface QueuedMessage {
   message: IngestedMessage;
+  /** Its place among all messages that came in. */
+  index: number;
   bytes: number;
   /** Being handled, so it is what it is. */
   started: boolean;

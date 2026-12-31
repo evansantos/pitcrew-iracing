@@ -144,6 +144,11 @@ interface SessionState {
   lastSentAt: Map<LatestType, number>;
   timers: Map<LatestType, ReturnType<typeof setTimeout>>;
   viewers: Set<Viewer>;
+  /**
+   * Whether the relay may have gone on to an event that the spectators here
+   * were not invited to. They get nothing until that is known.
+   */
+  spectatorsHeld: boolean;
   touchedAt: number;
 }
 
@@ -267,6 +272,25 @@ export class LiveHub {
     }
     this.reroute();
     return previous;
+  }
+
+  /**
+   * Holds back everything from a relay's spectators, or lets it through again
+   * and brings them up to date. The owner's page is not held.
+   */
+  holdSpectators(relaySessionId: string, hold: boolean): void {
+    const state = this.stateFor(relaySessionId, this.now());
+    if (state.spectatorsHeld === hold) {
+      return;
+    }
+    state.spectatorsHeld = hold;
+    if (!hold) {
+      for (const viewer of state.viewers) {
+        if (viewer.shareLinkId !== null) {
+          this.replayLatest(state, viewer);
+        }
+      }
+    }
   }
 
   /** Moves the spectators of share links that now point at another session. */
@@ -674,6 +698,7 @@ export class LiveHub {
         lastSentAt: new Map(),
         timers: new Map(),
         viewers: new Set(),
+        spectatorsHeld: false,
         touchedAt: now,
       };
       this.sessions.set(sessionId, state);
@@ -720,7 +745,11 @@ export class LiveHub {
     latestType: LatestType | null,
   ): void {
     const socket = viewer.socket;
-    if (socket.readyState !== OPEN) {
+    if (
+      socket.readyState !== OPEN ||
+      (viewer.shareLinkId !== null &&
+        this.sessions.get(viewer.sessionId)?.spectatorsHeld === true)
+    ) {
       return;
     }
     if (socket.bufferedAmount > this.limits.hardBufferedBytes) {
