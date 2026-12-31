@@ -57,6 +57,9 @@ export const noInputSchema = {
  */
 export const CLOSE_TIMEOUT_MS = 1_500;
 
+/** How often the recorder tries again what an outage left behind. */
+export const RECORDER_SWEEP_MS = 30_000;
+
 const BODYLESS_METHODS = new Set(["GET", "HEAD", "TRACE"]);
 
 declare module "fastify" {
@@ -380,8 +383,14 @@ export async function buildServer(
     60 * 60 * 1000,
   );
   retention.unref();
+  // What an outage left behind, once no new frame would write it.
+  const recorderSweep = setInterval(() => {
+    void recorder.sweep();
+  }, RECORDER_SWEEP_MS);
+  recorderSweep.unref();
   app.addHook("onClose", async () => {
     clearInterval(retention);
+    clearInterval(recorderSweep);
     await recorder.flushAll();
   });
 
