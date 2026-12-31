@@ -81,6 +81,8 @@ export const selectDataSentAt = (s: LiveState) =>
 export const selectEvents = (s: LiveState) => s.events;
 /** Whether the server refused this view because too many are watching. */
 export const selectFull = (s: LiveState) => s.full;
+export const selectSessionInfoUnreadable = (s: LiveState) =>
+  s.sessionInfoUnreadable;
 /** Spectators per share link, or null before the server has said. Owners only. */
 export const selectLinkViewers = (s: LiveState) => s.viewers?.links ?? null;
 export const selectSpectatorCount = (s: LiveState) =>
