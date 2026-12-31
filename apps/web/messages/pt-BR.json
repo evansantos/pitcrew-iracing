@@ -238,6 +238,9 @@
     "lapsUntilEmpty": "Voltas de combustível",
     "canFinish": "Chega até o fim",
     "yes": "Sim",
+    "yesEstimated": "Sim, estimado",
+    "yesShort": "Sim, sem a reserva completa",
+    "yesShortEstimated": "Sim, estimado, sem a reserva completa",
     "no": "Precisa parar",
     "insufficient": "Ainda não há voltas suficientes para um plano de combustível.",
     "none": "Ainda não há plano de combustível neste fluxo.",
@@ -246,7 +249,24 @@
       "minute": "Última atualização há {count, plural, one {# minuto} other {# minutos}}.",
       "hour": "Última atualização há {count, plural, one {# hora} other {# horas}}."
     },
-    "outOfDate": "Os números de combustível podem estar desatualizados."
+    "outOfDate": "Os números de combustível podem estar desatualizados.",
+    "dryBeforeNextPit": "O tanque pode não durar até o carro chegar aos boxes. Economize combustível.",
+    "shortOfReserve": "O combustível chega à bandeirada, mas faltam {amount} para a reserva.",
+    "reserveTarget": "O plano busca terminar com {amount} no tanque.",
+    "lapsCanGrow": "A contagem de voltas supõe tempos de volta constantes e nenhuma nova parada dos carros à frente. Se isso mudar, pode ser preciso combustível para mais uma volta.",
+    "known": {
+      "this_stint": "O consumo é deste stint.",
+      "last_stint": "O consumo é do último stint."
+    },
+    "reason": {
+      "clock": "O relógio da sessão ainda não começou, então não há plano de combustível.",
+      "distance": "Esta sessão não tem distância de corrida conhecida, então não há plano de combustível até o fim.",
+      "lapTime": "Aguardando tempos de volta para calcular quantas voltas faltam.",
+      "stale": "Não houve volta limpa recente, então o consumo está antigo demais para um plano.",
+      "tank": "O tanque leva menos de uma volta de combustível, então não há plano de combustível.",
+      "tankSize": "O tamanho do tanque ainda não é conhecido, então não há plano de combustível.",
+      "invalid": "O carro enviou dados de combustível que não batem, então não há plano de combustível."
+    }
   },
   "relay": {
     "metaTitle": "Relay · PitCrew",
