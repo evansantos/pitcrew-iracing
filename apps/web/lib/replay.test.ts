@@ -238,6 +238,36 @@ describe("cachedLapLoader", () => {
     expect(calls).toEqual([1, 2, 2]);
   });
 
+  it("reads a lap again when the recording had not got past its end yet", async () => {
+    const reads: Record<number, number[]> = {
+      // Lap 1: the first read finds 2 frames after it, the next one enough.
+      1: [2, NEIGHBOUR_FRAMES],
+      // Lap 2 was cut at the page budget, so reading it again changes nothing.
+      2: [0],
+    };
+    const calls: number[] = [];
+    const load = cachedLapLoader(async (lap) => {
+      calls.push(lap);
+      return {
+        frames: [frame({ Lap: lap })],
+        before: [],
+        after: Array.from({ length: reads[lap]?.shift() ?? 0 }, () =>
+          frame({ Lap: lap + 1 }),
+        ),
+        truncated: lap === 2,
+      };
+    });
+    // Two views asking at once share one request.
+    await Promise.all([load(1), load(1)]);
+    expect(calls).toEqual([1]);
+    expect((await load(1)).after).toHaveLength(NEIGHBOUR_FRAMES);
+    await load(1);
+    expect(calls).toEqual([1, 1]);
+    await load(2);
+    await load(2);
+    expect(calls).toEqual([1, 1, 2]);
+  });
+
   it(`keeps the ${LAP_CACHE_SIZE} most recently used laps`, async () => {
     const calls: number[] = [];
     const load = cachedLapLoader(async (lap) => {

@@ -160,6 +160,19 @@ export {
   WRAP_DROP,
 } from "./rivals.js";
 export type {
+  DomainSnapshot,
+  SnapshotFrame,
+  SnapshotIdentity,
+  SnapshotRoster,
+  SnapshotSessionInfo,
+  SnapshotTires,
+} from "./snapshot.js";
+export {
+  domainSnapshot,
+  nextSnapshotTires,
+  snapshotRoster,
+} from "./snapshot.js";
+export type {
   OpponentSlots,
   SnapshotOpponent,
   TireMeasurement,
