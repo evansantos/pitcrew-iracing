@@ -348,5 +348,10 @@
       "invalid_input": "quadros demais dela estão fora do intervalo",
       "truncated": "ela é longa demais para carregar inteira"
     }
+  },
+  "notFound": {
+    "title": "Página não encontrada",
+    "body": "Esta página não existe ou o link está errado.",
+    "home": "Ir para o início"
   }
 }

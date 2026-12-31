@@ -348,5 +348,10 @@
       "invalid_input": "too many of its frames are out of range",
       "truncated": "it's too long to load in full"
     }
+  },
+  "notFound": {
+    "title": "Page not found",
+    "body": "This page doesn't exist, or the link is wrong.",
+    "home": "Go to the home page"
   }
 }
