@@ -35,6 +35,7 @@ import {
 import { applyRetention, SessionRecorder } from "./recording.js";
 import { DEFAULT_RELAY_PAIR_RATE_LIMIT, registerRelay } from "./relay.js";
 import { DEFAULT_SHARE_JOIN_RATE_LIMIT, registerShare } from "./share.js";
+import { SnapshotEngine } from "./snapshot.js";
 import { StrategyEngine, type StrategyEngineOptions } from "./strategy.js";
 
 const REQUEST_ID = /^[A-Za-z0-9._-]{1,200}$/;
@@ -218,15 +219,23 @@ export async function buildServer(
     ...options.strategy,
     isConnected: (sessionId) => gateway.hasSession(sessionId),
   });
+  const snapshots = new SnapshotEngine({
+    isConnected: (sessionId) => gateway.hasSession(sessionId),
+  });
   app.addHook("onClose", async () => {
     strategy.close();
+    snapshots.close();
   });
-  // Session info goes straight to viewers. Raw frames feed the lap tracker
-  // and become strategy recommendations (EVA-61); domain snapshots wait for
-  // EVA-16.
+  // Session info goes straight to viewers. Raw frames become domain snapshots
+  // (EVA-16), feed the lap tracker and become strategy recommendations
+  // (EVA-61).
   gateway.onAccepted(({ message }) => {
     if (message.type === "session.info") {
       hub.publish(message);
+    }
+    const snapshot = snapshots.accept(message);
+    if (snapshot !== null) {
+      hub.publish(snapshot);
     }
     const recommendation = strategy.accept(message);
     if (recommendation !== null) {
@@ -235,6 +244,7 @@ export async function buildServer(
   });
   gateway.onClosed((connection) => {
     strategy.releaseLater(connection.sessionId);
+    snapshots.releaseLater(connection.sessionId);
   });
   await app.register(websocket, {
     options: { maxPayload: gateway.limits.maxMessageBytes },

@@ -45,7 +45,7 @@ export interface StrategyTimers {
 }
 
 /** Real timers. Unref'd, so a pending grace never keeps the process alive. */
-const nodeTimers: StrategyTimers = {
+export const nodeTimers: StrategyTimers = {
   set(callback, ms) {
     const timer = setTimeout(callback, ms);
     timer.unref();

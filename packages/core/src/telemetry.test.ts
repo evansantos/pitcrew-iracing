@@ -66,6 +66,16 @@ describe("opponentsFromSlots", () => {
     ]);
   });
 
+  it("drops a slot between -1 and 0, which the wire allows", () => {
+    expect(
+      opponentsFromSlots({
+        lapDistPct: [-0.5, 0],
+        position: [1, 2],
+        playerCarIdx: 63,
+      }),
+    ).toEqual([{ carIdx: 1, lapDistPct: 0, position: 2 }]);
+  });
+
   it("excludes the player and the pace car, and keeps other cars when there is no pace car", () => {
     const lapDistPct = Array<number>(64).fill(-1);
     const position = Array<number>(64).fill(0);
