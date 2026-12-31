@@ -124,7 +124,11 @@ export type DroppedLapReason =
   | "no_start_crossing"
   /** The lap never reached the line: recording end, in-lap to the pits. */
   | "no_end_crossing"
-  /** `SessionTime` jumped past `maxSampleGapS` or went backwards. */
+  /**
+   * `SessionTime` jumped past `maxSampleGapS` or went backwards. Also a
+   * shorter run of missing frames in which the car, at its last speed, covers
+   * more than `maxDistanceStep`, as on a short oval.
+   */
   | "time_gap"
   /** Lap distance jumped past `maxDistanceStep` in one sample. */
   | "position_jump"
@@ -304,6 +308,8 @@ const MIN_MISSING_FRAMES = 2;
  * then doesn't load all of the step's surroundings, or of the lap.
  */
 const RATE_WINDOW_STEPS = 20;
+/** How much faster than its last step a car may have gone while frames were missing. */
+const MAX_DROPOUT_PACE = 1.5;
 
 interface ResolvedSplitOptions {
   minSamplesPerLap: number;
@@ -436,7 +442,9 @@ function splitRuns(
     } else if (timeBreak) {
       cut = "time_gap";
     } else if (distanceBreak) {
-      cut = "position_jump";
+      cut = drovePastLimit(current, dt, unwrappedStep)
+        ? "time_gap"
+        : "position_jump";
     }
     if (cut !== null) {
       current.endBreak = cut;
@@ -460,6 +468,27 @@ function splitRuns(
     outOfWorld = false;
   }
   return runs;
+}
+
+/**
+ * Whether missing frames explain a long distance step: the car went no more
+ * than `MAX_DROPOUT_PACE` times as far as the last step's pace takes it. The
+ * recording has no track length, so `Speed` can't answer this.
+ */
+function drovePastLimit(run: Run, dt: number, distanceStep: number): boolean {
+  const [a, b] = run.samples.slice(-2);
+  if (a === undefined || b === undefined) {
+    return false;
+  }
+  const lastDt = b.SessionTime - a.SessionTime;
+  const lastStep =
+    b.LapDistPct + wrapChange(a.LapDistPct, b.LapDistPct) - a.LapDistPct;
+  return (
+    lastDt > 0 &&
+    missingFrames(dt, lastDt) >= MIN_MISSING_FRAMES &&
+    distanceStep > 0 &&
+    distanceStep <= MAX_DROPOUT_PACE * (lastStep / lastDt) * dt
+  );
 }
 
 /** Frames that would fit in a step of `dt` seconds, at one per `interval`. */
