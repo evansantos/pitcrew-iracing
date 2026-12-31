@@ -26,6 +26,44 @@ export const RECORDING_CHUNK_BYTES = 64 * 1024;
 export const PENDING_MAX_BYTES = 1024 * 1024;
 
 /**
+ * Lines one recording keeps in memory while object storage fails. A 60-car
+ * frame is about 4.5 KB, so at 20 Hz this holds about twelve minutes.
+ */
+export const RECORDING_BUFFER_MAX_BYTES = 64 * 1024 * 1024;
+
+/**
+ * Frames one relay socket keeps, as JSON, behind a message the database or
+ * the store refused. A 60-car field sends about 5.4 MB a minute, so this is
+ * about six minutes: longer than a database failover or restart. The parsed
+ * frames take more memory than their JSON, so it is kept below the cap above.
+ */
+export const HELD_MAX_BYTES = 32 * 1024 * 1024;
+
+/** The second retry waits this long, and each later one twice as long. */
+const RETRY_FIRST_MS = 500;
+const RETRY_MAX_MS = 15_000;
+
+/** Failures in a row of one kind of write, and when to try it again. */
+interface Backoff {
+  failures: number;
+  retryAt: number;
+}
+
+/**
+ * Counts a failure. The first retry comes with the next frame, so one lost
+ * connection costs nothing. After that the wait grows, so a store or a
+ * database that is down is not asked at 20 Hz.
+ */
+function backOff(backoff: Backoff, now: number): void {
+  backoff.failures += 1;
+  backoff.retryAt =
+    backoff.failures === 1
+      ? now
+      : now +
+        Math.min(RETRY_FIRST_MS * 2 ** (backoff.failures - 2), RETRY_MAX_MS);
+}
+
+/**
  * Fixed width so `z` sorts before `10` in base36. Twelve characters cover
  * every millisecond JavaScript can represent.
  */
@@ -289,6 +327,11 @@ function recordedLaps(
   };
 }
 
+export interface LapRow {
+  lapNumber: number;
+  lapTimeSeconds: number;
+}
+
 /** What a recording knows when it decides whether a frame completes a lap. */
 export interface LapRowState {
   /** The highest `Lap` in the recording's frames. Null before the first. */
@@ -304,7 +347,48 @@ export interface LapRowState {
    * A lap above it counts only when the recording has seen its frames.
    */
   unindexedLapsUpTo: number | null;
+  /** The newest frame of the newest lap. Null when none was seen. */
+  last?: LapClock | null;
+  /** The completed lap whose time is not known yet. */
+  waiting?: WaitingLap | null;
 }
+
+interface LapClock {
+  lap: number;
+  lapTime: number | null;
+  sessionTime: number;
+  /** `SessionTime` when this lap began. Null when its line was not seen. */
+  startedAt: number | null;
+}
+
+interface WaitingLap {
+  lapNumber: number;
+  /** `LapLastLapTime` before the line. Null when no frame showed it. */
+  before: number | null;
+  since: number;
+  /** The lap's length by `SessionTime`. Null when one end was not seen. */
+  measured: number | null;
+}
+
+/**
+ * How long after the line an unchanged `LapLastLapTime` may still belong to
+ * the lap before (`SessionTime`, seconds). `Lap` rises when the car crosses,
+ * and the time can follow a second or two later.
+ */
+const LAP_TIME_SETTLE_S = 5;
+
+/**
+ * Two frames further apart than this do not time the line between them. At
+ * 20 Hz they are 0.05 s apart, so a few lost frames are allowed.
+ */
+const LAP_LINE_MAX_GAP_S = 0.2;
+
+/**
+ * How far an unchanged lap time may be from the measured lap. Each end of the
+ * measured lap is late by up to one frame gap, so the two differ by less than
+ * `LAP_LINE_MAX_GAP_S`.
+ */
+const LAP_TIME_TOLERANCE_S = 0.25;
 
 export function emptyLapRowState(): LapRowState {
   return {
@@ -322,8 +406,13 @@ export function emptyLapRowState(): LapRowState {
  * to the lap whose frames carry N-1. Row N is written only when all of these
  * hold (EVA-64):
  * - the frame is on the newest lap, not a late frame of an earlier one;
- * - its lap time is in (above zero). Until then the row waits, and a later
- *   frame of the same lap tries again, also after a flush and a reopen;
+ * - its lap time is in: above zero, and different from the value before
+ *   `Lap` rose. `LapLastLapTime` can follow `Lap` by some frames, and until
+ *   then it is the time of the lap before. The row waits meanwhile, also
+ *   across a flush and a reopen. When the value has not changed by
+ *   `LAP_TIME_SETTLE_S` or by the next line, it is the lap's own only if the
+ *   lap measured by `SessionTime` took as long. Otherwise iRacing did not
+ *   time the lap and it gets no row;
  * - N is past the last row written, so a reopen never writes a row twice;
  * - the recording holds frames of lap N-1. A recording that starts
  *   mid-session, or comes back after missing a whole lap, writes no row for
@@ -335,7 +424,7 @@ export function nextLapRow(
   payload: RawLap,
 ): {
   state: LapRowState;
-  row: { lapNumber: number; lapTimeSeconds: number } | null;
+  row: LapRow | null;
 } {
   const lap = payload.Lap;
   if (typeof lap !== "number" || !Number.isSafeInteger(lap) || lap < 0) {
@@ -349,24 +438,111 @@ export function nextLapRow(
       ? state.recordedLaps
       : new Set([...state.recordedLaps, lap]),
   };
-  const lapTime = payload.LapLastLapTime;
+  const last = state.last ?? null;
   if (
     (previousHighest !== null && lap < previousHighest) ||
-    lap <= 0 ||
-    lapTime === undefined ||
-    lapTime <= 0 ||
-    (state.lastRowLap !== null && lap <= state.lastRowLap) ||
-    !(
-      state.recordedLaps.has(lap - 1) ||
-      (state.unindexedLapsUpTo !== null && lap - 1 <= state.unindexedLapsUpTo)
-    )
+    (last !== null && lap < last.lap)
   ) {
     return { state: next, row: null };
   }
+  const lapTime = payload.LapLastLapTime ?? null;
+  const time = payload.SessionTime ?? Number.NaN;
+  let waiting = state.waiting ?? null;
+  let startedAt = last?.startedAt ?? null;
+  let row: LapRow | null = null;
+  if (last === null || lap > last.lap) {
+    // The lap before this line can still be waiting. Its time cannot come in
+    // any more. A new row for this frame's own lap waits for the next frame.
+    row = unchangedLapRow(waiting);
+    const gap = last === null ? Number.NaN : time - last.sessionTime;
+    const sawLine =
+      lap - 1 === last?.lap && gap >= 0 && gap <= LAP_LINE_MAX_GAP_S;
+    waiting =
+      lap > 0 &&
+      (state.lastRowLap === null || lap > state.lastRowLap) &&
+      (state.recordedLaps.has(lap - 1) ||
+        (state.unindexedLapsUpTo !== null &&
+          lap - 1 <= state.unindexedLapsUpTo))
+        ? {
+            lapNumber: lap,
+            before: last?.lapTime ?? null,
+            since: time,
+            measured: sawLine && startedAt !== null ? time - startedAt : null,
+          }
+        : null;
+    startedAt = sawLine ? time : null;
+  }
+  if (row === null && waiting !== null && lapTime !== null) {
+    if (lapTime <= 0) {
+      waiting = { ...waiting, before: lapTime };
+    } else if (lapTime !== waiting.before) {
+      row = { lapNumber: waiting.lapNumber, lapTimeSeconds: lapTime };
+      waiting = null;
+    }
+  }
+  // A value above zero that settled is final. One at or below zero is not a
+  // lap time, so the row keeps waiting for one.
+  if (
+    row === null &&
+    waiting !== null &&
+    (waiting.before ?? 0) > 0 &&
+    time - waiting.since >= LAP_TIME_SETTLE_S
+  ) {
+    row = unchangedLapRow(waiting);
+    waiting = null;
+  }
   return {
-    state: { ...next, lastRowLap: lap },
-    row: { lapNumber: lap, lapTimeSeconds: lapTime },
+    state: {
+      ...next,
+      lastRowLap: row?.lapNumber ?? state.lastRowLap,
+      last: { lap, lapTime, sessionTime: time, startedAt },
+      waiting,
+    },
+    row,
   };
+}
+
+/** The row of a lap whose time did not change `LapLastLapTime`. */
+function unchangedLapRow(waiting: WaitingLap | null): LapRow | null {
+  if (
+    waiting === null ||
+    waiting.before === null ||
+    waiting.before <= 0 ||
+    waiting.measured === null ||
+    Math.abs(waiting.before - waiting.measured) > LAP_TIME_TOLERANCE_S
+  ) {
+    return null;
+  }
+  return { lapNumber: waiting.lapNumber, lapTimeSeconds: waiting.before };
+}
+
+/**
+ * The chunks that show how the two newest laps began and ended: around each
+ * line, and the newest one. Reading these is enough to know which value
+ * `LapLastLapTime` had before the last line and when that line was crossed.
+ */
+function lapLineChunks(prefix: string, listed: readonly string[]): string[] {
+  const keys = sortChunkKeys(
+    listed.filter((key) => key.startsWith(`${prefix}chunks/`)),
+  );
+  const index = readChunkLapIndex(prefix, listed);
+  const laps = keys.map((key) => index.get(chunkName(key)));
+  let highest = -1;
+  for (const counts of laps) {
+    for (const lap of counts?.keys() ?? []) {
+      highest = Math.max(highest, lap);
+    }
+  }
+  const wanted = new Set([keys.length - 1]);
+  for (const lap of [highest - 1, highest]) {
+    const first = laps.findIndex((counts) => counts?.has(lap));
+    if (first !== -1) {
+      wanted.add(first - 1);
+      wanted.add(first);
+      wanted.add(laps.findLastIndex((counts) => counts?.has(lap)));
+    }
+  }
+  return keys.filter((_, position) => wanted.has(position));
 }
 
 /**
@@ -417,6 +593,18 @@ export class SessionRecorder {
   private readonly socketRecording = new Map<string, string>();
   /** Last session.info accepted on each relay socket, for a lap-restart split. */
   private readonly lastSessionInfo = new Map<string, IngestedMessage>();
+  /**
+   * Messages not handled yet, by socket, oldest first. The first one failed.
+   * Everything after it waits, so a frame never goes to the recording the
+   * socket had before a session.info that is still to be handled.
+   */
+  private readonly held = new Map<string, HeldMessages>();
+  /**
+   * Recordings a socket left that its session.info has not ended and drained
+   * yet. Kept across a failed try, because the next one finds the socket
+   * already on the new recording.
+   */
+  private readonly leftBySocket = new Map<string, Set<string>>();
   /**
    * session.info handlers still running. finish() waits for the current
    * phase of same-owner handlers, not the handler's whole lifetime. A
@@ -469,6 +657,8 @@ export class SessionRecorder {
     private readonly pendingMaxBytes = PENDING_MAX_BYTES,
     private readonly now: () => Date = () => new Date(),
     private readonly boot: RecordingBoot = processBoot,
+    private readonly bufferMaxBytes = RECORDING_BUFFER_MAX_BYTES,
+    private readonly heldMaxBytes = HELD_MAX_BYTES,
   ) {}
 
   /** Never throws. A store failure is logged and the ingest socket keeps going. */
@@ -496,6 +686,114 @@ export class SessionRecorder {
   }
 
   private async handle(message: IngestedMessage): Promise<void> {
+    const { type } = message.message;
+    if (type !== "session.info" && type !== "relay.raw_frame") {
+      return;
+    }
+    const socket = socketKey(message);
+    const held = this.held.get(socket);
+    if (held !== undefined) {
+      this.hold(held, message);
+      if (this.now().getTime() >= held.retryAt) {
+        await this.replayHeld(socket, held);
+      }
+      return;
+    }
+    try {
+      await this.process(message);
+    } catch (error) {
+      const waiting: HeldMessages = {
+        messages: [],
+        bytes: 0,
+        capped: false,
+        failures: 0,
+        retryAt: 0,
+      };
+      this.held.set(socket, waiting);
+      this.hold(waiting, message);
+      this.heldFailed(socket, waiting, error);
+    }
+  }
+
+  private hold(held: HeldMessages, message: IngestedMessage): void {
+    const bytes = Buffer.byteLength(JSON.stringify(message.message));
+    // A session.info is never dropped. Without it the frames have no home.
+    if (
+      message.message.type === "relay.raw_frame" &&
+      held.bytes + bytes > this.heldMaxBytes
+    ) {
+      if (!held.capped) {
+        held.capped = true;
+        this.log.warn(
+          { sessionId: message.sessionId },
+          "recording hold full, dropping frames",
+        );
+      }
+      return;
+    }
+    held.messages.push({ message, bytes });
+    held.bytes += bytes;
+  }
+
+  /**
+   * Handles the held messages in order and stops at the first that fails. A
+   * message leaves the list only once it is handled, so none is stored twice.
+   */
+  private async replayHeld(socket: string, held: HeldMessages): Promise<void> {
+    for (;;) {
+      const next = held.messages[0];
+      if (next === undefined) {
+        break;
+      }
+      try {
+        await this.process(next.message);
+      } catch (error) {
+        this.heldFailed(socket, held, error);
+        return;
+      }
+      held.messages.shift();
+      held.bytes -= next.bytes;
+    }
+    this.held.delete(socket);
+    this.log.info(
+      { sessionId: socketSessionId(socket), failures: held.failures },
+      "recording resumed",
+    );
+  }
+
+  private heldFailed(socket: string, held: HeldMessages, error: unknown): void {
+    backOff(held, this.now().getTime());
+    if (held.failures === 1) {
+      this.log.error(
+        { err: error, sessionId: socketSessionId(socket) },
+        "recording failed",
+      );
+    }
+    // A split that failed after it ended the old recording leaves the socket
+    // with none. Its session.info goes first again and opens one.
+    const info = this.lastSessionInfo.get(socket);
+    if (
+      info !== undefined &&
+      held.messages[0]?.message.message.type === "relay.raw_frame" &&
+      !this.socketRecording.has(socket)
+    ) {
+      held.messages.unshift({ message: info, bytes: 0 });
+    }
+  }
+
+  /** Tries held messages now, twice, whatever the wait. False when some stay. */
+  private async drainHeld(socket: string): Promise<boolean> {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const held = this.held.get(socket);
+      if (held === undefined) {
+        return true;
+      }
+      await this.replayHeld(socket, held);
+    }
+    return !this.held.has(socket);
+  }
+
+  private async process(message: IngestedMessage): Promise<void> {
     if (message.message.type === "session.info") {
       const key = socketKey(message);
       const work = this.onSessionInfo(message);
@@ -563,11 +861,10 @@ export class SessionRecorder {
         recordingId,
       );
     }
-    const line = JSON.stringify(message.message);
-    await this.append(message.ownerUserId, recordingId, line);
-    await this.noteLap(
+    await this.appendFrame(
       message.ownerUserId,
       recordingId,
+      JSON.stringify(message.message),
       message.message.payload,
     );
   }
@@ -591,26 +888,38 @@ export class SessionRecorder {
     const socket = socketKey(message);
     const departed = this.departedBySocket.get(socket);
     this.departedBySocket.delete(socket);
+    const left = this.leftBySocket.get(socket) ?? new Set<string>();
+    for (const id of [previous, departed]) {
+      if (id !== undefined) {
+        left.add(id);
+      }
+    }
+    this.leftBySocket.set(socket, left);
     // Finish after the switch, and only when no socket still maps to the
     // old recording. Two sockets that both leave on a key change each see
     // the other still mapped if this runs before the switch. `departed` is
     // the mapping `mapOpenSocket` replaced, which can differ from the
     // `previous` captured before a split remapped this socket (EVA-118).
-    await this.finishDepartedOnKeyChange(message, key, previous, departed);
-    for (const left of [previous, departed]) {
-      if (left !== undefined && left !== recordingId) {
+    await this.finishDepartedOnKeyChange(message, key, left);
+    for (const id of left) {
+      if (id !== recordingId) {
         // This socket moved on. Its old recording's buffer goes with the last
         // socket that used it. A failed drain is logged and retried so this
         // session.info line is still stored (EVA-83).
-        await this.drain(message.ownerUserId, left, () => this.hasSocket(left));
+        await this.drain(message.ownerUserId, id, () => this.hasSocket(id));
       }
     }
+    this.leftBySocket.delete(socket);
     const pending = this.buffers.get(`pending:${socketKey(message)}`);
     // A split this socket starts stores its session.info. A split it joins
     // stored the other socket's line, so this one still has to be written.
     let storedSessionInfo = false;
     if (pending !== undefined) {
-      for (const line of pending.lines) {
+      for (;;) {
+        const line = pending.lines[0];
+        if (line === undefined) {
+          break;
+        }
         const text = line.endsWith("\n") ? line.slice(0, -1) : line;
         const parsed = JSON.parse(text) as { type?: string; payload?: RawLap };
         recordingId = await this.recordingForSocket(message, recordingId);
@@ -625,10 +934,19 @@ export class SessionRecorder {
           }
         }
         recordingId = await this.recordingForSocket(message, recordingId);
-        await this.append(message.ownerUserId, recordingId, text);
         if (parsed.type === "relay.raw_frame" && parsed.payload !== undefined) {
-          await this.noteLap(message.ownerUserId, recordingId, parsed.payload);
+          await this.appendFrame(
+            message.ownerUserId,
+            recordingId,
+            text,
+            parsed.payload,
+          );
+        } else {
+          await this.append(message.ownerUserId, recordingId, text);
         }
+        // One at a time: if a later line fails, the next try goes on from it.
+        pending.lines.shift();
+        pending.bytes -= Buffer.byteLength(line);
       }
       this.buffers.delete(`pending:${socketKey(message)}`);
     }
@@ -789,16 +1107,9 @@ export class SessionRecorder {
   private async finishDepartedOnKeyChange(
     message: IngestedMessage,
     key: string,
-    previous: string | undefined,
-    departed: string | undefined,
+    left: ReadonlySet<string>,
   ): Promise<void> {
-    const ids: string[] = [];
-    for (const id of [previous, departed, message.sessionId]) {
-      if (id !== undefined && !ids.includes(id)) {
-        ids.push(id);
-      }
-    }
-    for (const id of ids) {
+    for (const id of new Set([...left, message.sessionId])) {
       await this.finishIfDeparted(message, key, id);
     }
   }
@@ -1102,6 +1413,10 @@ export class SessionRecorder {
     }
   }
 
+  /**
+   * Adds a line, and uploads a chunk when one is due. A failed upload keeps
+   * the line in the buffer and does not throw; a later line tries again.
+   */
   private async append(
     ownerUserId: string,
     sessionId: string,
@@ -1111,9 +1426,49 @@ export class SessionRecorder {
       this.buffers.get(sessionId) ??
       (await this.bufferFor(ownerUserId, sessionId));
     pushLine(buffer, line);
-    if (buffer.bytes >= this.chunkBytes) {
-      await this.writeChunk(ownerUserId, sessionId, buffer, false);
+    if (this.uploadDue(buffer)) {
+      await this.writeChunk(ownerUserId, sessionId, buffer, false).catch(
+        () => undefined,
+      );
     }
+  }
+
+  private uploadDue(buffer: ChunkBuffer): boolean {
+    return (
+      buffer.bytes >= this.chunkBytes &&
+      this.now().getTime() >= buffer.upload.retryAt
+    );
+  }
+
+  /**
+   * Adds a frame and the lap row it completes. A buffer that storage has not
+   * taken for a long time stops at its cap: the frame is dropped, and so is
+   * its lap, because a row needs the lap's frames.
+   */
+  private async appendFrame(
+    ownerUserId: string,
+    recordingId: string,
+    line: string,
+    payload: RawLap,
+  ): Promise<void> {
+    const buffer = await this.bufferFor(ownerUserId, recordingId);
+    if (buffer.bytes + Buffer.byteLength(line) + 1 > this.bufferMaxBytes) {
+      if (!buffer.capped) {
+        buffer.capped = true;
+        this.log.warn(
+          { sessionId: recordingId },
+          "recording buffer full, dropping frames",
+        );
+      }
+      if (this.uploadDue(buffer)) {
+        await this.writeChunk(ownerUserId, recordingId, buffer, false).catch(
+          () => undefined,
+        );
+      }
+      return;
+    }
+    await this.append(ownerUserId, recordingId, line);
+    await this.noteLap(ownerUserId, recordingId, payload);
   }
 
   /** The recording's buffer, opening it once however many callers wait. */
@@ -1160,12 +1515,69 @@ export class SessionRecorder {
       unindexedLapsUpTo: recorded.unindexedUpTo,
     };
     buffer.ownerUserId = ownerUserId;
+    await this.restoreLapClock(prefix, sessionId, existing, buffer);
     this.buffers.set(sessionId, buffer);
     return buffer;
   }
 
   /**
-   * Uploads the buffer's lines as one chunk, then its lap index.
+   * Replays the stored frames around the last lines, so a reopened buffer
+   * can tell a new lap time from the one before the line, and still measures
+   * the lap in progress. A row those frames complete was not saved before the
+   * buffer went, so it is saved now. When they cannot be read, the next
+   * lap time above zero is taken as it comes.
+   */
+  private async restoreLapClock(
+    prefix: string,
+    sessionId: string,
+    listed: readonly string[],
+    buffer: ChunkBuffer,
+  ): Promise<void> {
+    let state = buffer.laps;
+    let firstLap: number | null = null;
+    const rows: LapRow[] = [];
+    try {
+      for (const key of lapLineChunks(prefix, listed)) {
+        for (const line of await chunkLines(this.store, key, this.log)) {
+          const message = storedMessage(line);
+          const lap = message?.payload?.Lap;
+          if (message?.payload === undefined || lap === undefined) {
+            continue;
+          }
+          if (firstLap === null) {
+            firstLap = lap;
+            // The value before this lap is not in these frames.
+            state = {
+              ...state,
+              highestLap: null,
+              lastRowLap: Math.max(state.lastRowLap ?? lap, lap),
+            };
+          }
+          const next = nextLapRow(state, message.payload);
+          state = next.state;
+          if (next.row !== null) {
+            rows.push(next.row);
+          }
+        }
+      }
+    } catch (error) {
+      this.log.warn({ err: error, sessionId }, "recording lap clock not read");
+      return;
+    }
+    if (state.last == null || state.last.lap === firstLap) {
+      return;
+    }
+    buffer.laps = {
+      ...buffer.laps,
+      lastRowLap: rows.at(-1)?.lapNumber ?? buffer.laps.lastRowLap,
+      last: state.last,
+      waiting: state.waiting,
+    };
+    buffer.rows = rows;
+  }
+
+  /**
+   * Uploads the buffer's lines in chunks, each followed by its lap index.
    *
    * One write per buffer at a time (EVA-75). `finish()` (from
    * `recordingSession`; `closeOpen` has no production caller) and a second
@@ -1177,7 +1589,8 @@ export class SessionRecorder {
    * A threshold-triggered write (`force` false) checks `bytes` again after
    * that wait. In-flight lines still count toward `bytes`, so a second
    * socket would otherwise queue a write of the one line it added and split
-   * the recording into tiny chunks (EVA-83).
+   * the recording into tiny chunks (EVA-83). It uploads one chunk, so a
+   * backlog left by a store outage goes out a chunk per frame.
    */
   private writeChunk(
     ownerUserId: string,
@@ -1203,27 +1616,66 @@ export class SessionRecorder {
     buffer: ChunkBuffer,
     force: boolean,
   ): Promise<void> {
-    if (buffer.lines.length === 0) {
+    if (!force) {
+      // Checked again: another socket's upload may have written these lines,
+      // or failed, while this one waited for it.
+      if (this.uploadDue(buffer)) {
+        await this.uploadSlice(ownerUserId, sessionId, buffer);
+      }
       return;
     }
-    if (!force && buffer.bytes < this.chunkBytes) {
-      return;
+    let left = buffer.lines.length;
+    while (left > 0) {
+      left -= await this.uploadSlice(ownerUserId, sessionId, buffer);
     }
+  }
+
+  /**
+   * Uploads the oldest lines, up to one chunk, and returns how many went. A
+   * failed try compresses only that chunk, however long the buffer is.
+   */
+  private async uploadSlice(
+    ownerUserId: string,
+    sessionId: string,
+    buffer: ChunkBuffer,
+  ): Promise<number> {
     // Everything the chunk and its index describe is fixed before the first
     // await, so lines that arrive during the upload are in neither.
-    const lines = buffer.lines.slice();
-    const bytes = buffer.bytes;
+    const lines: string[] = [];
+    let bytes = 0;
+    for (const line of buffer.lines) {
+      if (bytes >= this.chunkBytes) {
+        break;
+      }
+      lines.push(line);
+      bytes += Buffer.byteLength(line);
+    }
     const counts = chunkLapCounts(lines);
     const body = gzipSync(Buffer.from(lines.join(""), "utf8"));
     const prefix = recordingPrefix(ownerUserId, sessionId);
     const name = chunkFileName(buffer.index, this.boot);
     const indexKey =
       counts === null ? null : chunkLapIndexKey(prefix, name, counts);
-    await this.store.put(
-      `${prefix}chunks/${name}`,
-      new Uint8Array(body),
-      "application/gzip",
-    );
+    try {
+      await this.store.put(
+        `${prefix}chunks/${name}`,
+        new Uint8Array(body),
+        "application/gzip",
+      );
+    } catch (error) {
+      backOff(buffer.upload, this.now().getTime());
+      if (buffer.upload.failures === 1) {
+        this.log.error({ err: error, sessionId }, "recording upload failed");
+      }
+      throw error;
+    }
+    if (buffer.upload.failures > 0) {
+      this.log.info(
+        { sessionId, failures: buffer.upload.failures },
+        "recording upload recovered",
+      );
+      buffer.upload = { failures: 0, retryAt: 0 };
+    }
     // Written after the chunk, so an index never points at a missing chunk.
     // A chunk without one is still read, just never skipped.
     if (indexKey !== null) {
@@ -1241,29 +1693,127 @@ export class SessionRecorder {
     // Lines only ever join at the end, so the uploaded ones are the first.
     buffer.lines = buffer.lines.slice(lines.length);
     buffer.bytes -= bytes;
+    buffer.capped = false;
+    return lines.length;
   }
 
+  /**
+   * Writes what a recording still holds: its lines and its lap rows. Both are
+   * tried, so a store that is down does not cost the rows.
+   */
   async flush(ownerUserId: string, sessionId: string): Promise<void> {
     const buffer = this.buffers.get(sessionId);
     if (buffer === undefined) {
       return;
     }
-    await this.writeChunk(ownerUserId, sessionId, buffer);
+    await this.flushBuffer(ownerUserId, sessionId, buffer);
   }
 
-  /** Writes every open chunk, including frames still waiting for session.info. */
-  async flushAll(): Promise<void> {
-    await this.settled();
-    for (const [key, buffer] of this.buffers) {
-      const ownerUserId = buffer.ownerUserId;
-      if (ownerUserId === undefined || buffer.lines.length === 0) {
-        continue;
+  private async flushBuffer(
+    ownerUserId: string,
+    sessionId: string,
+    buffer: ChunkBuffer,
+  ): Promise<void> {
+    const results = await Promise.allSettled([
+      this.writeChunk(ownerUserId, sessionId, buffer),
+      this.saveLapRows(ownerUserId, sessionId, buffer),
+    ]);
+    for (const result of results) {
+      if (result.status === "rejected") {
+        throw result.reason;
       }
-      const sessionId = key.startsWith("pending:")
-        ? key.slice(key.lastIndexOf(":") + 1)
-        : key;
-      await this.writeChunk(ownerUserId, sessionId, buffer);
     }
+  }
+
+  /**
+   * Writes every open chunk, including frames still waiting for session.info,
+   * and tries messages held after a failure once more. Each recording waits
+   * only for its own relay sessions, so one that fails or hangs does not keep
+   * the others from being saved. A failed write is retried once. Rejects at
+   * the end when something was lost.
+   */
+  async flushAll(): Promise<void> {
+    const failed = new Map<string, unknown>();
+    const save = async (key: string): Promise<void> => {
+      const buffer = this.buffers.get(key);
+      const ownerUserId = buffer?.ownerUserId;
+      if (buffer === undefined || ownerUserId === undefined) {
+        return;
+      }
+      const sessionId = key.startsWith("pending:") ? socketSessionId(key) : key;
+      const write = () => this.flushBuffer(ownerUserId, sessionId, buffer);
+      try {
+        await write().catch(write);
+        failed.delete(key);
+      } catch (error) {
+        failed.set(key, error);
+      }
+    };
+    const mapped = new Set(this.socketRecording.values());
+    const unmapped = [...this.buffers.keys()].filter(
+      (key) => !mapped.has(key) && !key.startsWith("pending:"),
+    );
+    await Promise.all([
+      ...unmapped.map(save),
+      ...[...this.tail.keys()].map(async (relaySessionId) => {
+        await this.tail.get(relaySessionId)?.catch(() => undefined);
+        for (const socket of this.socketsOf(relaySessionId)) {
+          if (!(await this.drainHeld(socket))) {
+            const frames = this.held.get(socket)?.messages.length;
+            const error = new Error("recording messages were never accepted");
+            this.log.error(
+              { err: error, sessionId: relaySessionId, frames },
+              "recording not saved",
+            );
+            failed.set(`held:${socket}`, error);
+          }
+          await save(`pending:${socket}`);
+          const recordingId = this.socketRecording.get(socket);
+          if (recordingId !== undefined) {
+            await save(recordingId);
+          }
+        }
+      }),
+    ]);
+    // A recording a queued split or key change left behind while this ran.
+    await Promise.all(
+      [...this.buffers.keys()].filter((key) => !failed.has(key)).map(save),
+    );
+    for (const [key, error] of failed) {
+      const buffer = this.buffers.get(key);
+      if (buffer !== undefined) {
+        this.log.error(
+          {
+            err: error,
+            sessionId: key,
+            lines: buffer.lines.length,
+            lapRows: buffer.rows.length,
+          },
+          "recording not saved",
+        );
+      }
+    }
+    if (failed.size > 0) {
+      throw new AggregateError(
+        [...failed.values()],
+        `${failed.size} recordings were not saved completely`,
+      );
+    }
+  }
+
+  /** The sockets of one relay session that this process knows about. */
+  private socketsOf(relaySessionId: string): string[] {
+    const sockets = new Set<string>();
+    for (const key of [
+      ...this.socketRecording.keys(),
+      ...this.held.keys(),
+      ...this.buffers.keys(),
+    ]) {
+      if (key.endsWith(`:${relaySessionId}`)) {
+        sockets.add(key.replace(/^pending:/, ""));
+      }
+    }
+    return [...sockets];
   }
 
   /**
@@ -1291,6 +1841,14 @@ export class SessionRecorder {
     const next = previous
       .catch(() => undefined)
       .then(async () => {
+        if (!(await this.drainHeld(key))) {
+          this.log.error(
+            { sessionId, frames: this.held.get(key)?.messages.length },
+            "recording frames lost, never accepted",
+          );
+          this.held.delete(key);
+        }
+        this.leftBySocket.delete(key);
         const recordingId = this.socketRecording.get(key);
         this.socketRecording.delete(key);
         this.departedBySocket.delete(key);
@@ -1340,6 +1898,8 @@ export class SessionRecorder {
               this.socketRecording.delete(socket);
               this.departedBySocket.delete(socket);
               this.lastSessionInfo.delete(socket);
+              this.leftBySocket.delete(socket);
+              this.held.delete(socket);
               this.buffers.delete(`pending:${socket}`);
             });
           this.tail.set(relaySessionId, next);
@@ -1350,6 +1910,14 @@ export class SessionRecorder {
     await this.waitForOpen(recordingId);
     await this.buffers.get(recordingId)?.writing?.catch(() => undefined);
     this.buffers.delete(recordingId);
+  }
+
+  /** Whether a relay is writing to this recording now. */
+  isRecording(recordingId: string): boolean {
+    return (
+      this.hasSocket(recordingId) ||
+      [...this.splitBySocket.values()].includes(recordingId)
+    );
   }
 
   /** How many relay sockets still point at a recording. */
@@ -1982,15 +2550,19 @@ export class SessionRecorder {
       return;
     }
     for (;;) {
-      if (buffer.lines.length > 0) {
-        await this.writeChunk(ownerUserId, sessionId, buffer);
+      if (buffer.lines.length > 0 || buffer.rows.length > 0) {
+        await this.flushBuffer(ownerUserId, sessionId, buffer);
       } else if (buffer.writing !== undefined) {
         await buffer.writing.catch(() => undefined);
       }
       if (keep() || this.buffers.get(sessionId) !== buffer) {
         return;
       }
-      if (buffer.lines.length === 0 && buffer.writing === undefined) {
+      if (
+        buffer.lines.length === 0 &&
+        buffer.rows.length === 0 &&
+        buffer.writing === undefined
+      ) {
         this.buffers.delete(sessionId);
         return;
       }
@@ -2008,38 +2580,112 @@ export class SessionRecorder {
     }
     const next = nextLapRow(buffer.laps, payload);
     buffer.laps = next.state;
-    if (next.row === null) {
-      return;
+    if (next.row !== null) {
+      buffer.rows.push(next.row);
     }
-    await recordLapOnce(this.db, {
-      ownerUserId,
-      sessionId: recordingId,
-      lapNumber: next.row.lapNumber,
-      lapTimeSeconds: next.row.lapTimeSeconds,
-      fuelUsedLiters: null,
-    });
+    if (
+      buffer.rows.length > 0 &&
+      this.now().getTime() >= buffer.rowSave.retryAt
+    ) {
+      await this.saveLapRows(ownerUserId, recordingId, buffer).catch(
+        () => undefined,
+      );
+    }
+  }
+
+  /** Inserts the rows in order. One leaves the list once it is stored. */
+  private async saveLapRows(
+    ownerUserId: string,
+    recordingId: string,
+    buffer: ChunkBuffer,
+  ): Promise<void> {
+    for (;;) {
+      const row = buffer.rows[0];
+      if (row === undefined) {
+        return;
+      }
+      try {
+        await recordLapOnce(this.db, {
+          ownerUserId,
+          sessionId: recordingId,
+          lapNumber: row.lapNumber,
+          lapTimeSeconds: row.lapTimeSeconds,
+          fuelUsedLiters: null,
+        });
+      } catch (error) {
+        backOff(buffer.rowSave, this.now().getTime());
+        if (buffer.rowSave.failures === 1) {
+          this.log.error(
+            { err: error, sessionId: recordingId },
+            "recording lap row failed",
+          );
+        }
+        throw error;
+      }
+      if (buffer.rowSave.failures > 0) {
+        this.log.info(
+          { sessionId: recordingId, failures: buffer.rowSave.failures },
+          "recording lap rows recovered",
+        );
+        buffer.rowSave = { failures: 0, retryAt: 0 };
+      }
+      // Another socket on this recording can have saved the same row.
+      if (buffer.rows[0] === row) {
+        buffer.rows.shift();
+      }
+    }
   }
 }
 
 export async function readRecordingLines(
   store: ObjectStore,
   prefix: string,
+  log?: WarnLog,
 ): Promise<string[]> {
   const keys = sortChunkKeys(await store.list(`${prefix}chunks/`));
   const lines: string[] = [];
   for (const key of keys) {
-    const bytes = await store.get(key);
-    if (bytes === null) {
-      continue;
-    }
-    const text = gunzipSync(bytes).toString("utf8");
-    for (const line of text.split("\n")) {
-      if (line.length > 0) {
-        lines.push(line);
-      }
-    }
+    lines.push(...(await chunkLines(store, key, log)));
   }
   return lines;
+}
+
+type WarnLog = Pick<FastifyBaseLogger, "warn">;
+
+/**
+ * A chunk's lines, without the empty one at the end. A chunk that is gone or
+ * cannot be decompressed has none, so it costs its own frames and not the
+ * whole read.
+ */
+async function chunkLines(
+  store: ObjectStore,
+  key: string,
+  log?: WarnLog,
+): Promise<string[]> {
+  const bytes = await store.get(key);
+  if (bytes === null) {
+    return [];
+  }
+  let text: string;
+  try {
+    text = gunzipSync(bytes).toString("utf8");
+  } catch (error) {
+    log?.warn({ err: error, key }, "recording chunk unreadable, skipped");
+    return [];
+  }
+  return text.split("\n").filter((line) => line.length > 0);
+}
+
+/** A stored line, or null when it is not a whole message. */
+function storedMessage(
+  line: string,
+): { type?: string; payload?: RawLap } | null {
+  try {
+    const message: unknown = JSON.parse(line);
+    return typeof message === "object" ? message : null;
+  } catch {
+    return null;
+  }
 }
 
 export interface FramePageQuery {
@@ -2154,6 +2800,7 @@ export async function pageFrames(
   store: ObjectStore,
   prefix: string,
   query: FramePageQuery,
+  log?: WarnLog,
 ): Promise<{ frames: unknown[]; nextCursor: string | null }> {
   // One list returns the chunks and their lap index (EVA-74).
   const listed = await store.list(prefix);
@@ -2226,14 +2873,8 @@ export async function pageFrames(
     if (key === undefined || wanted[index] !== true) {
       continue;
     }
-    const bytes = await store.get(key);
-    if (bytes === null) {
-      continue;
-    }
-    const lines = gunzipSync(bytes)
-      .toString("utf8")
-      .split("\n")
-      .filter((line) => line.length > 0);
+    const lines = await chunkLines(store, key, log);
+    let torn = 0;
     for (
       let line = index === startChunk ? startLine : 0;
       line < lines.length;
@@ -2243,10 +2884,14 @@ export async function pageFrames(
       if (raw === undefined) {
         continue;
       }
-      const message = JSON.parse(raw) as {
-        type?: string;
-        payload?: { Lap?: number };
-      };
+      const message = storedMessage(raw);
+      if (message === null) {
+        torn += 1;
+        if (torn === 1) {
+          log?.warn({ key, line }, "recording line unreadable, skipped");
+        }
+        continue;
+      }
       const lap = message.payload?.Lap;
       if (neighbours !== undefined && lap !== undefined) {
         if (lap === previousLap) {
@@ -2388,15 +3033,26 @@ function chunksToRead(
   return wanted;
 }
 
+/**
+ * Ends and empties recordings older than the window. An open recording counts
+ * from its start, and a relay can come back to one weeks later, so
+ * `isRecording` names the ones being written now. Those are left alone.
+ */
 export async function applyRetention(
   db: AppDatabase,
   store: ObjectStore,
   retentionDays: number,
   now: Date,
+  isRecording: (recordingId: string) => boolean = () => false,
 ): Promise<number> {
   const cutoff = new Date(now.getTime() - retentionDays * 24 * 60 * 60 * 1000);
   const expired = await listExpiredRecordings(db, cutoff);
+  let removed = 0;
   for (const session of expired) {
+    if (isRecording(session.id)) {
+      continue;
+    }
+    removed += 1;
     if (session.endedAt === null) {
       await endOwnedSession(db, session.ownerUserId, session.id, now);
     }
@@ -2412,12 +3068,13 @@ export async function applyRetention(
     }
     await clearRecording(db, session.ownerUserId, session.id);
   }
-  return expired.length;
+  return removed;
 }
 
 export interface RawLap {
   Lap?: number;
   LapLastLapTime?: number;
+  SessionTime?: number;
 }
 
 interface SessionInfoState {
@@ -2464,12 +3121,22 @@ function unblockSessionInfo(state: SessionInfoState): void {
   state.phaseSettled = false;
 }
 
+interface HeldMessages extends Backoff {
+  messages: Array<{ message: IngestedMessage; bytes: number }>;
+  bytes: number;
+  capped: boolean;
+}
+
 interface ChunkBuffer {
   lines: string[];
   bytes: number;
   index: number;
   /** What decides the next lap row (EVA-64). */
   laps: LapRowState;
+  /** Completed laps whose row is not in the database yet, oldest first. */
+  rows: LapRow[];
+  upload: Backoff;
+  rowSave: Backoff;
   ownerUserId?: string;
   capped?: boolean;
   /** The upload in flight, so writes to one buffer never overlap (EVA-75). */
@@ -2477,7 +3144,15 @@ interface ChunkBuffer {
 }
 
 function emptyBuffer(): ChunkBuffer {
-  return { lines: [], bytes: 0, index: 0, laps: emptyLapRowState() };
+  return {
+    lines: [],
+    bytes: 0,
+    index: 0,
+    rows: [],
+    laps: emptyLapRowState(),
+    upload: { failures: 0, retryAt: 0 },
+    rowSave: { failures: 0, retryAt: 0 },
+  };
 }
 
 function pushLine(buffer: ChunkBuffer, line: string): void {
@@ -2492,6 +3167,10 @@ function socketKey(message: IngestedMessage): string {
 
 function socketKeyOf(ownerUserId: string, sessionId: string): string {
   return `${ownerUserId}:${sessionId}`;
+}
+
+function socketSessionId(socket: string): string {
+  return socket.slice(socket.lastIndexOf(":") + 1);
 }
 
 function redactValue(value: unknown): unknown {
