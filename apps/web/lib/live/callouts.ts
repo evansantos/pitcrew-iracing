@@ -300,6 +300,10 @@ export class CalloutPicker {
         this.lostData = true;
         // Everything else is about a car nobody can see any more.
         this.waiting = [];
+        // Nor may the call that the warning cuts off come back. A stop is
+        // called afresh once the data is back and steady.
+        this.spoken = null;
+        this.forgetStop();
         this.forgetTimes();
         this.add({
           key: "lost_data",

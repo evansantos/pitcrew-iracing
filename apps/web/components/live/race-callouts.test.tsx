@@ -266,6 +266,41 @@ describe("RaceCallouts", () => {
     );
   });
 
+  it("does not go back to a stop it was reading out when the data stopped", () => {
+    const speech = fakeSpeech();
+    const race = setup();
+    press("Turn on race calls");
+    speech.finish();
+    const plan = { nextStop: { inLap: 12, lapsFromNow: 1, addLiters: 20 } };
+    race.snapshot({ lap: 11 });
+    // The plan goes on throughout. The car's snapshots do not.
+    for (let i = 0; i < 9; i += 1) {
+      race.fuel(plan);
+      act(() => vi.advanceTimersByTime(1000));
+    }
+    const stop = "Box by the end of lap 12. Add 20 liters.";
+    expect(speech.texts().at(-1)).toBe(stop);
+    race.fuel(plan);
+    act(() => vi.advanceTimersByTime(1000));
+    // It never finished: the warning cuts it off.
+    const lost = "I've lost your data. Go by your own dash.";
+    expect(speech.texts().at(-1)).toBe(lost);
+    const count = speech.said.length;
+    speech.finish();
+    for (let i = 0; i < 20; i += 1) {
+      race.fuel(plan);
+      act(() => vi.advanceTimersByTime(1000));
+    }
+    expect(speech.said).toHaveLength(count);
+
+    // Back again, and steady for two seconds, before it is called afresh.
+    race.snapshot({ lap: 11 });
+    race.fuel(plan);
+    expect(speech.said).toHaveLength(count);
+    act(() => vi.advanceTimersByTime(3000));
+    expect(speech.texts().at(-1)).toBe(stop);
+  });
+
   it.each([
     [{ canFinish: true }, "Fuel looks good to the end."],
     [

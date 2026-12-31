@@ -502,6 +502,80 @@ describe("CalloutPicker", () => {
     expect(picker.next(dry, 7000, "nothing")?.callout.kind).toBe("runs_dry");
   });
 
+  it("does not bring back a stop that the data-loss warning cut off", () => {
+    const { picker } = race();
+    const facts = { ...QUIET, fuel: stopIn(1) };
+    picker.see(facts, 0);
+    picker.see(facts, 2500);
+    expect(picker.next(facts, 2500, "nothing")?.callout.kind).toBe("stop");
+    const lost = { ...facts, live: false };
+    picker.see(lost, 4000);
+    expect(picker.next(lost, 4000, "ordinary")?.callout.kind).toBe("lost_data");
+    for (const atMs of [6000, 7000, 60_000]) {
+      picker.see(lost, atMs);
+      expect(picker.next(lost, atMs, "nothing")).toBeNull();
+    }
+    // It was cut off, so it is called once more when the data has been back
+    // for long enough to trust.
+    picker.see(facts, 61_000);
+    expect(picker.next(facts, 61_000, "nothing")).toBeNull();
+    picker.see(facts, 63_000);
+    expect(picker.next(facts, 63_000, "nothing")?.callout.kind).toBe("stop");
+    picker.see(facts, 70_000);
+    expect(picker.next(facts, 70_000, "nothing")).toBeNull();
+  });
+
+  it("says nothing but that while the data is gone, whatever came before", () => {
+    let seed = 7;
+    const random = () => {
+      seed = (seed * 48271) % 2147483647;
+      return seed / 2147483647;
+    };
+    const chance = (share: number) => random() < share;
+    const said = new Map<string, number>();
+    for (let run = 0; run < 200; run += 1) {
+      const { picker } = race(1);
+      let speaking: "nothing" | "ordinary" | "urgent" = "nothing";
+      let lap = 5;
+      let live = true;
+      for (let i = 0; i < 200; i += 1) {
+        live = chance(0.05) ? !live : live;
+        lap += chance(0.05) ? 1 : 0;
+        const facts: CalloutFacts = {
+          ...QUIET,
+          live,
+          lap,
+          lapDistPct: random(),
+          fuel: chance(0.1)
+            ? null
+            : {
+                ...stopIn(Math.floor(random() * 5), lap + 1),
+                canFinish: chance(0.1),
+                dryBeforeNextPit: chance(0.3),
+              },
+          behind: chance(0.3) ? gap(1) : null,
+          flags: chance(0.1) ? ["yellow"] : [],
+        };
+        picker.see(facts, i * 700);
+        const next = picker.next(facts, i * 700, speaking);
+        if (next !== null) {
+          const { kind } = next.callout;
+          expect(live || kind === "lost_data", `run ${run}, ${kind}`).toBe(
+            true,
+          );
+          said.set(kind, (said.get(kind) ?? 0) + 1);
+          speaking = next.urgent ? "urgent" : "ordinary";
+        } else if (chance(0.4)) {
+          speaking = "nothing";
+        }
+      }
+    }
+    // The runs did reach the calls that matter.
+    for (const kind of ["stop", "lost_data", "flag", "runs_dry", "report"]) {
+      expect(said.get(kind) ?? 0, kind).toBeGreaterThan(20);
+    }
+  });
+
   it("drops what was waiting when the data stops", () => {
     const { picker } = race();
     picker.see({ ...QUIET, behind: gap(1) }, 0);
