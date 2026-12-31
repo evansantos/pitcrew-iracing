@@ -145,13 +145,22 @@ function FuelBody({
     );
   }
 
-  const reserve = fuel.reserveLiters ?? 0;
+  const reserve = roundedFuel(fuel.reserveLiters ?? 0, units, "down");
+  const toAdd = fuelToAdd(fuel.litersToAdd, fuel.canFinish, units, format);
+  // An older server doesn't say whether the fuel reaches the flag at all.
+  const shortOfReserve = !fuel.canFinish && fuel.reachesFlag === true;
   return (
     <>
       {fuel.dryBeforeNextPit === true && (
         <p
-          role="alert"
-          className="rounded-lg border border-destructive px-4 py-2 text-sm font-semibold text-destructive"
+          // An old warning may be about fuel the car has taken since.
+          role={dimmed ? undefined : "alert"}
+          className={cn(
+            "rounded-lg border px-4 py-2 text-sm",
+            dimmed
+              ? "text-muted-foreground"
+              : "border-destructive font-semibold text-destructive",
+          )}
         >
           {t("dryBeforeNextPit")}
         </p>
@@ -162,25 +171,27 @@ function FuelBody({
           label={t("perLap")}
           value={fuelAmount(fuel.litersPerLap, units, format)}
         />
-        <FuelStat
-          label={t("toAdd")}
-          value={fuelToAdd(fuel.litersToAdd, fuel.canFinish, units, format)}
-        />
+        <FuelStat label={t("toAdd")} value={toAdd} />
         <FuelStat
           label={t("lapsUntilEmpty")}
           value={lapsOfFuel(fuel.lapsUntilEmpty, format)}
         />
         <FuelStat
           label={t("canFinish")}
-          value={fuel.canFinish ? t("yes") : t("no")}
+          value={t(fuel.canFinish ? "yes" : shortOfReserve ? "yesShort" : "no")}
         />
       </dl>
-      {reserve > 0 && (
-        <p className="text-sm text-muted-foreground">
-          {t(fuel.canFinish ? "reserveKept" : "reserveIncluded", {
-            amount: fuelAmount(reserve, units, format),
-          })}
-        </p>
+      {(shortOfReserve || reserve.value > 0) && (
+        <div className="flex flex-col gap-1 text-sm text-muted-foreground">
+          {shortOfReserve && (
+            <p className={cn(!dimmed && "font-medium text-foreground")}>
+              {t("shortOfReserve", { amount: toAdd })}
+            </p>
+          )}
+          {reserve.value > 0 && (
+            <p>{t("reserveTarget", { amount: quantity(reserve, format) })}</p>
+          )}
+        </div>
       )}
     </>
   );
@@ -192,7 +203,7 @@ function fuelAmount(liters: number, units: UnitSystem, format: Format): string {
   return quantity(roundedFuel(liters, units, "nearest"), format);
 }
 
-/** A car that needs a stop needs some fuel, so its amount never reads zero. */
+/** A car short of its plan needs some fuel, so its amount never reads zero. */
 function fuelToAdd(
   liters: number,
   canFinish: boolean,

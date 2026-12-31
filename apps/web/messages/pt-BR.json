@@ -241,6 +241,7 @@
     "lapsUntilEmpty": "Voltas de combustível",
     "canFinish": "Chega até o fim",
     "yes": "Sim",
+    "yesShort": "Sim, sem a reserva completa",
     "no": "Precisa parar",
     "insufficient": "Ainda não há voltas suficientes para um plano de combustível.",
     "none": "Ainda não há plano de combustível neste fluxo.",
@@ -251,8 +252,8 @@
     },
     "outOfDate": "Os números de combustível podem estar desatualizados.",
     "dryBeforeNextPit": "O tanque seca antes de o carro chegar aos boxes.",
-    "reserveIncluded": "O combustível a adicionar inclui {amount} de reserva.",
-    "reserveKept": "O plano mantém {amount} de reserva na bandeirada.",
+    "shortOfReserve": "O combustível chega à bandeirada, mas faltam {amount} para a reserva.",
+    "reserveTarget": "O plano busca terminar com {amount} no tanque.",
     "known": {
       "this_stint": "O consumo é deste stint.",
       "last_stint": "O consumo é do último stint."

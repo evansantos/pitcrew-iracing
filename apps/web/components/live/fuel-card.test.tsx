@@ -274,12 +274,13 @@ describe("FuelCard amounts", () => {
     expect(shownFor("Laps of fuel")).toBe(shown);
   });
 
-  it("says what reserve the plan includes", () => {
-    const store = setup();
-    feed(store, estimated({ reserveLiters: 1.5 }));
+  it("gives the reserve as a target, never rounded up", () => {
+    // The part to add is smaller than the reserve, so it can't include it.
+    feed(setup(), estimated({ litersToAdd: 0.6, reserveLiters: 1.25 }));
     expect(
-      card().getByText("Fuel to add includes 1.5 L of reserve."),
+      card().getByText("The plan aims to finish with 1.2 L in the tank."),
     ).toBeTruthy();
+    expect(card().queryByText(/includes|keeps/)).toBeNull();
     cleanup();
 
     feed(
@@ -288,8 +289,47 @@ describe("FuelCard amounts", () => {
     );
     // 1.5 L is 0.396 gal.
     expect(
-      screen.getByText("O plano mantém 0,4 gal de reserva na bandeirada."),
+      screen.getByText("O plano busca terminar com 0,39 gal no tanque."),
     ).toBeTruthy();
+    cleanup();
+
+    feed(setup(), estimated({ reserveLiters: 0.04 }));
+    expect(card().queryByText(/aims to finish/)).toBeNull();
+  });
+
+  it("says how far short of the reserve a car is that reaches the flag", () => {
+    const short = estimated({
+      litersToAdd: 0.55,
+      reserveLiters: 1.25,
+      reachesFlag: true,
+    });
+    feed(setup(), short);
+    expect(shownFor("Can finish")).toBe("Yes, short of the reserve");
+    expect(shownFor("Total fuel to add")).toBe("0.6 L");
+    expect(
+      card().getByText(
+        "The fuel reaches the flag but is 0.6 L short of the reserve.",
+      ),
+    ).toBeTruthy();
+    cleanup();
+
+    feed(setup("imperial", "pt-BR"), short);
+    // 0.55 L is 0.1453 gal.
+    expect(
+      screen.getByText(
+        "O combustível chega à bandeirada, mas faltam 0,15 gal para a reserva.",
+      ),
+    ).toBeTruthy();
+  });
+
+  it.each([
+    [{ canFinish: true, reachesFlag: true }, "Yes"],
+    [{ canFinish: false, reachesFlag: false }, "Needs a stop"],
+    [{ canFinish: false }, "Needs a stop"],
+  ])("doesn't call %j short of the reserve", (fuel, shown) => {
+    feed(setup(), estimated({ reserveLiters: 1.25, ...fuel }));
+    expect(shownFor("Can finish")).toBe(shown);
+    expect(card().queryByText(/short of the reserve/)).toBeNull();
   });
 
   it("warns only when the tank runs dry before the pits", () => {
@@ -599,6 +639,32 @@ describe("FuelCard when fuel messages stop", () => {
       expect(isDimmed()).toBe(true);
       expect(card().getByText("73 L")).toBeTruthy();
       expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+
+  it.each(["old", "ended"])(
+    "doesn't raise an alarm from a plan that is %s",
+    (how) => {
+      const store = setup();
+      const plan = sent(0);
+      feed(store, {
+        ...plan,
+        payload: {
+          ...plan.payload,
+          fuel: { ...plan.payload.fuel, dryBeforeNextPit: true },
+        },
+      } as StrategyMessage);
+      const warning = card().getByRole("alert");
+      expect(warning.className).toContain("text-destructive");
+      if (how === "old") {
+        pass(10 * SECOND);
+      } else {
+        act(() => store.dispatch({ type: "ended", reason: "session_ended" }));
+      }
+      expect(card().queryByRole("alert")).toBeNull();
+      expect(warning.textContent).toMatch(/runs dry/);
+      expect(warning.className).toContain("text-muted-foreground");
+      expect(warning.className).not.toContain("destructive");
     },
   );
 
