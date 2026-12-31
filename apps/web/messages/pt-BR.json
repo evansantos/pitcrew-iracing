@@ -152,6 +152,8 @@
     "inPit": "Box",
     "none": "—",
     "noLap": "--:--.---",
+    "pitCalls": "Chamadas de box",
+    "experimental": "Experimental",
     "undercut": "Undercut",
     "overcut": "Overcut",
     "viable": "Viável",
@@ -159,20 +161,26 @@
     "gain": "Ganho {gain}",
     "undercutPenalty": "Undercut: você para nesta volta. A penalidade da volta de saída é descontada do seu ganho.",
     "overcutPenalty": "Overcut: você permanece na pista. A penalidade da volta de saída é somada à volta de saída do carro à frente.",
+    "undercutNoPenalty": "Undercut: você para nesta volta. Nenhuma perda na volta de saída está incluída, então seu ganho real será menor.",
+    "overcutNoPenalty": "Overcut: você permanece na pista. Nenhuma perda na volta de saída está incluída para o carro à frente.",
     "maneuverReason": {
       "player_not_classified": "Você ainda não está classificado.",
       "no_car_ahead": "Não há carro à frente na classe.",
       "no_gap": "Ainda não há gap para o carro à frente.",
-      "no_degradation_model": "Ainda não há voltas suficientes para modelar o desgaste.",
-      "no_pace": "É preciso o ritmo recente dos dois carros.",
-      "stint_unknown": "O início do stint atual não foi visto."
+      "no_degradation_model": "Ainda não há voltas constantes suficientes para uma chamada confiável.",
+      "no_pace": "São necessárias mais voltas constantes dos dois carros.",
+      "stint_unknown": "O início do stint atual não foi visto.",
+      "not_racing": "As chamadas de box só funcionam durante uma corrida.",
+      "caution": "Sem chamada de box sob bandeira amarela.",
+      "in_pits": "Você ou o carro à frente está no pit lane.",
+      "too_few_laps_left": "Faltam poucas voltas para funcionar."
     },
     "lastUpdate": {
       "second": "Última atualização há {count, plural, one {# segundo} other {# segundos}}.",
       "minute": "Última atualização há {count, plural, one {# minuto} other {# minutos}}.",
       "hour": "Última atualização há {count, plural, one {# hora} other {# horas}}."
     },
-    "outOfDate": "As chamadas de box podem estar desatualizadas."
+    "outOfDate": "Os gaps e as chamadas de box podem estar desatualizados."
   },
   "trackMap": {
     "title": "Mapa da pista",
