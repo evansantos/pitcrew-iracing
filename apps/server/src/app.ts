@@ -46,6 +46,9 @@ export const noInputSchema = {
   querystring: emptyObject,
 };
 
+/** How often the recorder tries again what an outage left behind. */
+export const RECORDER_SWEEP_MS = 30_000;
+
 const BODYLESS_METHODS = new Set(["GET", "HEAD", "TRACE"]);
 
 declare module "fastify" {
@@ -276,6 +279,7 @@ export async function buildServer(
         objectStore,
         config.recordingRetentionDays,
         new Date(),
+        (recordingId) => recorder.isRecording(recordingId),
       ).catch((error: unknown) => {
         app.log.error({ err: error }, "recording retention failed");
       });
@@ -283,8 +287,14 @@ export async function buildServer(
     60 * 60 * 1000,
   );
   retention.unref();
+  // What an outage left behind, once no new frame would write it.
+  const recorderSweep = setInterval(() => {
+    void recorder.sweep();
+  }, RECORDER_SWEEP_MS);
+  recorderSweep.unref();
   app.addHook("onClose", async () => {
     clearInterval(retention);
+    clearInterval(recorderSweep);
     await recorder.flushAll();
   });
 

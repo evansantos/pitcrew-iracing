@@ -344,6 +344,7 @@ export async function registerApi(
                 limit: request.query.limit,
                 cursor: request.query.cursor ?? null,
               },
+              request.log,
             );
           } catch (error) {
             // A cursor this server never issued, or one from another query.

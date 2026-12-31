@@ -104,7 +104,7 @@ Checked against the merged EVA-25 code (`229f5fd`, [PR #25](https://github.com/e
 - Each chunk has an empty index object at `{ownerUserId}/sessions/{sessionId}/chunk-laps/{chunk}/{lap counts}` (EVA-74). Its key holds only lap numbers and frame counts. Reads use it to skip chunks outside the requested laps. It sits under the same owner prefix, so delete and retention remove it with the chunks.
 - Deleting a session lists and deletes only keys under that owner prefix. Retention (`RECORDING_RETENTION_DAYS`, default 30, not 90) does the same, and also closes an open recording whose `started_at` is older than the window before deleting its objects.
 - Served frames null a driver's `displayName` unless `consent` is true, and drop keys that look like a user name or member id. `carScreenName` stays: it is the car, not the driver. The racer's own name may remain. Raw gzip chunks are not a download route.
-- Frames that arrive before `session.info` sit in a pending buffer capped at 1 MiB. That buffer is not freed when the socket closes without `session.info`, and `socketRecording` is not dropped on close. That leak is [EVA-52](https://linear.app/evandros-madness/issue/EVA-52/s-09-free-recording-buffers-for-relays-that-never-send-sessioninfo), not part of this review.
+- Frames that arrive before `session.info` sit in a pending buffer capped at 1 MiB, which goes when the relay socket closes. Frames behind a message the database or store refused are capped at 32 MiB per socket, and a recording that storage does not accept at 64 MiB.
 
 ## Dependency audit and secrets
 
@@ -114,7 +114,6 @@ CI runs gitleaks 8.30.1 over the full git history (`gitleaks detect`), without r
 
 ## Follow-ups
 
-- Free a pending recording buffer when its relay socket closes without `session.info` ([EVA-52](https://linear.app/evandros-madness/issue/EVA-52/s-09-free-recording-buffers-for-relays-that-never-send-sessioninfo)). The cap is already 1 MiB.
 - Pepper share-code hashes, or lengthen the code, so a database copy is not an offline search of 2^30 values.
 - Set `trustProxy` only after EVA-7 names the proxy. Do not trust `X-Forwarded-For` before that.
 - Bump the moderate `esbuild`, `minimatch`, and `glob` advisories via Renovate.
