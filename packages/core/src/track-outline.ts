@@ -18,6 +18,14 @@ export const TRACK_OUTLINE_VERSION = 1;
 /** Points in an outline, evenly spaced by lap distance. */
 export const OUTLINE_POINTS = 400;
 
+/** iRacing rounds the length, so two readings of one layout can differ a bit. */
+const SAME_LENGTH = 0.01;
+
+/** Whether two lengths, in meters, can be of the same layout. */
+export function isSameTrackLength(a: number, b: number): boolean {
+  return Math.abs(a / b - 1) <= SAME_LENGTH;
+}
+
 /** East and north, in meters. */
 export type OutlinePoint = readonly [x: number, y: number];
 

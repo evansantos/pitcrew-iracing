@@ -1,15 +1,16 @@
 import { randomUUID } from "node:crypto";
 import {
   initialOutlineState,
+  isSameTrackLength,
   type OutlineState,
   stepOutline,
   TRACK_OUTLINE_VERSION,
 } from "@pitcrew/core";
 import {
   CURRENT_PROTOCOL_VERSION,
+  type RawSdkFrame,
   type SessionInfoPayload,
   type TrackOutlineMessage,
-  type TrackOutlinePayload,
   trackOutlinePointsSchema,
 } from "@pitcrew/protocol";
 import type { FastifyBaseLogger } from "fastify";
@@ -21,25 +22,43 @@ import {
   RELEASE_GRACE_MS,
   type StrategyEngineOptions,
   type StrategyTimers,
-  trackChanged,
 } from "./strategy.js";
 
-/** A saved outline of a track whose length has since changed is not used. */
-const SAME_LENGTH = 0.01;
+/**
+ * A relay silent for longer may be at another event when it speaks again. The
+ * sim takes longer than this to load one, and sends frames all the time while
+ * it runs, in the garage too.
+ */
+export const VISIT_GAP_MS = 10_000;
+
+type Track = Pick<
+  SessionInfoPayload["track"],
+  "id" | "configName" | "lengthMeters"
+>;
+type Points = [number, number][];
 
 interface SessionOutline {
   ownerUserId: string;
-  /** Null until session info arrives. */
-  track: { id: number; configName: string; lengthMeters: number } | null;
+  /** Null until session info arrives. `configName` is "" while unknown. */
+  track: Track | null;
+  /** Whether the last session info left the layout's name blank. */
+  nameIsBlank: boolean;
+  /**
+   * Whether every frame since the last session info is from one visit to one
+   * event. Only then can a blank name be the layout that was known before.
+   */
+  sameVisit: boolean;
+  last: { atMs: number; sessionNum: number; timeS: number } | null;
   /** The lap being driven. Null once the outline is known. */
   lap: OutlineState | null;
+  /** The outline that was sent. */
+  points: Points | null;
   streamId: string;
   seq: number;
   releaseTimer: unknown;
 }
 
-export interface OutlineEngineOptions
-  extends Omit<StrategyEngineOptions, "now"> {
+export interface OutlineEngineOptions extends StrategyEngineOptions {
   db: AppDatabase;
   log: FastifyBaseLogger;
   publish: (message: TrackOutlineMessage) => void;
@@ -50,17 +69,25 @@ export interface OutlineEngineOptions
  * driven before comes from the database. Any other is built from their first
  * clean lap, saved, and sent. LiveHub keeps the latest for late viewers.
  *
+ * iRacing leaves many layouts' names blank. A blank name says nothing about
+ * which layout it is, so an outline without one is not saved and not loaded.
+ * It is shown for that visit, and taken back when the visit may have ended. A
+ * name that comes later in the same visit is the name of the lap already
+ * driven.
+ *
  * A database that fails costs only the saving: the outline is still built and
  * sent. State outlives a relay reconnect like `StrategyEngine`'s.
  */
 export class OutlineEngine {
   private readonly sessions = new Map<string, SessionOutline>();
+  private readonly now: () => Date;
   private readonly releaseGraceMs: number;
   private readonly timers: StrategyTimers;
   private readonly isConnected: (sessionId: string) => boolean;
   private closed = false;
 
   constructor(private readonly options: OutlineEngineOptions) {
+    this.now = options.now ?? (() => new Date());
     this.releaseGraceMs = options.releaseGraceMs ?? RELEASE_GRACE_MS;
     this.timers = options.timers ?? nodeTimers;
     this.isConnected = options.isConnected ?? (() => false);
@@ -78,6 +105,7 @@ export class OutlineEngine {
       this.onTrack(message.sessionId, state, message.payload.track);
       return;
     }
+    this.followVisit(message.sessionId, state, message.payload);
     if (state.track === null || state.lap === null) {
       return;
     }
@@ -86,12 +114,15 @@ export class OutlineEngine {
       message.payload,
       state.track.lengthMeters,
     );
-    if (points === null) {
-      return;
+    if (points !== null) {
+      this.know(
+        message.sessionId,
+        state,
+        state.track,
+        points.map(([x, y]): [number, number] => [x, y]),
+      );
+      void this.save(state.ownerUserId, state.track, state.points);
     }
-    const outline = points.map(([x, y]): [number, number] => [x, y]);
-    this.publish(message.sessionId, state, state.track, outline);
-    void this.save(state.ownerUserId, state.track, outline);
   }
 
   /**
@@ -126,7 +157,11 @@ export class OutlineEngine {
       state = {
         ownerUserId,
         track: null,
+        nameIsBlank: true,
+        sameVisit: true,
+        last: null,
         lap: null,
+        points: null,
         streamId: `outline-${randomUUID()}`,
         seq: 0,
         releaseTimer: null,
@@ -143,45 +178,101 @@ export class OutlineEngine {
     }
   }
 
+  /**
+   * Notes when this frame may be from another event than the last one. While
+   * the layout's name is blank, nothing else would tell them apart.
+   */
+  private followVisit(
+    sessionId: string,
+    state: SessionOutline,
+    { SessionNum: sessionNum, SessionTime: timeS }: RawSdkFrame,
+  ): void {
+    const { last } = state;
+    const atMs = this.now().getTime();
+    state.last = { atMs, sessionNum, timeS };
+    // Practice, qualifying and the race count up. Each has its own clock.
+    if (
+      last === null ||
+      (atMs - last.atMs <= VISIT_GAP_MS &&
+        (sessionNum > last.sessionNum ||
+          (sessionNum === last.sessionNum && timeS >= last.timeS)))
+    ) {
+      return;
+    }
+    state.sameVisit = false;
+    if (state.track !== null && state.nameIsBlank) {
+      this.startOver(sessionId, state, { ...state.track, configName: "" });
+    }
+  }
+
   private onTrack(
     sessionId: string,
     state: SessionOutline,
-    { id, configName, lengthMeters }: SessionInfoPayload["track"],
+    info: SessionInfoPayload["track"],
   ): void {
-    const { track } = state;
+    const { track, sameVisit } = state;
+    const { id, lengthMeters } = info;
+    const configName = info.configName.trim();
     const next = { id, configName, lengthMeters };
-    const changed = trackChanged(track, next);
-    if (track !== null && !changed) {
-      // The same track. A layout name that was blank may be known now.
-      if (configName.trim() === "" || track.configName === configName) {
-        return;
-      }
+    state.nameIsBlank = configName === "";
+    state.sameVisit = true;
+    const sameTrack =
+      track !== null &&
+      track.id === id &&
+      isSameTrackLength(track.lengthMeters, lengthMeters) &&
+      (configName === "" || track.configName === ""
+        ? sameVisit
+        : track.configName === configName);
+    if (!sameTrack) {
+      this.startOver(sessionId, state, next);
+      return;
     }
+    if (configName === "" || track.configName === configName) {
+      return;
+    }
+    // The name of the layout this visit has been on all along.
     state.track = next;
-    if (track === null || changed) {
-      state.lap = initialOutlineState();
-    }
-    if (state.lap !== null) {
+    if (state.points === null) {
       void this.load(sessionId, state, next);
+    } else {
+      this.know(sessionId, state, next, state.points);
+      void this.save(state.ownerUserId, next, state.points);
     }
+  }
+
+  /** Waits for a new outline, of a track this session was not on before. */
+  private startOver(
+    sessionId: string,
+    state: SessionOutline,
+    track: Track,
+  ): void {
+    state.track = track;
+    state.lap = initialOutlineState();
+    state.points = null;
+    // Viewers may hold an older outline, even one from before this state.
+    this.publish(sessionId, state, track, null);
+    void this.load(sessionId, state, track);
   }
 
   private async load(
     sessionId: string,
     state: SessionOutline,
-    track: NonNullable<SessionOutline["track"]>,
+    track: Track,
   ): Promise<void> {
-    let points: [number, number][];
+    if (track.configName === "") {
+      return;
+    }
+    let points: Points;
     try {
       const saved = await findTrackOutline(this.options.db, {
         ownerUserId: state.ownerUserId,
         trackId: track.id,
-        configName: track.configName.trim(),
+        configName: track.configName,
       });
       if (
         saved === null ||
         saved.version !== TRACK_OUTLINE_VERSION ||
-        Math.abs(saved.lengthMeters / track.lengthMeters - 1) > SAME_LENGTH
+        !isSameTrackLength(saved.lengthMeters, track.lengthMeters)
       ) {
         return;
       }
@@ -197,22 +288,25 @@ export class OutlineEngine {
     // finished, or the session may be gone.
     if (
       state.track === track &&
-      state.lap !== null &&
+      state.points === null &&
       this.sessions.get(sessionId) === state
     ) {
-      this.publish(sessionId, state, track, points);
+      this.know(sessionId, state, track, points);
     }
   }
 
   private async save(
     ownerUserId: string,
-    track: NonNullable<SessionOutline["track"]>,
-    points: [number, number][],
+    track: Track,
+    points: Points | null,
   ): Promise<void> {
+    if (track.configName === "" || points === null) {
+      return;
+    }
     try {
       await saveTrackOutline(
         this.options.db,
-        { ownerUserId, trackId: track.id, configName: track.configName.trim() },
+        { ownerUserId, trackId: track.id, configName: track.configName },
         {
           lengthMeters: track.lengthMeters,
           version: TRACK_OUTLINE_VERSION,
@@ -227,13 +321,23 @@ export class OutlineEngine {
     }
   }
 
+  private know(
+    sessionId: string,
+    state: SessionOutline,
+    track: Track,
+    points: Points,
+  ): void {
+    state.lap = null;
+    state.points = points;
+    this.publish(sessionId, state, track, points);
+  }
+
   private publish(
     sessionId: string,
     state: SessionOutline,
-    track: NonNullable<SessionOutline["track"]>,
-    points: TrackOutlinePayload["points"],
+    track: Track,
+    points: Points | null,
   ): void {
-    state.lap = null;
     if (this.closed) {
       return;
     }
@@ -243,8 +347,13 @@ export class OutlineEngine {
       streamId: state.streamId,
       sessionId,
       seq: state.seq,
-      sentAt: new Date().toISOString(),
-      payload: { trackId: track.id, configName: track.configName, points },
+      sentAt: this.now().toISOString(),
+      payload: {
+        trackId: track.id,
+        configName: track.configName,
+        lengthMeters: track.lengthMeters,
+        points,
+      },
     });
     state.seq += 1;
   }

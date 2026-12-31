@@ -108,7 +108,7 @@ Checked against the merged EVA-25 code (`229f5fd`, [PR #25](https://github.com/e
 
 ## Track outlines
 
-`track_outlines` holds the shape of a track, rebuilt from a lap its owner drove: points in meters from start/finish, with no time, speed or driver. It is read only by owner, and goes with the account. Viewers of a live session, share-link spectators included, receive the outline of the track being driven.
+`track_outlines` holds the shape of a track, rebuilt from a lap its owner drove: points in meters from start/finish, with no time, speed or driver. A layout without a name is never saved, so one cannot be shown for another. It is read only by owner, and goes with the account. Viewers of a live session, share-link spectators included, receive the outline of the track being driven.
 
 ## Dependency audit and secrets
 

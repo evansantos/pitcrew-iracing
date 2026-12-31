@@ -44,7 +44,11 @@ const canonical = JSON.parse(
 interface Received {
   type: string;
   sessionId: string;
-  payload: { session?: { type?: string }; sessionTimeSeconds?: number };
+  payload: {
+    session?: { type?: string };
+    sessionTimeSeconds?: number;
+    points?: unknown;
+  };
 }
 
 /** injectWS has no socket address, which the rate limiter keys on. */
@@ -311,7 +315,10 @@ describe("live view, share links and deletion follow the recording", () => {
     const relaySession = await test.relaySession();
     const relay = await test.relay(relaySession);
     const outlines = (received: Received[]) =>
-      received.filter((message) => message.type === "track.outline");
+      received.filter(
+        (message) =>
+          message.type === "track.outline" && message.payload.points !== null,
+      );
     const viewer = await test.watch(
       `/api/sessions/${relaySession}/live-ticket`,
     );

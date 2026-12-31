@@ -13,13 +13,17 @@ export const trackOutlinePointsSchema = z
 /**
  * Server to dashboard. The shape of the track, rebuilt from a clean lap this
  * driver drove. Sent once it is known, and again to a viewer who connects.
+ * Null points take back the last outline: the car may be on another layout.
  */
 export const trackOutlinePayloadSchema = z.strictObject({
   trackId: z.number().int().describe("track.id in session.info."),
   configName: z
     .string()
-    .describe("track.configName in session.info. Empty when it was blank."),
-  points: trackOutlinePointsSchema,
+    .describe(
+      "track.configName in session.info. Empty while iRacing gives none, and then the outline is good for this visit only.",
+    ),
+  lengthMeters: z.number().positive().describe("track.lengthMeters."),
+  points: trackOutlinePointsSchema.nullable(),
 });
 
 export const trackOutlineMessageSchema = withEnvelope(

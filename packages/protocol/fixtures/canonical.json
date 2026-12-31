@@ -210,6 +210,7 @@
     "payload": {
       "trackId": 100,
       "configName": "Grand Prix",
+      "lengthMeters": 5000,
       "points": [
         [0.0, 0.0],
         [60.0, 0.0],

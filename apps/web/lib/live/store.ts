@@ -46,7 +46,10 @@ export interface LiveState {
   /** The owner's session. Null for a share link, which can move to the next event. */
   pinnedSessionId: string | null;
   sessionInfo: SessionInfoPayload | null;
-  /** The shape of the track, once the server knows it. May be the last track's. */
+  /**
+   * The shape of the track, with null points while the server doesn't know
+   * it. May be the last track's.
+   */
   trackOutline: TrackOutlinePayload | null;
   /**
    * The session that info, snapshot, strategy and events came from. It

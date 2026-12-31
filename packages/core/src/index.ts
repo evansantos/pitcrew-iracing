@@ -192,6 +192,7 @@ export type {
 } from "./track-outline.js";
 export {
   initialOutlineState,
+  isSameTrackLength,
   OUTLINE_POINTS,
   pointOnOutline,
   stepOutline,

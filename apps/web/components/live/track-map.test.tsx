@@ -168,6 +168,23 @@ describe("TrackMap", () => {
     expect(map.textContent).toMatch(/not the real circuit/i);
   });
 
+  it("goes back to the circle when the server takes the outline back", () => {
+    spyCanvas();
+    const store = setup();
+    feed(store, live("session.info", 0));
+    feed(store, live("domain.snapshot", 1));
+    const outline = live("track.outline", 2);
+    feed(store, outline);
+    const map = screen.getByRole("region", { name: "Track map" });
+    expect(map.textContent).toContain("Drawn from a lap this driver drove.");
+    feed(store, {
+      ...outline,
+      seq: 3,
+      payload: { ...outline.payload, points: null },
+    });
+    expect(map.textContent).toMatch(/not the real circuit/i);
+  });
+
   it("counts the cars in the reader's language", () => {
     spyCanvas();
     const store = setup("pt-BR");

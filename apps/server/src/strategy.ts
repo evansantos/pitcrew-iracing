@@ -127,7 +127,7 @@ interface TrackKey {
  * Another track, or another layout of it. A blank layout name does not say
  * which layout it is, so it differs from none.
  */
-export function trackChanged(before: TrackKey | null, now: TrackKey): boolean {
+function trackChanged(before: TrackKey | null, now: TrackKey): boolean {
   return (
     before !== null &&
     (before.id !== now.id ||

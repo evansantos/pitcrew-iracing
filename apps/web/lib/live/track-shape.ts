@@ -1,4 +1,8 @@
-import { type OutlinePoint, pointOnOutline } from "@pitcrew/core";
+import {
+  isSameTrackLength,
+  type OutlinePoint,
+  pointOnOutline,
+} from "@pitcrew/core";
 import type {
   SessionInfoPayload,
   TrackOutlinePayload,
@@ -22,7 +26,7 @@ export function circleShape(size: number, radius: number): TrackShape {
 
 /** Fits an outline in meters into a square, centered, with north up. */
 export function outlineShape(
-  outline: TrackOutlinePayload["points"],
+  outline: NonNullable<TrackOutlinePayload["points"]>,
   size: number,
   margin: number,
 ): TrackShape {
@@ -41,18 +45,20 @@ export function outlineShape(
 }
 
 /**
- * Whether an outline is of the track on screen. The server can keep the last
- * track's outline for a moment. A blank layout name does not rule one out.
+ * Whether an outline is of the track on screen. The server keeps the last
+ * one, so it can be another track's. A layout whose name is known must match
+ * by name. While session info leaves the name blank, the server decides: it
+ * takes the outline back when the car may be on another layout.
  */
 export function isOutlineOf(
-  outline: TrackOutlinePayload,
+  outline: Omit<TrackOutlinePayload, "points">,
   track: SessionInfoPayload["track"],
 ): boolean {
-  const drawn = outline.configName.trim();
-  const now = track.configName.trim();
+  const name = track.configName.trim();
   return (
     outline.trackId === track.id &&
-    (drawn === "" || now === "" || drawn === now)
+    isSameTrackLength(outline.lengthMeters, track.lengthMeters) &&
+    (name === "" || outline.configName === name)
   );
 }
 

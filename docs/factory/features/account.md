@@ -18,7 +18,7 @@ Sessions, live, glance, replay, relay pairing and sharing. All need a Clerk sign
 
 ## Gotchas
 
-- The track map starts as a circle. The real outline comes after the driver's first clean lap of a track and layout, and at once on later visits. It needs a relay that sends `YawNorth`, `VelocityX` and `VelocityY`. Which way `YawNorth` turns is not yet checked against a real lap: if it is the other way, the map is mirrored (EVA-63).
+- The track map starts as a circle. The real outline comes after the driver's first clean lap of a track and layout, and at once on later visits. iRacing gives some layouts no name. Their outline is not saved, so each visit starts with the circle. It needs a relay that sends `YawNorth`, `VelocityX` and `VelocityY`. Which way `YawNorth` turns is not yet checked against a real lap: if it is the other way, the map is mirrored (EVA-63).
 - iRacing gives no other car's place across the track, so every car sits on the line the driver drove. A car in the pits shows on the track beside them.
 - `relay-pair-once` calls the server the way the relay does, so it has no screenshot.
 - Without Clerk keys the pages render with a sign-in message. With keys, a signed-out visitor is redirected to `/<locale>/sign-in` instead, and these two proofs need to follow.

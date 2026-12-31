@@ -27,6 +27,10 @@ const canonical = JSON.parse(
   ),
 ) as { relayRawFrame: RelayRawFrameMessage; sessionInfo: SessionInfoMessage };
 
+type Outline = TrackOutlineMessage & {
+  payload: { points: [number, number][] };
+};
+
 const SPA = { name: "Spa", id: 163, configName: "Grand Prix" };
 /** A circle this long, driven at 50 m/s, takes 40 s. */
 const LENGTH = 2000;
@@ -88,15 +92,23 @@ describe("OutlineEngine", () => {
   }
 
   function engine(options: Partial<OutlineEngineOptions> = {}) {
-    const sent: TrackOutlineMessage[] = [];
+    /** Outlines sent, and every message, withdrawals included. */
+    const sent: Outline[] = [];
+    const all: TrackOutlineMessage[] = [];
     return {
       sent,
+      all,
       engine: new OutlineEngine({
         db,
         log: silent,
         publish: (message) => {
           expect(parseWireMessage(message).ok).toBe(true);
-          sent.push(message);
+          expect(message.seq).toBe(all.length);
+          all.push(message);
+          const { points } = message.payload;
+          if (points !== null) {
+            sent.push({ ...message, payload: { ...message.payload, points } });
+          }
         },
         ...options,
       }),
@@ -135,7 +147,7 @@ describe("OutlineEngine", () => {
       test.engine.accept(me, frame);
     }
     expect(test.sent).toHaveLength(1);
-    const { payload, sessionId } = test.sent[0] as TrackOutlineMessage;
+    const { payload, sessionId } = test.sent[0] as Outline;
     expect(sessionId).toBe(canonical.sessionInfo.sessionId);
     expect(payload).toMatchObject({ trackId: 163, configName: "Grand Prix" });
     expect(payload.points).toHaveLength(OUTLINE_POINTS);
@@ -222,7 +234,6 @@ describe("OutlineEngine", () => {
     driveLap(test.engine, me);
     expect(test.sent).toHaveLength(2);
     expect(test.sent[1]).toMatchObject({
-      seq: 1,
       payload: { trackId: 200, configName: "" },
     });
   });
@@ -253,6 +264,178 @@ describe("OutlineEngine", () => {
       test.engine.accept(me, frame);
     }
     expect(test.sent).toEqual([]);
+  });
+
+  /** What a viewer has: the last outline, unless it was taken back. */
+  function shown(all: TrackOutlineMessage[]) {
+    const last = all.at(-1)?.payload;
+    return last === undefined || last.points === null ? null : last;
+  }
+
+  const LOOKUP_MS = 60;
+  const wait = (ms: number) =>
+    new Promise<void>((resolve) => {
+      setTimeout(resolve, ms);
+    });
+
+  describe("a layout whose name is blank", () => {
+    const NATIONAL = { configName: "National", lengthMeters: LENGTH * 1.005 };
+
+    /** An engine whose clock runs with the sim, and can be moved on. */
+    function visit(options: Partial<OutlineEngineOptions> = {}) {
+      let atMs = Date.UTC(2026, 5, 1);
+      const test = engine({ now: () => new Date(atMs), ...options });
+      return {
+        ...test,
+        away(ms: number) {
+          atMs += ms;
+        },
+        /** One clean lap. Returns the sim's time after it. */
+        drive(me: string, startS = 0, sessionNum = 0): number {
+          let timeS = startS;
+          for (const frame of lap(startS)) {
+            atMs += 50;
+            timeS = frame.payload.SessionTime;
+            test.engine.accept(me, {
+              ...frame,
+              payload: { ...frame.payload, SessionNum: sessionNum },
+            });
+          }
+          return timeS;
+        },
+      };
+    }
+
+    it("is not looked up, and its named layout is", async () => {
+      const me = await owner();
+      const points = Array.from({ length: 100 }, (_, i): [number, number] => [
+        i,
+        0,
+      ]);
+      const row = { version: TRACK_OUTLINE_VERSION, points };
+      await saveTrackOutline(db, key(me, ""), { ...row, lengthMeters: LENGTH });
+      await saveTrackOutline(db, key(me, "National"), {
+        ...row,
+        lengthMeters: NATIONAL.lengthMeters,
+      });
+      const test = visit();
+      test.engine.accept(me, info({ ...NATIONAL, configName: "" }));
+      await wait(LOOKUP_MS);
+      expect(shown(test.all)).toBeNull();
+      test.engine.accept(me, info(NATIONAL));
+      await waitFor(() => shown(test.all));
+      expect(shown(test.all)?.configName).toBe("National");
+    });
+
+    it("shows its outline for the visit, without saving it", async () => {
+      const me = await owner();
+      const test = visit();
+      test.engine.accept(me, info({ configName: "" }));
+      const timeS = test.drive(me);
+      expect(shown(test.all)?.configName).toBe("");
+      // The race follows practice, on its own clock, and is the same visit.
+      test.engine.accept(me, info({ configName: "" }));
+      test.drive(me, 5, 1);
+      test.drive(me, timeS + 100, 1);
+      expect(shown(test.all)?.configName).toBe("");
+      expect(test.sent).toHaveLength(1);
+      await wait(LOOKUP_MS);
+      expect(await findTrackOutline(db, key(me, ""))).toBeNull();
+    });
+
+    it("keeps and saves its outline under a name that comes in the same visit", async () => {
+      const me = await owner();
+      const test = visit();
+      test.engine.accept(me, info({ configName: "" }));
+      test.drive(me);
+      test.engine.accept(me, info());
+      expect(shown(test.all)?.configName).toBe("Grand Prix");
+      expect(test.sent[1]?.payload.points).toEqual(
+        test.sent[0]?.payload.points,
+      );
+      const saved = await waitFor(() => findTrackOutline(db, key(me)));
+      expect(saved.points).toEqual(test.sent[0]?.payload.points);
+    });
+
+    it.each<[string, number, number]>([
+      ["the relay was silent", 11_000, 500],
+      ["the sim's clock started again", 0, 0],
+    ])(
+      "takes its outline back on another visit, seen because %s",
+      async (_why, awayMs, startS) => {
+        const me = await owner();
+        const test = visit();
+        test.engine.accept(me, info({ configName: "" }));
+        test.drive(me);
+        const first = shown(test.all)?.points;
+        expect(first).toBeTruthy();
+
+        test.away(awayMs);
+        test.engine.accept(me, info({ ...NATIONAL, configName: "" }));
+        test.engine.accept(me, {
+          ...canonical.relayRawFrame,
+          payload: {
+            ...canonical.relayRawFrame.payload,
+            SessionNum: 0,
+            SessionTime: startS,
+          },
+        });
+        expect(shown(test.all)).toBeNull();
+        test.engine.accept(me, info(NATIONAL));
+        expect(shown(test.all)).toBeNull();
+        // The first visit's lap was saved for neither.
+        await wait(LOOKUP_MS);
+        expect(await findTrackOutline(db, key(me, "National"))).toBeNull();
+        test.drive(me, 1000);
+        expect(shown(test.all)?.configName).toBe("National");
+      },
+    );
+
+    it("is the known layout for a moment, but not on another visit", async () => {
+      const me = await owner();
+      const test = visit();
+      test.engine.accept(me, info());
+      const timeS = test.drive(me);
+      test.engine.accept(me, info({ configName: "" }));
+      test.drive(me, timeS + 1);
+      expect(shown(test.all)?.configName).toBe("Grand Prix");
+
+      test.engine.accept(me, info());
+      test.away(11_000);
+      test.drive(me, timeS + 100);
+      expect(shown(test.all)?.configName).toBe("Grand Prix");
+      // Named again after the gap, a blank can again be a moment's.
+      test.engine.accept(me, info());
+      test.engine.accept(me, info({ configName: "" }));
+      expect(shown(test.all)?.configName).toBe("Grand Prix");
+
+      test.engine.accept(me, info());
+      test.away(11_000);
+      test.drive(me, timeS + 200);
+      test.engine.accept(me, info({ configName: "" }));
+      expect(shown(test.all)).toBeNull();
+    });
+
+    it("takes back what a viewer still has from before a server lost track", async () => {
+      const test = visit();
+      test.engine.accept(await owner(), info({ configName: "" }));
+      expect(test.all).toHaveLength(1);
+      expect(shown(test.all)).toBeNull();
+    });
+  });
+
+  it("starts over when the same layout comes with another length", async () => {
+    const me = await owner();
+    const test = engine();
+    test.engine.accept(me, info());
+    driveLap(test.engine, me);
+    // Rounding makes no difference.
+    test.engine.accept(me, info({ lengthMeters: LENGTH * 1.002 }));
+    expect(shown(test.all)).toBeTruthy();
+    test.engine.accept(me, info({ lengthMeters: LENGTH * 1.03 }));
+    expect(shown(test.all)).toBeNull();
+    driveLap(test.engine, me);
+    expect(shown(test.all)?.lengthMeters).toBe(LENGTH * 1.03);
   });
 
   it("still draws the map when the database fails", async () => {

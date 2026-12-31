@@ -8,7 +8,7 @@ import {
 } from "./track-shape";
 
 /** 1000 m east to west, 500 m north to south, from the south-west corner. */
-const box: TrackOutlinePayload["points"] = [
+const box: NonNullable<TrackOutlinePayload["points"]> = [
   [0, 0],
   [1000, 0],
   [1000, 500],
@@ -27,15 +27,28 @@ describe("outlineShape", () => {
 });
 
 describe("isOutlineOf", () => {
-  const outline = { trackId: 7, configName: "Grand Prix", points: box };
-  const track = { name: "T", id: 7, configName: "Grand Prix", lengthMeters: 1 };
+  const track = {
+    name: "T",
+    id: 7,
+    configName: "Grand Prix",
+    lengthMeters: 5000,
+  };
+  const drawn = { trackId: 7, configName: "Grand Prix", lengthMeters: 5000 };
   it.each([
-    [{}, true],
-    [{ id: 8 }, false],
-    [{ configName: "National" }, false],
-    [{ configName: "" }, true],
-  ])("with the track on screen changed by %j is %s", (change, expected) => {
-    expect(isOutlineOf(outline, { ...track, ...change })).toBe(expected);
+    [{}, {}, true],
+    [{}, { id: 8 }, false],
+    [{}, { configName: "National" }, false],
+    [{}, { configName: " Grand Prix " }, true],
+    [{}, { lengthMeters: 5100 }, false],
+    // iRacing leaves the name out for a moment, or always.
+    [{}, { configName: "" }, true],
+    [{ configName: "" }, { configName: "" }, true],
+    // An outline without a name is never taken for a named layout.
+    [{ configName: "" }, {}, false],
+  ])("outline %j, track on screen %j: %s", (outline, change, expected) => {
+    expect(isOutlineOf({ ...drawn, ...outline }, { ...track, ...change })).toBe(
+      expected,
+    );
   });
 });
 
