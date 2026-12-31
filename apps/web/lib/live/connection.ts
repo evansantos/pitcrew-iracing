@@ -252,6 +252,10 @@ export function startLiveConnection(
         const count = (unreadable.get(type) ?? 0) + 1;
         unreadable.set(type, count);
         tooNew = count >= UNREADABLE_LIMIT;
+        if (type === "session.info") {
+          // It may be the only one for a long time, so say so at once.
+          options.dispatch({ type: "session_info_unreadable" });
+        }
       }
       if (tooNew) {
         // The server speaks a newer protocol than this page was built for.
