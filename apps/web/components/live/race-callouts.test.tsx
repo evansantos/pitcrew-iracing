@@ -522,6 +522,62 @@ describe("RaceCallouts", () => {
       ]);
     });
 
+    /** Time goes by with fresh messages, and the browser says nothing. */
+    const wait = (
+      race: ReturnType<typeof setup>,
+      seconds: number,
+      car: Partial<Snapshot>,
+      plan: object,
+    ) => {
+      for (let i = 0; i < seconds; i += 1) {
+        race.snapshot(car);
+        race.fuel(plan);
+        act(() => vi.advanceTimersByTime(1000));
+      }
+    };
+    const tight = { nextStop, dryBeforeNextPit: true, mayReachPits: true };
+
+    it("warns about the fuel when the browser never said it spoke the stop", () => {
+      const { speech, race, count } = boxing();
+      wait(race, 8, { lap: 11, lapDistPct: 0.9 }, tight);
+      expect(speech.said).toHaveLength(count);
+      wait(race, 8, { lap: 11, lapDistPct: 0.9 }, tight);
+      expect(speech.texts().slice(count)).toEqual([
+        "The tank may not last to the pits. Save fuel.",
+      ]);
+      // It may well have been heard, so nothing is said to be wrong.
+      expect(screen.queryByRole("alert")).toBeNull();
+    });
+
+    it("tries a stop that got stuck once more, and no more", () => {
+      const { speech, race, count } = boxing();
+      wait(race, 60, { lap: 11, lapDistPct: 0.8 }, { nextStop });
+      expect(speech.texts().slice(count)).toEqual([box]);
+    });
+
+    it.each(["canceled", "interrupted"])(
+      "tries a stop again that something else %s",
+      (error) => {
+        const { speech, race, count } = boxing();
+        speech.fail(error);
+        expect(speech.texts().slice(count)).toEqual([box]);
+        speech.fail(error);
+        wait(race, 4, { lap: 11, lapDistPct: 0.9 }, tight);
+        expect(speech.texts().slice(count)).toEqual([
+          box,
+          "The tank may not last to the pits. Save fuel.",
+        ]);
+      },
+    );
+
+    it("does not try again what was turned off", () => {
+      const { speech, race, count } = boxing();
+      press("Turn off race calls");
+      wait(race, 20, { lap: 11, lapDistPct: 0.8 }, { nextStop });
+      expect(speech.said).toHaveLength(count);
+      expect(screen.queryByRole("alert")).toBeNull();
+    });
+
     it("does not call a red flag that is gone", () => {
       const speech = fakeSpeech();
       const race = setup();

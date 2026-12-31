@@ -452,15 +452,15 @@ describe("CalloutPicker", () => {
     expect(picker.next(flagged, 1000, "nothing")).toEqual(red);
     const over = { ...flagged, lap: 20 };
     picker.see(over, 2000);
-    expect(picker.failed()).toBe(true);
+    expect(picker.unheard()).toBe(true);
     expect(picker.next(over, 2000, "nothing")).toEqual(red);
-    expect(picker.failed()).toBe(false);
+    expect(picker.unheard()).toBe(false);
     expect(picker.next(over, 2000, "nothing")?.callout).toEqual({
       kind: "flag",
       flag: "checkered",
     });
     // An ordinary call is not worth another try.
-    expect(picker.failed()).toBe(false);
+    expect(picker.unheard()).toBe(false);
     expect(picker.next(over, 2000, "nothing")).toBeNull();
   });
 

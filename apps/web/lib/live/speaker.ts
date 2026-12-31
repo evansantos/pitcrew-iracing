@@ -23,8 +23,11 @@ export class Speaker {
     private readonly onIdle: () => void,
     /** Something is wrong, or, with null, a call was heard after all. */
     private readonly onProblem: (problem: SpeechProblem | null) => void,
-    /** The browser failed to speak the call. True if it will be tried again. */
-    private readonly onFailed: () => boolean,
+    /**
+     * The call ended without the browser saying that it was spoken. True if it
+     * will be tried again.
+     */
+    private readonly onUnheard: () => boolean,
   ) {}
 
   get state(): "nothing" | "ordinary" | "urgent" {
@@ -68,7 +71,9 @@ export class Speaker {
         this.onProblem("refused");
         return;
       }
-      if (error !== "interrupted" && error !== "canceled" && !this.onFailed()) {
+      // A call that this class cut off is not the current one any more, so
+      // even "interrupted" and "canceled" mean that something went wrong.
+      if (!this.onUnheard()) {
         this.onProblem("failed");
       }
       this.onIdle();
@@ -78,6 +83,9 @@ export class Speaker {
     this.stuck = setTimeout(() => {
       if (end()) {
         speech.cancel();
+        // It may have been heard, so it is no problem to show. But nothing
+        // says so, and an urgent call must not count as heard on a guess.
+        this.onUnheard();
         this.onIdle();
       }
     }, STUCK_MS);

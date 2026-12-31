@@ -248,7 +248,7 @@ const NEUTRAL: readonly SessionFlag[] = ["yellow", "caution", "red"];
 const RANK = { flag: 0, stop: 1, gap: 2, report: 3 } as const;
 
 interface Waiting {
-  /** Already failed once. */
+  /** Already tried once. */
   isRetry?: boolean;
   /** One of a kind waits at a time. The newer one takes its place. */
   key: string;
@@ -368,14 +368,14 @@ export class CalloutPicker {
   }
 
   /**
-   * The browser could not speak the last call. An urgent one waits once more,
+   * Nothing says that the last call was heard. An urgent one waits once more,
    * and like any other it is read afresh, or dropped if it no longer holds.
    */
-  failed(): boolean {
+  unheard(): boolean {
     const call = this.spoken;
     this.spoken = null;
     if (call?.key === "stop") {
-      // Nobody heard it, so it must not hold back the warning to save fuel.
+      // Perhaps nobody heard it, so it must not hold back the warning to save fuel.
       this.boxToldLap = null;
     }
     if (call === null || !call.urgent || call.isRetry) {
