@@ -123,8 +123,13 @@ interface Viewer {
   userId: string;
   /** The room the viewer is in: the session id the relay streams under. */
   sessionId: string;
-  /** The session the viewer opened. Their messages carry this id. */
+  /** The session the viewer opened. Their messages carry this id throughout. */
   viewedSessionId: string;
+  /**
+   * The session the viewer follows now. It starts as the one they opened, and
+   * moves with their share link, or with the relay for the owner's own page.
+   */
+  followedSessionId: string;
   /** The share link a spectator joined through, or null for the owner. */
   shareLinkId: string | null;
   seq: number;
@@ -235,9 +240,32 @@ export class LiveHub {
     // Deleted first, so the newest mapping is always the last entry.
     this.recordings.delete(relaySessionId);
     this.recordings.set(relaySessionId, { recordingId, key });
-    this.stateFor(relaySessionId, this.now());
+    const state = this.stateFor(relaySessionId, this.now());
+    // The owner's page stays with the relay it shows, so it is still with the
+    // race when another relay takes that over. Spectators move only with
+    // their link, in `followShareLinks`.
+    const left = [relaySessionId, previous?.recordingId];
+    for (const viewer of state.viewers) {
+      if (
+        viewer.shareLinkId === null &&
+        left.includes(viewer.followedSessionId) &&
+        !this.recordedByOther(viewer.followedSessionId, relaySessionId)
+      ) {
+        viewer.followedSessionId = recordingId;
+      }
+    }
     this.reroute();
     return previous;
+  }
+
+  /** Moves the spectators of share links that now point at another session. */
+  followShareLinks(shareLinkIds: readonly string[], sessionId: string): void {
+    for (const id of shareLinkIds) {
+      for (const viewer of this.links.get(id)?.viewers ?? []) {
+        viewer.followedSessionId = sessionId;
+      }
+    }
+    this.reroute();
   }
 
   /**
@@ -301,7 +329,7 @@ export class LiveHub {
     const changed = new Set<string>();
     for (const [room, state] of [...this.sessions]) {
       for (const viewer of [...state.viewers]) {
-        const next = this.roomFor(viewer.viewedSessionId);
+        const next = this.roomFor(viewer.followedSessionId);
         if (next === room) {
           continue;
         }
@@ -412,6 +440,7 @@ export class LiveHub {
       userId: grant.userId,
       sessionId: room,
       viewedSessionId: grant.sessionId,
+      followedSessionId: grant.sessionId,
       shareLinkId: share?.id ?? null,
       seq: 0,
       delivered: new Map(),
@@ -453,7 +482,10 @@ export class LiveHub {
   endSession(sessionId: string): void {
     for (const state of [...this.sessions.values()]) {
       for (const viewer of [...state.viewers]) {
-        if (viewer.viewedSessionId === sessionId) {
+        if (
+          viewer.viewedSessionId === sessionId ||
+          viewer.followedSessionId === sessionId
+        ) {
           this.drop(viewer);
           viewer.socket.close(LIVE_CLOSE.sessionEnded, "session_ended");
         }

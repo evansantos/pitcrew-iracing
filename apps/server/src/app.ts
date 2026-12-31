@@ -24,7 +24,6 @@ import {
 } from "./auth.js";
 import { ConfigError, type ServerConfig } from "./config.js";
 import { type AppDatabase, openDatabase } from "./db/client.js";
-import { moveShareLinks } from "./db/records.js";
 import { startHeartbeat } from "./heartbeat.js";
 import { IngestGateway, type IngestLimits } from "./ingest.js";
 import { LiveHub, LiveTicketStore } from "./live.js";
@@ -37,6 +36,7 @@ import {
 import { applyRetention, SessionRecorder } from "./recording.js";
 import { DEFAULT_RELAY_PAIR_RATE_LIMIT, registerRelay } from "./relay.js";
 import { DEFAULT_SHARE_JOIN_RATE_LIMIT, registerShare } from "./share.js";
+import { ShareLinkMoves } from "./share-moves.js";
 import { SnapshotEngine } from "./snapshot.js";
 import { StrategyEngine, type StrategyEngineOptions } from "./strategy.js";
 
@@ -220,6 +220,13 @@ export async function buildServer(
   });
   hub.isRelayConnected = (sessionId) => gateway.hasSession(sessionId);
   const liveTickets = options.liveTickets ?? new LiveTicketStore();
+  const shareMoves = new ShareLinkMoves(
+    database,
+    app.log,
+    (links, sessionId) => {
+      hub.followShareLinks(links, sessionId);
+    },
+  );
   // The relay streams under one session id while each event records into its
   // own row, so viewers and share links follow the recording.
   recorder.onMapped = ({ ownerUserId, relaySessionId, recordingId, key }) => {
@@ -233,11 +240,7 @@ export async function buildServer(
       left.push(previous.recordingId);
     }
     const from = left.filter((id) => !hub.recordedByOther(id, relaySessionId));
-    void moveShareLinks(database, ownerUserId, from, recordingId).catch(
-      (error: unknown) => {
-        app.log.error({ err: error, recordingId }, "moving share links failed");
-      },
-    );
+    shareMoves.move(ownerUserId, from, recordingId);
   };
   // A relay that drops and reconnects keeps its tracker for a grace period
   // (EVA-72). A session another relay connection still streams is never
@@ -250,6 +253,7 @@ export async function buildServer(
     isConnected: (sessionId) => gateway.hasSession(sessionId),
   });
   app.addHook("onClose", async () => {
+    shareMoves.close();
     strategy.close();
     snapshots.close();
   });

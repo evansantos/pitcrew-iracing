@@ -44,7 +44,7 @@ const canonical = JSON.parse(
 interface Received {
   type: string;
   sessionId: string;
-  payload: { session?: { type?: string } };
+  payload: { session?: { type?: string }; sessionTimeSeconds?: number };
 }
 
 /** injectWS has no socket address, which the rate limiter keys on. */
@@ -195,9 +195,14 @@ describe("live view, share links and deletion follow the recording", () => {
           : { payload: body }),
       });
       if (ticket.statusCode !== 201) {
-        return { status: ticket.statusCode, received: [] as Received[] };
+        return {
+          status: ticket.statusCode,
+          received: [] as Received[],
+          closed: [] as number[],
+        };
       }
       const received: Received[] = [];
+      const closed: number[] = [];
       const socket = await app.injectWS(
         `/live?ticket=${ticket.json().ticket}`,
         upgrade(),
@@ -206,11 +211,14 @@ describe("live view, share links and deletion follow the recording", () => {
             ws.on("message", (data) => {
               received.push(JSON.parse(String(data)));
             });
+            ws.on("close", (code) => {
+              closed.push(code);
+            });
           },
         },
       );
       sockets.push(socket);
-      return { status: 201, received };
+      return { status: 201, received, closed };
     }
 
     async function openSession(type: string) {
@@ -343,6 +351,99 @@ describe("live view, share links and deletion follow the recording", () => {
     );
     expect(more.statusCode).toBe(201);
     expect(more.json().sessionId).toBe(race);
+  });
+
+  it("keeps an open spectator with the race when another relay takes it over", async () => {
+    const test = await rig();
+    const practice = await test.relaySession();
+    const first = await test.relay(practice);
+    first.info(0, "practice");
+    first.frame(0, 1, 10);
+    await test.openSession("practice");
+    const link = (
+      await test.api("POST", `/api/sessions/${practice}/share-links`)
+    ).json();
+    const spectator = await test.watch("/share/live-ticket", {
+      code: link.code,
+    });
+    const owner = await test.watch(`/api/sessions/${practice}/live-ticket`);
+
+    first.info(2, "race");
+    first.frame(2, 1, 5);
+    const race = await test.openSession("race");
+    await waitFor(async () => {
+      const listed = await test.api("GET", `/api/sessions/${race}/share-links`);
+      return listed.json().links.length === 1 ? true : null;
+    });
+    first.socket.close();
+    await first.closed;
+
+    // The relay restarts and asks for a session of its own.
+    const second = await test.relay(await test.relaySession("race"));
+    second.info(2, "race");
+    for (let index = 0; index < 5; index += 1) {
+      second.frame(2, 1, 40 + index);
+      await new Promise((resolve) => setTimeout(resolve, 80));
+    }
+    const last = (received: Received[]) =>
+      received.findLast((message) => message.type === "domain.snapshot")
+        ?.payload.sessionTimeSeconds;
+    for (const viewer of [spectator, owner]) {
+      await waitFor(async () => (last(viewer.received) === 44 ? true : null));
+      // The web client drops any id but the one this connection began with.
+      expect(
+        new Set(viewer.received.map((message) => message.sessionId)).size,
+      ).toBe(1);
+    }
+
+    // It is still that link's spectator: counted, and closed on revoke.
+    const listed = await test.api("GET", `/api/sessions/${race}/share-links`);
+    expect(listed.json().links).toMatchObject([{ id: link.id, viewers: 1 }]);
+    await test.api("DELETE", `/api/share-links/${link.id}`);
+    await waitFor(async () =>
+      spectator.closed.length > 0 ? spectator.closed[0] : null,
+    );
+    expect(spectator.closed).toEqual([4005]);
+  });
+
+  it("moves a code to the last event when the events change quickly", async () => {
+    const test = await rig();
+    // The first event records into an older open row, not the relay's own.
+    const older = await test.relaySession();
+    const before = await test.relay(older);
+    before.info(0, "practice");
+    before.frame(0, 1, 10);
+    await test.openSession("practice");
+    before.socket.close();
+    await before.closed;
+    const { code } = (
+      await test.api("POST", `/api/sessions/${older}/share-links`)
+    ).json();
+    const relay = await test.relay(await test.relaySession());
+    relay.info(0, "practice");
+    relay.frame(0, 1, 20);
+    relay.info(1, "qualify");
+    relay.info(2, "race");
+    relay.frame(2, 1, 5);
+    const race = await waitFor(async () => {
+      const list = (await test.api("GET", "/api/sessions")).json().sessions as {
+        id: string;
+        sessionType: string;
+      }[];
+      return list.find((session) => session.sessionType === "race")?.id ?? null;
+    });
+    const links = await waitFor(async () => {
+      const listed = await test.api("GET", `/api/sessions/${race}/share-links`);
+      return listed.json().links.length > 0 ? listed.json().links : null;
+    });
+    expect(links).toHaveLength(1);
+
+    const spectator = await waitFor(async () => {
+      const joined = await test.watch("/share/live-ticket", { code });
+      return joined.status === 201 ? joined : null;
+    });
+    await waitFor(async () => (spectator.received.length > 0 ? true : null));
+    expect(spectator.received[0]?.payload.session?.type).toBe("race");
   });
 
   it("reaches a viewer who opened the recording before the relay came back", async () => {
