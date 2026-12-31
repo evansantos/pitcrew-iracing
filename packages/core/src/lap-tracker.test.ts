@@ -5191,7 +5191,7 @@ describe("session changes (EVA-66)", () => {
     const early = trackLaps(frames, { playerCarIdx: PLAYER });
     const earlyLast = frames[frames.length - 1] as TrackerFrame;
     expect(early.state.lap.reasons).toContain("session_change");
-    expect(early.state.sessionNum).toBe(1);
+    expect(early.state.sessionNum).toBeNull();
     expect(early.state.cars[1]?.lapTimes).toEqual([]);
     expect(playerLapTimeS(early.state)).toBeNull();
     expect(lapsLeft(early.state, earlyLast)).toEqual({
@@ -5227,6 +5227,40 @@ describe("session changes (EVA-66)", () => {
       lapsRemaining: 72,
       leaderLapTimeS: 8,
       playerLapTimeS: 8,
+    });
+  });
+
+  it("does not use a pace LastLapTime after an untagged formation clock reset", () => {
+    // MCP on EVA-126: valid session 1 racing, then an untagged formation
+    // frame whose clock reset. session_change must not keep session 1 as
+    // the new session tag. Tagging that formation 1 would drop it when
+    // session 2 racing arrives, and the 150 s pace LastLapTime would be
+    // used. The observation belongs to the unknown new session.
+    const frames: TrackerFrame[] = [];
+    pushFormationFrame(frames, 0, 1, 0.2, 0.2, SDK_STATE_RACING, 96);
+    pushFormationFrame(frames, 0.1, 1, 0.21, 0.21, SDK_STATE_RACING, 96);
+    const racing = trackLaps(frames, { playerCarIdx: PLAYER });
+    expect(racing.state.started).toBe(true);
+    expect(racing.state.sessionNum).toBe(1);
+    expect(racing.state.sawNonRacing).toBe(false);
+
+    pushFormationFrame(frames, 0, undefined, 0.22, 0.22, 3, -1);
+    const formed = trackLaps(frames, { playerCarIdx: PLAYER });
+    expect(formed.state.lap.reasons).toContain("session_change");
+    expect(formed.state.sessionNum).toBeNull();
+    expect(formed.state.sawNonRacing).toBe(true);
+    expect(formed.state.sawNonRacingSessionNum).toBeNull();
+
+    const greenAt = 0.1;
+    pushRacingLaps(frames, greenAt, 2, 150);
+    const raced = trackLaps(frames, { playerCarIdx: PLAYER });
+    const last = frames[frames.length - 1] as TrackerFrame;
+    expect(raced.state.sessionNum).toBe(2);
+    expect(raced.state.sawNonRacing).toBe(true);
+    expect(raced.state.sawNonRacingSessionNum).toBe(2);
+    expect(lapsLeft(raced.state, last)).toEqual({
+      status: "unknown",
+      reasons: ["unknown_leader_lap_time"],
     });
   });
 
