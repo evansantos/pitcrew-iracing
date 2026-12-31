@@ -518,12 +518,19 @@ describe("live strategy wiring", () => {
     }
   }
 
+  let tick = 0;
   function relayMessage(
     key: "sessionInfo" | "relayRawFrame",
     sessionId: string,
     seq: number,
   ) {
-    return { ...canonical[key], sessionId, seq, streamId: "relay" };
+    const message = { ...canonical[key], sessionId, seq, streamId: "relay" };
+    if (key === "relayRawFrame") {
+      // A frame of a new sim tick: a repeated tick gets no recommendation.
+      tick += 1;
+      message.payload = { ...message.payload, SessionTick: tick };
+    }
+    return message;
   }
 
   it("turns relay frames into strategy recommendations for the session's viewers", async () => {
