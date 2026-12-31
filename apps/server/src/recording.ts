@@ -26,6 +26,36 @@ export const RECORDING_CHUNK_BYTES = 64 * 1024;
 export const PENDING_MAX_BYTES = 1024 * 1024;
 
 /**
+ * Lines one recording keeps in memory while object storage fails. A 60-car
+ * frame is about 4.5 KB, so at 20 Hz this holds about twelve minutes.
+ */
+export const RECORDING_BUFFER_MAX_BYTES = 64 * 1024 * 1024;
+
+/** The second retry waits this long, and each later one twice as long. */
+const RETRY_FIRST_MS = 500;
+const RETRY_MAX_MS = 15_000;
+
+/** Failures in a row of one kind of write, and when to try it again. */
+interface Backoff {
+  failures: number;
+  retryAt: number;
+}
+
+/**
+ * Counts a failure. The first retry comes with the next frame, so one lost
+ * connection costs nothing. After that the wait grows, so a store or a
+ * database that is down is not asked at 20 Hz.
+ */
+function backOff(backoff: Backoff, now: number): void {
+  backoff.failures += 1;
+  backoff.retryAt =
+    backoff.failures === 1
+      ? now
+      : now +
+        Math.min(RETRY_FIRST_MS * 2 ** (backoff.failures - 2), RETRY_MAX_MS);
+}
+
+/**
  * Fixed width so `z` sorts before `10` in base36. Twelve characters cover
  * every millisecond JavaScript can represent.
  */
@@ -607,6 +637,7 @@ export class SessionRecorder {
     private readonly pendingMaxBytes = PENDING_MAX_BYTES,
     private readonly now: () => Date = () => new Date(),
     private readonly boot: RecordingBoot = processBoot,
+    private readonly bufferMaxBytes = RECORDING_BUFFER_MAX_BYTES,
   ) {}
 
   /** Never throws. A store failure is logged and the ingest socket keeps going. */
@@ -701,11 +732,10 @@ export class SessionRecorder {
         recordingId,
       );
     }
-    const line = JSON.stringify(message.message);
-    await this.append(message.ownerUserId, recordingId, line);
-    await this.noteLap(
+    await this.appendFrame(
       message.ownerUserId,
       recordingId,
+      JSON.stringify(message.message),
       message.message.payload,
     );
   }
@@ -763,9 +793,15 @@ export class SessionRecorder {
           }
         }
         recordingId = await this.recordingForSocket(message, recordingId);
-        await this.append(message.ownerUserId, recordingId, text);
         if (parsed.type === "relay.raw_frame" && parsed.payload !== undefined) {
-          await this.noteLap(message.ownerUserId, recordingId, parsed.payload);
+          await this.appendFrame(
+            message.ownerUserId,
+            recordingId,
+            text,
+            parsed.payload,
+          );
+        } else {
+          await this.append(message.ownerUserId, recordingId, text);
         }
       }
       this.buffers.delete(`pending:${socketKey(message)}`);
@@ -1240,6 +1276,10 @@ export class SessionRecorder {
     }
   }
 
+  /**
+   * Adds a line, and uploads a chunk when one is due. A failed upload keeps
+   * the line in the buffer and does not throw; a later line tries again.
+   */
   private async append(
     ownerUserId: string,
     sessionId: string,
@@ -1249,9 +1289,49 @@ export class SessionRecorder {
       this.buffers.get(sessionId) ??
       (await this.bufferFor(ownerUserId, sessionId));
     pushLine(buffer, line);
-    if (buffer.bytes >= this.chunkBytes) {
-      await this.writeChunk(ownerUserId, sessionId, buffer, false);
+    if (this.uploadDue(buffer)) {
+      await this.writeChunk(ownerUserId, sessionId, buffer, false).catch(
+        () => undefined,
+      );
     }
+  }
+
+  private uploadDue(buffer: ChunkBuffer): boolean {
+    return (
+      buffer.bytes >= this.chunkBytes &&
+      this.now().getTime() >= buffer.upload.retryAt
+    );
+  }
+
+  /**
+   * Adds a frame and the lap row it completes. A buffer that storage has not
+   * taken for a long time stops at its cap: the frame is dropped, and so is
+   * its lap, because a row needs the lap's frames.
+   */
+  private async appendFrame(
+    ownerUserId: string,
+    recordingId: string,
+    line: string,
+    payload: RawLap,
+  ): Promise<void> {
+    const buffer = await this.bufferFor(ownerUserId, recordingId);
+    if (buffer.bytes + Buffer.byteLength(line) + 1 > this.bufferMaxBytes) {
+      if (!buffer.capped) {
+        buffer.capped = true;
+        this.log.warn(
+          { sessionId: recordingId },
+          "recording buffer full, dropping frames",
+        );
+      }
+      if (this.uploadDue(buffer)) {
+        await this.writeChunk(ownerUserId, recordingId, buffer, false).catch(
+          () => undefined,
+        );
+      }
+      return;
+    }
+    await this.append(ownerUserId, recordingId, line);
+    await this.noteLap(ownerUserId, recordingId, payload);
   }
 
   /** The recording's buffer, opening it once however many callers wait. */
@@ -1366,7 +1446,7 @@ export class SessionRecorder {
   }
 
   /**
-   * Uploads the buffer's lines as one chunk, then its lap index.
+   * Uploads the buffer's lines in chunks, each followed by its lap index.
    *
    * One write per buffer at a time (EVA-75). `finish()` (from
    * `recordingSession`; `closeOpen` has no production caller) and a second
@@ -1378,7 +1458,8 @@ export class SessionRecorder {
    * A threshold-triggered write (`force` false) checks `bytes` again after
    * that wait. In-flight lines still count toward `bytes`, so a second
    * socket would otherwise queue a write of the one line it added and split
-   * the recording into tiny chunks (EVA-83).
+   * the recording into tiny chunks (EVA-83). It uploads one chunk, so a
+   * backlog left by a store outage goes out a chunk per frame.
    */
   private writeChunk(
     ownerUserId: string,
@@ -1404,27 +1485,66 @@ export class SessionRecorder {
     buffer: ChunkBuffer,
     force: boolean,
   ): Promise<void> {
-    if (buffer.lines.length === 0) {
+    if (!force) {
+      // Checked again: another socket's upload may have written these lines,
+      // or failed, while this one waited for it.
+      if (this.uploadDue(buffer)) {
+        await this.uploadSlice(ownerUserId, sessionId, buffer);
+      }
       return;
     }
-    if (!force && buffer.bytes < this.chunkBytes) {
-      return;
+    let left = buffer.lines.length;
+    while (left > 0) {
+      left -= await this.uploadSlice(ownerUserId, sessionId, buffer);
     }
+  }
+
+  /**
+   * Uploads the oldest lines, up to one chunk, and returns how many went. A
+   * failed try compresses only that chunk, however long the buffer is.
+   */
+  private async uploadSlice(
+    ownerUserId: string,
+    sessionId: string,
+    buffer: ChunkBuffer,
+  ): Promise<number> {
     // Everything the chunk and its index describe is fixed before the first
     // await, so lines that arrive during the upload are in neither.
-    const lines = buffer.lines.slice();
-    const bytes = buffer.bytes;
+    const lines: string[] = [];
+    let bytes = 0;
+    for (const line of buffer.lines) {
+      if (bytes >= this.chunkBytes) {
+        break;
+      }
+      lines.push(line);
+      bytes += Buffer.byteLength(line);
+    }
     const counts = chunkLapCounts(lines);
     const body = gzipSync(Buffer.from(lines.join(""), "utf8"));
     const prefix = recordingPrefix(ownerUserId, sessionId);
     const name = chunkFileName(buffer.index, this.boot);
     const indexKey =
       counts === null ? null : chunkLapIndexKey(prefix, name, counts);
-    await this.store.put(
-      `${prefix}chunks/${name}`,
-      new Uint8Array(body),
-      "application/gzip",
-    );
+    try {
+      await this.store.put(
+        `${prefix}chunks/${name}`,
+        new Uint8Array(body),
+        "application/gzip",
+      );
+    } catch (error) {
+      backOff(buffer.upload, this.now().getTime());
+      if (buffer.upload.failures === 1) {
+        this.log.error({ err: error, sessionId }, "recording upload failed");
+      }
+      throw error;
+    }
+    if (buffer.upload.failures > 0) {
+      this.log.info(
+        { sessionId, failures: buffer.upload.failures },
+        "recording upload recovered",
+      );
+      buffer.upload = { failures: 0, retryAt: 0 };
+    }
     // Written after the chunk, so an index never points at a missing chunk.
     // A chunk without one is still read, just never skipped.
     if (indexKey !== null) {
@@ -1442,14 +1562,36 @@ export class SessionRecorder {
     // Lines only ever join at the end, so the uploaded ones are the first.
     buffer.lines = buffer.lines.slice(lines.length);
     buffer.bytes -= bytes;
+    buffer.capped = false;
+    return lines.length;
   }
 
+  /**
+   * Writes what a recording still holds: its lines and its lap rows. Both are
+   * tried, so a store that is down does not cost the rows.
+   */
   async flush(ownerUserId: string, sessionId: string): Promise<void> {
     const buffer = this.buffers.get(sessionId);
     if (buffer === undefined) {
       return;
     }
-    await this.writeChunk(ownerUserId, sessionId, buffer);
+    await this.flushBuffer(ownerUserId, sessionId, buffer);
+  }
+
+  private async flushBuffer(
+    ownerUserId: string,
+    sessionId: string,
+    buffer: ChunkBuffer,
+  ): Promise<void> {
+    const results = await Promise.allSettled([
+      this.writeChunk(ownerUserId, sessionId, buffer),
+      this.saveLapRows(ownerUserId, sessionId, buffer),
+    ]);
+    for (const result of results) {
+      if (result.status === "rejected") {
+        throw result.reason;
+      }
+    }
   }
 
   /** Writes every open chunk, including frames still waiting for session.info. */
@@ -2183,15 +2325,19 @@ export class SessionRecorder {
       return;
     }
     for (;;) {
-      if (buffer.lines.length > 0) {
-        await this.writeChunk(ownerUserId, sessionId, buffer);
+      if (buffer.lines.length > 0 || buffer.rows.length > 0) {
+        await this.flushBuffer(ownerUserId, sessionId, buffer);
       } else if (buffer.writing !== undefined) {
         await buffer.writing.catch(() => undefined);
       }
       if (keep() || this.buffers.get(sessionId) !== buffer) {
         return;
       }
-      if (buffer.lines.length === 0 && buffer.writing === undefined) {
+      if (
+        buffer.lines.length === 0 &&
+        buffer.rows.length === 0 &&
+        buffer.writing === undefined
+      ) {
         this.buffers.delete(sessionId);
         return;
       }
@@ -2212,9 +2358,17 @@ export class SessionRecorder {
     if (next.row !== null) {
       buffer.rows.push(next.row);
     }
-    await this.saveLapRows(ownerUserId, recordingId, buffer);
+    if (
+      buffer.rows.length > 0 &&
+      this.now().getTime() >= buffer.rowSave.retryAt
+    ) {
+      await this.saveLapRows(ownerUserId, recordingId, buffer).catch(
+        () => undefined,
+      );
+    }
   }
 
+  /** Inserts the rows in order. One leaves the list once it is stored. */
   private async saveLapRows(
     ownerUserId: string,
     recordingId: string,
@@ -2225,13 +2379,31 @@ export class SessionRecorder {
       if (row === undefined) {
         return;
       }
-      await recordLapOnce(this.db, {
-        ownerUserId,
-        sessionId: recordingId,
-        lapNumber: row.lapNumber,
-        lapTimeSeconds: row.lapTimeSeconds,
-        fuelUsedLiters: null,
-      });
+      try {
+        await recordLapOnce(this.db, {
+          ownerUserId,
+          sessionId: recordingId,
+          lapNumber: row.lapNumber,
+          lapTimeSeconds: row.lapTimeSeconds,
+          fuelUsedLiters: null,
+        });
+      } catch (error) {
+        backOff(buffer.rowSave, this.now().getTime());
+        if (buffer.rowSave.failures === 1) {
+          this.log.error(
+            { err: error, sessionId: recordingId },
+            "recording lap row failed",
+          );
+        }
+        throw error;
+      }
+      if (buffer.rowSave.failures > 0) {
+        this.log.info(
+          { sessionId: recordingId, failures: buffer.rowSave.failures },
+          "recording lap rows recovered",
+        );
+        buffer.rowSave = { failures: 0, retryAt: 0 };
+      }
       // Another socket on this recording can have saved the same row.
       if (buffer.rows[0] === row) {
         buffer.rows.shift();
@@ -2688,6 +2860,8 @@ interface ChunkBuffer {
   laps: LapRowState;
   /** Completed laps whose row is not in the database yet, oldest first. */
   rows: LapRow[];
+  upload: Backoff;
+  rowSave: Backoff;
   ownerUserId?: string;
   capped?: boolean;
   /** The upload in flight, so writes to one buffer never overlap (EVA-75). */
@@ -2695,7 +2869,15 @@ interface ChunkBuffer {
 }
 
 function emptyBuffer(): ChunkBuffer {
-  return { lines: [], bytes: 0, index: 0, rows: [], laps: emptyLapRowState() };
+  return {
+    lines: [],
+    bytes: 0,
+    index: 0,
+    rows: [],
+    laps: emptyLapRowState(),
+    upload: { failures: 0, retryAt: 0 },
+    rowSave: { failures: 0, retryAt: 0 },
+  };
 }
 
 function pushLine(buffer: ChunkBuffer, line: string): void {
