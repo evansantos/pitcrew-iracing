@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage } from "node:http";
+import { BlockList, isIP } from "node:net";
 import type { Writable } from "node:stream";
 import cors from "@fastify/cors";
 import rateLimit from "@fastify/rate-limit";
@@ -23,6 +24,7 @@ import {
 } from "./auth.js";
 import { ConfigError, type ServerConfig } from "./config.js";
 import { type AppDatabase, openDatabase } from "./db/client.js";
+import { startHeartbeat } from "./heartbeat.js";
 import { IngestGateway, type IngestLimits } from "./ingest.js";
 import { LiveHub, LiveTicketStore } from "./live.js";
 import { registerLive } from "./live-socket.js";
@@ -46,6 +48,13 @@ export const noInputSchema = {
   params: emptyObject,
   querystring: emptyObject,
 };
+
+/**
+ * How long a peer has to answer a close before its socket is destroyed. `ws`
+ * waits 30 s by default, so one phone that dropped off the network would
+ * outlast SHUTDOWN_DRAIN_MS and a revoked relay could hold its socket open.
+ */
+export const CLOSE_TIMEOUT_MS = 1_500;
 
 /** How often the recorder tries again what an outage left behind. */
 export const RECORDER_SWEEP_MS = 30_000;
@@ -77,6 +86,8 @@ export interface BuildServerOptions {
   objectStore?: ObjectStore;
   /** Reconnect grace and timers for the strategy engine, for tests. */
   strategy?: Pick<StrategyEngineOptions, "releaseGraceMs" | "timers">;
+  /** How often sockets are pinged. Defaults to HEARTBEAT_MS. */
+  heartbeatMs?: number;
 }
 
 export async function buildServer(
@@ -89,6 +100,7 @@ export async function buildServer(
     return503OnClosing: true,
     forceCloseConnections: "idle",
     genReqId: requestIdFrom,
+    trustProxy: trustProxyOption(config.trustProxy),
     logger: {
       level: config.logLevel,
       serializers: {
@@ -233,14 +245,32 @@ export async function buildServer(
     strategy.releaseLater(connection.sessionId);
     snapshots.releaseLater(connection.sessionId);
   });
+  // Not inline: `closeTimeout` is a `ws` option @types/ws does not know yet.
+  const socketOptions = {
+    // Counted after decompression too, so a small message cannot unpack into
+    // a large one.
+    maxPayload: gateway.limits.maxMessageBytes,
+    closeTimeout: CLOSE_TIMEOUT_MS,
+    // A strategy message with 60 cars is about 32 KB of JSON, 15 times a
+    // second, and nearly the same each time. Keeping the server's window
+    // between messages (context takeover) sends only what changed. It costs
+    // about 200 KB per viewer. Relays do not get to keep one here.
+    perMessageDeflate: {
+      threshold: 1024,
+      zlibDeflateOptions: { memLevel: 7 },
+      clientNoContextTakeover: true,
+    },
+  };
+  let stopHeartbeat = () => {};
   await app.register(websocket, {
-    options: { maxPayload: gateway.limits.maxMessageBytes },
+    options: socketOptions,
     errorHandler(error, socket, request) {
       // Socket errors are the client's doing, such as an oversized message.
       request.log.info({ err: error }, "websocket error");
       socket.terminate();
     },
     preClose(done) {
+      stopHeartbeat();
       gateway.closeAll();
       hub.closeAll();
       for (const client of this.websocketServer.clients) {
@@ -250,6 +280,12 @@ export async function buildServer(
       done();
     },
   });
+
+  stopHeartbeat = startHeartbeat(
+    app.websocketServer,
+    app.log,
+    options.heartbeatMs,
+  );
 
   const apiRateLimit = options.apiRateLimit ?? DEFAULT_API_RATE_LIMIT;
   await registerApi(app, {
@@ -358,6 +394,48 @@ function verifierFor(config: ServerConfig): AuthVerifier {
     );
   }
   return refuseAllVerifier;
+}
+
+/** Private, loopback, link-local and carrier-grade NAT addresses. */
+const PRIVATE_PEERS = new BlockList();
+for (const [network, prefix] of [
+  ["10.0.0.0", 8],
+  ["100.64.0.0", 10],
+  ["127.0.0.0", 8],
+  ["169.254.0.0", 16],
+  ["172.16.0.0", 12],
+  ["192.168.0.0", 16],
+] as const) {
+  PRIVATE_PEERS.addSubnet(network, prefix, "ipv4");
+}
+PRIVATE_PEERS.addAddress("::1", "ipv6");
+PRIVATE_PEERS.addSubnet("fc00::", 7, "ipv6");
+PRIVATE_PEERS.addSubnet("fe80::", 10, "ipv6");
+
+/**
+ * Fastify takes addresses as they are. It ignores a plain hop count, because
+ * a client that connects directly could claim enough hops to pick its own
+ * address. So a count only applies when the connection itself comes from a
+ * private address, as a hosting proxy's does.
+ */
+function trustProxyOption(
+  trusted: ServerConfig["trustProxy"],
+): false | string[] | ((address: string, hop: number) => boolean) {
+  if (trusted === null) {
+    return false;
+  }
+  if (typeof trusted !== "number") {
+    return trusted;
+  }
+  return (address, hop) =>
+    hop < trusted && (hop > 0 || isPrivateAddress(address));
+}
+
+function isPrivateAddress(address: string): boolean {
+  const family = isIP(address);
+  return (
+    family !== 0 && PRIVATE_PEERS.check(address, family === 4 ? "ipv4" : "ipv6")
+  );
 }
 
 export function pathWithoutQuery(url: string | undefined): string {

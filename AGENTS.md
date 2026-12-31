@@ -45,8 +45,10 @@ There is no sim reader in this tree. A paired relay (outside the repo) opens
 1. **Ingest.** `apps/server/src/ingest.ts` parses every message with
    `parseWireMessage` (`packages/protocol/src/wire.ts`). That calls
    `rawSdkSchema` in `packages/protocol/src/raw-frame.ts`. Invalid JSON,
-   binary, schema failures, repeats, and out-of-order frames are dropped.
-   Only `relay.raw_frame` and `session.info` are accepted from a relay.
+   binary, schema failures, repeats, and out-of-order frames are dropped,
+   and the relay is told with an `error` message (`message_rejected`, field
+   names only, never values). Only `relay.raw_frame` and `session.info` are
+   accepted from a relay.
 2. **Record.** `SessionRecorder.accept` (`apps/server/src/recording.ts`)
    stores accepted messages as gzipped NDJSON chunks. Frames that failed
    ingest never reach the recorder. `rawSdkSchema` is the validity gate

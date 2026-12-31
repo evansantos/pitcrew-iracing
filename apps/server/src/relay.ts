@@ -225,6 +225,18 @@ export async function registerRelay(
               },
               request.log,
             );
+            // The owner may have revoked the device after the token check
+            // and before the gateway knew this socket.
+            relayDeviceFor(deps.db, request)
+              .then((current) => {
+                if (current === null) {
+                  deps.gateway.disconnectDevice(device.id);
+                }
+              })
+              .catch((error: unknown) => {
+                // The token was good a moment ago, so telemetry carries on.
+                request.log.warn({ err: error }, "relay recheck failed");
+              });
           },
         );
       });

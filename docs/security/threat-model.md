@@ -64,14 +64,14 @@ Residual: the hash is unsalted. A copy of the database can be searched offline f
 Ingest limits come from ADR 0001's 20 Hz upstream rate (`apps/server/src/ingest.ts`):
 
 - 64 KiB max message. Larger frames close the socket with 1009. The WebSocket server uses the same `maxPayload`.
-- 40 messages per second sustained, burst 40.
+- 40 messages per second sustained, burst 40. Past that, `session.info` alone may use 1 per second, burst 5.
 - 4 stream ids per connection.
 - One live connection per relay token. The newest replaces the previous.
 - Binary frames, bad JSON, bad versions, and non-relay types are rejected before listeners run. A listener error does not drop the socket.
 
 `/api` allows 120 requests a minute per IP. Share join and relay pairing allow 10. Live sends to browsers are capped at 10–20 Hz, and a viewer that falls behind is skipped or closed.
 
-Rate limits key on the connection IP. `trustProxy` is off, so `X-Forwarded-For` is not trusted. Behind a reverse proxy every client would share the proxy's address until EVA-7 picks the host. That fails closed (one shared bucket) rather than letting a client pick its own key.
+Rate limits key on the connection IP. `X-Forwarded-For` is ignored unless `TRUST_PROXY` names the proxies, as IPs or CIDRs or a count from 1 to 10. Values that trust everyone are refused, and a count only applies when the connection comes from a private address. Unset behind a reverse proxy, every client shares one bucket, which fails closed.
 
 ## Path traversal
 
@@ -115,7 +115,7 @@ CI runs gitleaks 8.30.1 over the full git history (`gitleaks detect`), without r
 ## Follow-ups
 
 - Pepper share-code hashes, or lengthen the code, so a database copy is not an offline search of 2^30 values.
-- Set `trustProxy` only after EVA-7 names the proxy. Do not trust `X-Forwarded-For` before that.
+- Set `TRUST_PROXY` for the chosen host at the first deploy, after checking which address the proxy connects from and what it writes in `X-Forwarded-For`.
 - Bump the moderate `esbuild`, `minimatch`, and `glob` advisories via Renovate.
 - Replace `'unsafe-inline'` in `script-src` with a nonce only if every document is rendered per request. Static pages cannot carry a matching nonce.
 - Fan-out and ingest limits are per process until EVA-7.

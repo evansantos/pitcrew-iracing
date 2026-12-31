@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import { type ZodError, z } from "zod";
 import type { S3ObjectStorageConfig } from "./object-store.js";
 
@@ -21,6 +22,11 @@ export interface ServerConfig {
   port: number;
   logLevel: LogLevel;
   corsOrigins: string[];
+  /**
+   * Which reverse proxies may name the client in `X-Forwarded-For`: how many
+   * sit in front, or their addresses. Null trusts none.
+   */
+  trustProxy: number | string[] | null;
   databaseUrl: string;
   /** Direct URL for migrations. Null means use `databaseUrl`. */
   migrationDatabaseUrl: string | null;
@@ -54,6 +60,7 @@ const KNOWN_ENV = [
   "PORT",
   "LOG_LEVEL",
   "CORS_ORIGINS",
+  "TRUST_PROXY",
   "DATABASE_URL",
   "MIGRATION_DATABASE_URL",
   "DATABASE_POOL_MAX",
@@ -77,6 +84,10 @@ const KNOWN_ENV = [
  * HOST=0.0.0.0 and does not choose a database host. Migrations use one
  * connection and ignore the pool size. MIGRATION_DATABASE_URL, when set,
  * is the direct URL the migration CLI uses instead of DATABASE_URL.
+ *
+ * TRUST_PROXY is unset by default: rate limits then key on the connection's
+ * own address, and `X-Forwarded-For` is ignored. Behind a proxy it names the
+ * proxies to believe, as IPs or CIDRs, or how many there are.
  *
  * Sign-in: AUTH_ISSUER is the Clerk Frontend API URL (https). AUTH_JWKS_URL
  * defaults to the issuer's /.well-known/jwks.json. AUTH_AUTHORIZED_PARTIES is
@@ -118,6 +129,15 @@ const envSchema = z.object({
       }
     })
     .transform((value) => parseCorsOrigins(value)),
+  TRUST_PROXY: z
+    .string()
+    .default("")
+    .superRefine((value, ctx) => {
+      if (parseTrustProxy(value) === undefined) {
+        ctx.addIssue({ code: "custom", message: TRUST_PROXY_RULE });
+      }
+    })
+    .transform((value) => parseTrustProxy(value) ?? null),
   DATABASE_URL: z.string().superRefine((value, ctx) => {
     if (!isPostgresUrl(value)) {
       ctx.addIssue({ code: "custom", message: "must be a postgres URL" });
@@ -209,6 +229,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     port: parsed.data.PORT,
     logLevel: parsed.data.LOG_LEVEL,
     corsOrigins: parsed.data.CORS_ORIGINS,
+    trustProxy: parsed.data.TRUST_PROXY,
     databaseUrl: parsed.data.DATABASE_URL,
     migrationDatabaseUrl: parsed.data.MIGRATION_DATABASE_URL ?? null,
     databasePoolMax: parsed.data.DATABASE_POOL_MAX,
@@ -358,6 +379,43 @@ function corsOriginsProblem(value: string): string | null {
   } catch (error) {
     return error instanceof Error ? error.message : "is invalid";
   }
+}
+
+const TRUST_PROXY_RULE =
+  "must be a number of proxies from 1 to 10, or a comma-separated list of proxy IPs or CIDRs no wider than /8 (IPv4) or /7 (IPv6)";
+
+/**
+ * Null when unset, undefined when invalid. There is no "trust everyone": any
+ * client could then choose the address its rate limit is counted under.
+ */
+function parseTrustProxy(value: string): number | string[] | null | undefined {
+  const trimmed = value.trim();
+  if (trimmed === "") {
+    return null;
+  }
+  if (/^[0-9]+$/.test(trimmed)) {
+    const hops = Number(trimmed);
+    return hops >= 1 && hops <= 10 ? hops : undefined;
+  }
+  const parts = trimmed.split(",").map((part) => part.trim());
+  return parts.every(isProxyRange) ? parts : undefined;
+}
+
+function isProxyRange(value: string): boolean {
+  const [address = "", prefix, ...rest] = value.split("/");
+  const family = isIP(address);
+  if (family === 0 || address.includes("%") || rest.length > 0) {
+    return false;
+  }
+  if (prefix === undefined) {
+    return true;
+  }
+  const [widest, longest] = family === 4 ? [8, 32] : [7, 128];
+  return (
+    /^[0-9]{1,3}$/.test(prefix) &&
+    Number(prefix) >= widest &&
+    Number(prefix) <= longest
+  );
 }
 
 function parseCorsOrigins(value: string): string[] {

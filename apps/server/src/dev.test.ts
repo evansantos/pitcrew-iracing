@@ -32,6 +32,7 @@ describe("withDevNodeEnv", () => {
       port: 3001,
       logLevel: "info",
       corsOrigins: [],
+      trustProxy: null,
       databaseUrl,
       migrationDatabaseUrl: null,
       databasePoolMax: 10,
