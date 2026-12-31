@@ -134,6 +134,17 @@ describe("LiveDashboard", () => {
     expect(screen.queryByText(/Connecting|Waiting/)).toBeNull();
   });
 
+  it("says when the session details can't be read, until they can", () => {
+    const { store } = setup(dashboard());
+    const notice = /can't read the latest session details/;
+    connect(store);
+    expect(screen.queryByText(notice)).toBeNull();
+    feed(store, { type: "session_info_unreadable" });
+    expect(screen.getByText(notice)).toBeTruthy();
+    feed(store, { type: "message", message: live("session.info", 2) });
+    expect(screen.queryByText(notice)).toBeNull();
+  });
+
   it("says why the dials are blank until a snapshot arrives", () => {
     const { store } = setup(dashboard());
     const note = /stay blank until that data arrives/;
