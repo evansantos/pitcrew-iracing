@@ -591,6 +591,7 @@ describe("StrategyEngine: the numbers on the card", () => {
       canFinish: false,
       reachesFlag: false,
       reserveLiters: expect.closeTo(1.25, 6),
+      reserveShortLiters: expect.closeTo(1.25, 6),
       dryBeforeNextPit: false,
       assumptions: expect.arrayContaining([
         "reserve_kept",
@@ -632,6 +633,7 @@ describe("StrategyEngine: the numbers on the card", () => {
     // 0.05 L short of it is not worth a stop, and none is asked for.
     expect(cardAt({ perLap: 2.5, fuelAtOne: 73.7, until: 7.5 })).toMatchObject({
       litersToAdd: 0,
+      reserveShortLiters: expect.closeTo(0.05, 6),
       canFinish: true,
     });
   });

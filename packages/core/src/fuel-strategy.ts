@@ -110,6 +110,12 @@ export interface FuelPlan {
   fuelToFinishLiters: number;
   /** Reserve this plan keeps. Zero on a last lap the fuel on board covers. */
   reserveLiters: number;
+  /**
+   * How much of that reserve the fuel on board would leave out at the flag.
+   * Above zero without a stop when it is within `RESERVE_TOLERANCE`: no stop
+   * and a full reserve are different facts.
+   */
+  reserveShortLiters: number;
   /** Fuel to add across all stops. Zero when no stop is needed. */
   fuelToAddLiters: number;
   /** Laps the fuel on board lasts, down to an empty tank. */
@@ -355,6 +361,10 @@ export function planFuel(input: FuelStrategyInput): FuelStrategyResult {
     lapsRemaining,
     fuelToFinishLiters: fuelToFinish,
     reserveLiters: reserve,
+    reserveShortLiters: Math.min(
+      reserve,
+      Math.max(0, fuelToFinish - input.fuelLiters),
+    ),
     fuelToAddLiters:
       stops.length === 0 ? 0 : Math.max(0, fuelToFinish - input.fuelLiters),
     lapsOfFuel,
