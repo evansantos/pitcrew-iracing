@@ -35,13 +35,26 @@ export type LiveEvent =
 export interface LiveState {
   status: LiveStatus;
   endReason: LiveEndReason | null;
+  /** The server turned this view away because too many are watching. */
+  full: boolean;
   /**
    * The session this view shows. Owners know it up front. Spectators only
    * hold a share code, so the first message pins it.
    */
   sessionId: string | null;
+  /** The owner's session. Null for a share link, which can move to the next event. */
+  pinnedSessionId: string | null;
   sessionInfo: SessionInfoPayload | null;
+  /**
+   * The session that info, snapshot, strategy and events came from. It
+   * outlives a dropped connection, as they do.
+   */
+  shownSessionId: string | null;
   snapshot: DomainSnapshotPayload | null;
+  /** Dated like `strategy`, below. */
+  snapshotSentAt: number | null;
+  snapshotStamp: string | null;
+  snapshotIsLive: boolean;
   strategy: StrategyPayload | null;
   /**
    * When `strategy` was sent, on this viewer's clock. Null before any. The
@@ -72,6 +85,8 @@ export type LiveAction =
   | { type: "connecting"; reconnect: boolean }
   /** A socket opened. The server restarts `seq` at 0 on every connection. */
   | { type: "opened" }
+  /** The server has no room for this viewer. The connection keeps trying. */
+  | { type: "full" }
   /**
    * The server's clock said `serverTime` at some moment between `askedAt`, on
    * this viewer's clock, and now. Both in milliseconds since the epoch.
@@ -83,19 +98,30 @@ export type LiveAction =
 
 export const MAX_LIVE_EVENTS = 50;
 
+/** Everything on screen that belongs to one session. */
+const NOTHING_SHOWN = {
+  sessionInfo: null,
+  snapshot: null,
+  snapshotSentAt: null,
+  snapshotStamp: null,
+  snapshotIsLive: false,
+  strategy: null,
+  strategySentAt: null,
+  strategyStamp: null,
+  strategyIsLive: false,
+  events: [],
+} satisfies Partial<LiveState>;
+
 export function initialLiveState(sessionId: string | null = null): LiveState {
   return {
     status: "idle",
     endReason: null,
+    full: false,
     sessionId,
-    sessionInfo: null,
-    snapshot: null,
-    strategy: null,
-    strategySentAt: null,
-    strategyStamp: null,
-    strategyIsLive: false,
+    pinnedSessionId: sessionId,
+    shownSessionId: null,
+    ...NOTHING_SHOWN,
     serverAhead: { atLeast: 0, atMost: 0 },
-    events: [],
     viewers: null,
     lastSeq: -1,
   };
@@ -130,7 +156,24 @@ export function reduceLive(
       if (state.status === "ended") {
         return state;
       }
-      return { ...state, status: "open", lastSeq: -1, strategyIsLive: false };
+      return {
+        ...state,
+        status: "open",
+        // A share link follows the relay from practice into the race, so a
+        // reconnect can land on the race's session.
+        sessionId: state.pinnedSessionId,
+        lastSeq: -1,
+        snapshotIsLive: false,
+        strategyIsLive: false,
+        full: false,
+        // The server counts spectators on a new connection only if there are
+        // some, so a count from before the drop would never go to zero.
+        viewers: state.viewers === null ? null : { spectators: 0, links: [] },
+      };
+    case "full":
+      return state.status === "ended" || state.full
+        ? state
+        : { ...state, full: true };
     case "server_time":
       return {
         ...state,
@@ -142,7 +185,7 @@ export function reduceLive(
     case "ended":
       return { ...state, status: "ended", endReason: action.reason };
     case "reset":
-      return initialLiveState(state.sessionId);
+      return initialLiveState(state.pinnedSessionId);
     case "message":
       return applyMessage(state, action.message, now);
   }
@@ -159,22 +202,59 @@ function applyMessage(
   if (state.sessionId !== null && message.sessionId !== state.sessionId) {
     return state;
   }
+  // A share link that moved to another session shows nothing of the last one.
+  const moved =
+    state.shownSessionId !== null && state.shownSessionId !== message.sessionId;
   const base: LiveState = {
     ...state,
+    ...(moved ? NOTHING_SHOWN : null),
     sessionId: message.sessionId,
+    shownSessionId: message.sessionId,
     lastSeq: message.seq,
   };
   switch (message.type) {
     case "session.info":
       return { ...base, sessionInfo: message.payload };
-    case "domain.snapshot":
-      return { ...base, snapshot: message.payload };
-    case "strategy.recommendation":
+    case "domain.snapshot": {
+      const { sentAt, serverAhead } = dateMessage(
+        base.serverAhead,
+        {
+          sentAt: base.snapshotSentAt,
+          stamp: base.snapshotStamp,
+          isLive: base.snapshotIsLive,
+        },
+        message.sentAt,
+        now,
+      );
+      return {
+        ...base,
+        snapshot: message.payload,
+        snapshotSentAt: sentAt,
+        snapshotStamp: message.sentAt,
+        snapshotIsLive: true,
+        serverAhead,
+      };
+    }
+    case "strategy.recommendation": {
+      const { sentAt, serverAhead } = dateMessage(
+        base.serverAhead,
+        {
+          sentAt: base.strategySentAt,
+          stamp: base.strategyStamp,
+          isLive: base.strategyIsLive,
+        },
+        message.sentAt,
+        now,
+      );
       return {
         ...base,
         strategy: message.payload,
-        ...dateStrategy(state, message.sentAt, now),
+        strategySentAt: sentAt,
+        strategyStamp: message.sentAt,
+        strategyIsLive: true,
+        serverAhead,
       };
+    }
     case "session.viewers":
       return { ...base, viewers: message.payload };
     case "event.pit":
@@ -182,7 +262,7 @@ function applyMessage(
     case "event.lap":
       return {
         ...base,
-        events: [...state.events, message].slice(-MAX_LIVE_EVENTS),
+        events: [...base.events, message].slice(-MAX_LIVE_EVENTS),
       };
     default:
       // Raw relay frames and protocol errors are not for dashboards.
@@ -191,40 +271,34 @@ function applyMessage(
 }
 
 /**
- * Puts a fuel message's `sentAt` on this viewer's clock. Its arrival says
- * little: it may be a replay, or have waited in a frozen page.
+ * Puts a message's `sentAt` on this viewer's clock. Its arrival says little:
+ * it may be a replay, or have waited in a frozen page. `previous` is the last
+ * message of the same type.
  *
  * - The first of a connection may be a replay, so it gets the oldest date the
  *   range allows and never looks newer than it is. If this viewer already had
- *   that plan, its date doesn't get newer either.
+ *   that message, its date doesn't get newer either.
  * - The rest get the newest, so a slow ticket can't make a running stream look
  *   old. No message arrives before it was sent, so each can narrow the range,
  *   and a running stream soon makes it as exact as its own delay.
  */
-function dateStrategy(
-  state: LiveState,
+function dateMessage(
+  serverAhead: LiveState["serverAhead"],
+  previous: { sentAt: number | null; stamp: string | null; isLive: boolean },
   stamp: string,
   now: number,
-): Pick<
-  LiveState,
-  "strategySentAt" | "strategyStamp" | "strategyIsLive" | "serverAhead"
-> {
+): { sentAt: number; serverAhead: LiveState["serverAhead"] } {
   const sentAt = Date.parse(stamp);
-  const atLeast = Math.max(state.serverAhead.atLeast, sentAt - now);
-  const atMost = Math.max(state.serverAhead.atMost, atLeast);
+  const atLeast = Math.max(serverAhead.atLeast, sentAt - now);
+  const atMost = Math.max(serverAhead.atMost, atLeast);
   let date = sentAt - atLeast;
-  if (!state.strategyIsLive) {
+  if (!previous.isLive) {
     date = sentAt - atMost;
-    if (state.strategySentAt !== null && state.strategyStamp === stamp) {
-      date = Math.min(date, state.strategySentAt);
+    if (previous.sentAt !== null && previous.stamp === stamp) {
+      date = Math.min(date, previous.sentAt);
     }
   }
-  return {
-    strategySentAt: date,
-    strategyStamp: stamp,
-    strategyIsLive: true,
-    serverAhead: { atLeast, atMost },
-  };
+  return { sentAt: date, serverAhead: { atLeast, atMost } };
 }
 
 export interface LiveStore extends StoreApi<LiveState> {

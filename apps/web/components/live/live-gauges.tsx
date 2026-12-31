@@ -9,7 +9,7 @@ import {
   SPEED_DIAL_MAX,
   shiftTone,
 } from "@/lib/live/dashboard";
-import { useLive } from "@/lib/live/provider";
+import { useLiveNow } from "@/lib/live/plan-age";
 import {
   selectBrake,
   selectGear,
@@ -34,7 +34,8 @@ const RPM_ZONES: readonly ArcZone[] = [
 
 /**
  * Speed, RPM, gear, shift lights and pedals. Each part subscribes to its own
- * rounded value, so a fuel or lap update never re-renders a gauge.
+ * rounded value, so a fuel or lap update never re-renders a gauge. They go
+ * blank once the data is no longer live: an old speed says nothing.
  */
 export function LiveGauges({ units, redlineRpm }: LiveGaugesProps) {
   const t = useTranslations("live");
@@ -57,7 +58,7 @@ export function LiveGauges({ units, redlineRpm }: LiveGaugesProps) {
 export function SpeedGauge({ units }: { units: UnitSystem }) {
   const t = useTranslations("live");
   const format = useFormatter();
-  const speed = useLive((state) => {
+  const speed = useLiveNow((state) => {
     const mps = selectSpeedMps(state);
     return mps === null ? null : Math.round(displaySpeed(mps, units).value);
   });
@@ -75,7 +76,7 @@ export function SpeedGauge({ units }: { units: UnitSystem }) {
 export function RpmGauge({ redlineRpm }: { redlineRpm: number }) {
   const t = useTranslations("live");
   const format = useFormatter();
-  const rpm = useLive((state) => {
+  const rpm = useLiveNow((state) => {
     const value = selectRpm(state);
     return value === null ? null : Math.round(value / 10) * 10;
   });
@@ -99,8 +100,10 @@ const GEAR_TONE = {
 
 export function GearIndicator({ redlineRpm }: { redlineRpm: number }) {
   const t = useTranslations("live");
-  const gear = useLive(selectGear);
-  const tone = useLive((state) => shiftTone(selectRpm(state) ?? 0, redlineRpm));
+  const gear = useLiveNow(selectGear);
+  const tone =
+    useLiveNow((state) => shiftTone(selectRpm(state) ?? 0, redlineRpm)) ??
+    "normal";
   const label = gear === null ? t("noValue") : gearLabel(gear);
   return (
     <div className="flex flex-col items-center gap-1">
@@ -130,9 +133,9 @@ const LIGHT_ON = {
 /** Decorative: the RPM meter carries the same information for assistive tech. */
 export function ShiftLights({ redlineRpm }: { redlineRpm: number }) {
   const t = useTranslations("live");
-  const lit = useLive((state) =>
-    litShiftLights(selectRpm(state) ?? 0, redlineRpm),
-  );
+  const lit =
+    useLiveNow((state) => litShiftLights(selectRpm(state) ?? 0, redlineRpm)) ??
+    0;
   const flashing = lit === SHIFT_LIGHT_COLORS.length;
   return (
     <div
@@ -168,7 +171,7 @@ export function PedalBar({ kind }: { kind: "throttle" | "brake" }) {
   const t = useTranslations("live");
   const format = useFormatter();
   const { select, bar } = PEDAL[kind];
-  const percent = useLive((state) => {
+  const percent = useLiveNow((state) => {
     const value = select(state);
     return value === null ? null : Math.round(value * 100);
   });

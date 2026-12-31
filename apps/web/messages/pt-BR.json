@@ -118,8 +118,15 @@
     "status": {
       "connecting": "Conectando à sua sessão…",
       "reconnecting": "Conexão perdida. Reconectando…",
-      "waiting": "Conectado. Aguardando dados do relay…"
+      "waiting": "Conectado. Aguardando dados do relay…",
+      "full": "Há gente demais assistindo agora. Esta página entra quando houver vaga…"
     },
+    "lastUpdate": {
+      "second": "Última atualização há {count, plural, one {# segundo} other {# segundos}}.",
+      "minute": "Última atualização há {count, plural, one {# minuto} other {# minutos}}.",
+      "hour": "Última atualização há {count, plural, one {# hora} other {# horas}}."
+    },
+    "notLive": "Esta página não está ao vivo agora. Ela mostra os últimos dados recebidos.",
     "ended": {
       "session_ended": "Esta sessão terminou.",
       "share_revoked": "O dono parou de compartilhar esta sessão.",
@@ -128,7 +135,8 @@
       "unauthorized": "Você não tem acesso a esta sessão.",
       "upgrade_required": "Esta página está desatualizada. Recarregue para continuar acompanhando.",
       "unavailable": "O endereço do servidor PitCrew não está definido, então os dados ao vivo não carregam."
-    }
+    },
+    "fuelOnly": "Este fluxo só envia combustível e adversários por enquanto. Velocidade, marcha, voltas, posições, danos e o mapa ficam em branco até esses dados chegarem."
   },
   "opponents": {
     "title": "Adversários",
@@ -152,6 +160,8 @@
     "inPit": "Box",
     "none": "—",
     "noLap": "--:--.---",
+    "pitCalls": "Chamadas de box",
+    "experimental": "Experimental",
     "undercut": "Undercut",
     "overcut": "Overcut",
     "viable": "Viável",
@@ -159,6 +169,8 @@
     "gain": "Ganho {gain}",
     "undercutPenalty": "Undercut: você para nesta volta. A penalidade da volta de saída é descontada do seu ganho.",
     "overcutPenalty": "Overcut: você permanece na pista. A penalidade da volta de saída é somada à volta de saída do carro à frente.",
+    "undercutNoPenalty": "Undercut: você para nesta volta. Nenhuma perda na volta de saída está incluída, então seu ganho real será menor.",
+    "overcutNoPenalty": "Overcut: você permanece na pista. Nenhuma perda na volta de saída está incluída para o carro à frente.",
     "maneuverReason": {
       "player_not_classified": "Você ainda não está classificado.",
       "no_car_ahead": "Não há carro à frente na classe.",
@@ -176,14 +188,15 @@
       "minute": "Última atualização há {count, plural, one {# minuto} other {# minutos}}.",
       "hour": "Última atualização há {count, plural, one {# hora} other {# horas}}."
     },
-    "outOfDate": "As chamadas de box podem estar desatualizadas."
+    "outOfDate": "Os gaps e as chamadas de box podem estar desatualizados."
   },
   "trackMap": {
     "title": "Mapa da pista",
     "waiting": "Ainda não há posições na pista neste fluxo.",
     "you": "Você",
     "others": "Adversários",
-    "schematic": "Oval esquemático, não o traçado real do circuito."
+    "schematic": "Oval esquemático, não o traçado real do circuito.",
+    "cars": "{count, plural, one {# carro} other {# carros}}"
   },
   "glance": {
     "metaTitle": "Relance · PitCrew",
@@ -195,7 +208,9 @@
     "others": "Outros pilotos",
     "noOthers": "Nenhum outro piloto neste instante.",
     "readOnly": "Somente leitura. Você está assistindo por um link.",
-    "driver": "Piloto {carIdx}"
+    "driver": "Piloto {carIdx}",
+    "fuelOnly": "Este fluxo só envia combustível por enquanto. Velocidade, marcha, volta e posição ficam em branco até esses dados chegarem.",
+    "othersUnknown": "Ainda não há dados de outros pilotos neste fluxo."
   },
   "spectator": {
     "metaTitle": "Assistir · PitCrew",

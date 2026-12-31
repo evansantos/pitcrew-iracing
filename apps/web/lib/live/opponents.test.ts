@@ -33,6 +33,8 @@ describe("formatGapSeconds", () => {
     expect(formatGapSeconds(-0.8, "en")).toBe("-0.8s");
     expect(formatGapSeconds(0, "en")).toBe("0.0s");
     expect(formatGapSeconds(null, "en")).toBe("—");
+    expect(formatGapSeconds(-0.04, "en")).toBe("0.0s");
+    expect(formatGapSeconds(-0.05, "en")).toBe("-0.1s");
   });
 
   it("uses minutes once the gap is a minute or more", () => {
@@ -44,6 +46,10 @@ describe("formatIntervalSeconds", () => {
   it("shows the interval to the car ahead, or a dash for the leader", () => {
     expect(formatIntervalSeconds(2.05, "en")).toBe("2.1s");
     expect(formatIntervalSeconds(null, "en")).toBe("—");
+  });
+
+  it("does not show a negative interval as a positive one", () => {
+    expect(formatIntervalSeconds(-36, "en")).toBe("—");
   });
 });
 
@@ -107,6 +113,27 @@ describe("opponentRows", () => {
     expect(rows.find((row) => row.isPlayer)?.label).toBe("PitCrew Dev");
     expect(rows.find((row) => row.isPlayer)?.lastLapS).toBe(92.4);
     expect(rows.find((row) => row.isPlayer)?.bestLapS).toBe(91.1);
+  });
+
+  it("keeps each class in class-position order when overall positions lag", () => {
+    // GT3 cars 4 and 5 hold overall 3 and 4, but car 5 has passed car 4.
+    const gt3 = (carIdx: number, overall: number, inClass: number) => ({
+      ...hidden,
+      carIdx,
+      overallPosition: overall,
+      classPosition: inClass,
+    });
+    const gt4 = { ...named, overallPosition: 5, classPosition: 1 };
+    const rows = opponentRows({
+      player: { ...player, overallPosition: 6, classPosition: 4 },
+      rivals: [gt3(3, 1, 1), gt3(4, 3, 3), gt3(5, 4, 2), gt4],
+      playerCarNumber: "7",
+      playerName: "PitCrew Dev",
+      playerLastLapS: null,
+      playerBestLapS: null,
+      anonymous: (carIdx) => `Driver ${carIdx}`,
+    });
+    expect(rows.map((row) => row.carIdx)).toEqual([3, 5, 4, 2, 0]);
   });
 
   it("anonymizes other drivers unless they consented", () => {
