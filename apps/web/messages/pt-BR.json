@@ -217,7 +217,7 @@
   "share": {
     "label": "Links de compartilhamento",
     "title": "Compartilhar esta sessão",
-    "fuelVisible": "Quem tiver este link vê o combustível e as voltas de combustível.",
+    "whatIsVisible": "Quem tiver este link vê esta sessão ao vivo: o nome do piloto, o carro e a pista, a velocidade, a marcha, a volta, a posição, o combustível, e os outros carros e suas posições.",
     "create": "Criar link",
     "empty": "Nenhum link ainda.",
     "codeOnce": "Passe este código a quem vai assistir. Ele aparece só agora:",

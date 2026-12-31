@@ -49,7 +49,9 @@ describe("share and relay controls", () => {
       />,
     );
     expect(
-      screen.getByText("Anyone with this link sees fuel and laps of fuel."),
+      screen.getByText(
+        /^Anyone with this link sees this session live: the driver's name, .*speed, gear, lap, position, fuel, and the other cars and their positions\.$/,
+      ),
     ).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Create link" }));
     expect(onCreate).toHaveBeenCalledOnce();

@@ -77,7 +77,7 @@ export function ShareLinks({
           {t("create")}
         </button>
       </div>
-      <p className="text-sm text-muted-foreground">{t("fuelVisible")}</p>
+      <p className="text-sm text-muted-foreground">{t("whatIsVisible")}</p>
       {failed !== null && (
         <p role="alert" className="text-sm text-destructive">
           {t(FAILED_TEXT[failed])}
