@@ -1,3 +1,5 @@
+import { UNLIMITED_TIME_CUTOFF_S } from "@pitcrew/core";
+
 /**
  * Pure display rules for the live dashboard. Components stay thin: they pick
  * a value from the store and hand it here.
@@ -134,27 +136,24 @@ export type Remaining =
   | { kind: "unknown" };
 
 /**
- * What is left of the session. Lap-limited races count laps from the lap the
- * car is on; timed sessions count down from the session clock.
+ * What is left of the session, by the sim's own count. Laps come first, as a
+ * lap race can carry a time cap too. The count can read zero while the last
+ * lap is still being driven, so zero is not shown.
  */
 export function sessionRemaining(
-  session: { laps: number | null; timeSeconds: number | null },
-  lap: number | null,
-  sessionTimeSeconds: number | null,
+  session:
+    | { timeRemainSeconds: number | null; lapsRemaining: number | null }
+    | undefined,
 ): Remaining {
-  if (session.laps !== null && lap !== null) {
-    return { kind: "laps", laps: Math.max(0, session.laps - lap) };
+  const laps = session?.lapsRemaining ?? null;
+  if (laps !== null) {
+    return laps > 0 ? { kind: "laps", laps } : { kind: "unknown" };
   }
-  if (session.timeSeconds !== null && sessionTimeSeconds !== null) {
-    return {
-      kind: "time",
-      seconds: Math.max(
-        0,
-        Math.floor(session.timeSeconds - sessionTimeSeconds),
-      ),
-    };
-  }
-  return { kind: "unknown" };
+  const seconds = session?.timeRemainSeconds ?? null;
+  // The sim gives a session without a time limit about a week.
+  return seconds === null || seconds >= UNLIMITED_TIME_CUTOFF_S
+    ? { kind: "unknown" }
+    : { kind: "time", seconds: Math.floor(seconds) };
 }
 
 /** h:mm:ss or m:ss for a session clock. */
