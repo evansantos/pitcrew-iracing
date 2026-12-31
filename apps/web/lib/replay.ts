@@ -205,15 +205,12 @@ export function cachedLapLoader(
 /**
  * True when the recording stopped before the frames read after the lap. The
  * server stores frames in batches, so a lap opened as it ends can miss its
- * last ones until the next batch. The last lap of a finished recording looks
- * the same and is read again each time it is picked.
+ * last ones until the next batch. While storage is down it can miss them all,
+ * though the lap is listed. The last lap of a finished recording looks the
+ * same and is read again each time it is picked.
  */
 function endsEarly(loaded: LoadedLap): boolean {
-  return (
-    loaded.frames.length > 0 &&
-    !loaded.truncated &&
-    loaded.after.length < NEIGHBOUR_FRAMES
-  );
+  return !loaded.truncated && loaded.after.length < NEIGHBOUR_FRAMES;
 }
 
 /** One lap's frames by session time. Frames of other laps are dropped. */
