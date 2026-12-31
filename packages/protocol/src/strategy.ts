@@ -82,6 +82,12 @@ const fuelSchema = z.discriminatedUnion("status", [
       .describe(
         "True when the fuel on board reaches the flag with the reserve.",
       ),
+    reachesFlag: z
+      .boolean()
+      .optional()
+      .describe(
+        "True when the fuel on board reaches the flag, reserve or not. With canFinish false, only part of the reserve is missing.",
+      ),
     reserveLiters: z
       .number()
       .nonnegative()

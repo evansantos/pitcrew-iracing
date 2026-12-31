@@ -589,6 +589,7 @@ describe("StrategyEngine: the numbers on the card", () => {
       litersToAdd: expect.closeTo(33.75, 6),
       lapsUntilEmpty: expect.closeTo(9.5, 6),
       canFinish: false,
+      reachesFlag: false,
       reserveLiters: expect.closeTo(1.25, 6),
       dryBeforeNextPit: false,
       assumptions: expect.arrayContaining([
@@ -605,6 +606,20 @@ describe("StrategyEngine: the numbers on the card", () => {
       lapsUntilEmpty: expect.closeTo(23.5, 6),
       canFinish: true,
     });
+  });
+
+  it("says when the flag is reached though part of the reserve is missing", () => {
+    const flags = (fuelAtOne: number) => {
+      const fuel = cardAt({ perLap: 2.5, fuelAtOne, until: 7.5 });
+      return fuel.status === "estimated"
+        ? [fuel.canFinish, fuel.reachesFlag]
+        : null;
+    };
+    // At 7.5, 16.25 L are gone and the flag takes 56.25 L more: 72.5 L at
+    // 1.0. The reserve is 1.25 L on top.
+    expect(flags(75)).toEqual([true, true]);
+    expect(flags(73.125)).toEqual([false, true]);
+    expect(flags(72.4)).toEqual([false, false]);
   });
 
   it("a car that reaches the flag only on its reserve needs a stop", () => {

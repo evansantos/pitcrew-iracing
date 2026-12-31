@@ -595,6 +595,7 @@ function fuelBlock(state: SessionStrategy, frame: RawSdkFrame): FuelBlock {
     litersToAdd: result.fuelToAddLiters,
     lapsUntilEmpty: result.lapsOfFuel,
     canFinish: result.stops.length === 0,
+    reachesFlag: result.dryOnLap === null,
     reserveLiters: result.reserveLiters,
     dryBeforeNextPit: result.dryBeforeNextPit,
     assumptions: [...assumptions],
