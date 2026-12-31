@@ -58,15 +58,16 @@ There is no sim reader in this tree. A paired relay (outside the repo) opens
    feeds each raw frame to `stepTracker` then `planFuel` in
    `@pitcrew/core`. It publishes `strategy.recommendation`. The plan keeps
    half a lap of fuel in reserve (`DEFAULT_RESERVE_LAPS`) and carries its
-   assumptions, or the reasons there is no plan. A frame with the same
-   `SessionTick` and `SessionTime` as the last one still steps the tracker
-   but publishes nothing. It also steps `stepRivals` and sends
-   `rivalReport` as the optional `rivals` block (EVA-19, keyed by
-   `CarIdx`). Undercut and overcut calls are experimental and are withheld,
-   with a reason, when the evidence is thin or the call cannot be used. No
-   out-lap penalty is measured, so `outLapPenaltyS` is 0 and the UI says
-   so. Class order is by race distance only while a race runs, otherwise by
-   `CarIdxPosition`. Web code must not call `planFuel`, `playerLapsToFlag`,
+   assumptions, or the reasons there is no plan. `canFinish` counts the
+   reserve; `reachesFlag` does not. A frame with the same `SessionTick` and
+   `SessionTime` as the last one still steps the tracker but publishes
+   nothing. It also steps `stepRivals` and sends `rivalReport` as the
+   optional `rivals` block (EVA-19, keyed by `CarIdx`). Undercut and
+   overcut calls are experimental and are withheld, with a reason, when the
+   evidence is thin or the call cannot be used. No out-lap penalty is
+   measured, so `outLapPenaltyS` is 0 and the UI says so. Class order is by
+   race distance only while a race runs, otherwise by `CarIdxPosition`. Web
+   code must not call `planFuel`, `playerLapsToFlag`,
    `timedRaceEndSeconds`, or the rival functions
    (`apps/web/lib/no-strategy-math.test.ts`).
 4. **Live UI.** Session info and strategy go to viewers through
@@ -79,8 +80,14 @@ There is no sim reader in this tree. A paired relay (outside the repo) opens
    against a real recording (EVA-9, EVA-16). The relay streams under one
    session id while each event records into its own row. Viewers of either
    row watch the relay that feeds it (`LiveHub.follow`), and share links
-   move with the recording. The browser checks live messages with
-   `parseWireMessage` (`apps/web/lib/live/connection.ts`).
+   move with the recording. Its optional `session` block carries the sim's
+   own time and laps left; web shows those and derives no clock. The
+   browser checks live messages with `parseWireMessage`
+   (`apps/web/lib/live/connection.ts`), and dates them on the viewer's
+   clock. Use `useNotLive` or `useLiveNow`
+   (`apps/web/lib/live/plan-age.ts`) for anything that shows the car, so it
+   does not look live once it is old. Message objects are strict, so deploy
+   web before the server when a wire schema gains a field.
 5. **Replay.** The replay page reads `GET /api/sessions/:id/frames`. The
    page schema leaves `frames` as `unknown[]`
    (`packages/protocol/src/api.ts`). `apps/web/lib/api.ts` keeps
@@ -110,10 +117,11 @@ Never plan fewer laps than the driver still needs.
   the player is unfinished; a dropped flag bit keeps the last checkered
   plan when RemainEx is 0.
 - Lap-limited sessions otherwise use `SessionLapsRemainEx`, read as
-  following the leader. From the leader's crossing until the player's, one
-  lap is added (`nextOwedLap`), never more than one. Whether that count
-  includes the lap in progress, and whether it follows the leader, is open
-  (EVA-63).
+  following the leader. In a race, or when the session type is unknown, one
+  lap is added from the leader's crossing until the player's
+  (`nextOwedLap`), never more than one. Outside a race position 1 is the
+  best lap, so none is added. Whether that count includes the lap in
+  progress, and whether it follows the leader, is open (EVA-63).
 - Timed sessions estimate remaining laps from the leader's and the player's
   lap times. Missing lap times return unknown, not a guessed count.
 - `planFuel` in `packages/core/src/fuel-strategy.ts` plans from that lap
@@ -284,16 +292,24 @@ earlier count, is not detected. Stable session identity is still required
 for those (EVA-10).
 
 A message the recorder could not handle (database or store error) stays
-first in a per-socket queue (`held` in `recording.ts`) and is retried with a
-growing wait. Later messages of that socket wait behind it, so frames after
-a failed `session.info` never reach the previous recording. Deleting a
-session ends its row, closes its relay (4002) and discards the open chunk
-before its objects go. A session a live relay connected with, but that no
-longer records there, answers 409: the relay needs that row to reconnect.
+first in a per-socket queue (`held` in `recording.ts`) and is retried with
+a growing wait. Later messages of that socket wait behind it, so frames
+after a failed `session.info` never reach the previous recording. A
+`session.info` with the key the socket already records is appended without
+the database. One the database refuses for good (SQLSTATE class 22 or 23,
+except the unique-key race) is logged and skipped, and the frames behind it
+wait for a corrected one. Held messages outlive the relay by ten minutes.
+`SessionRecorder.sweep()` runs every 30 seconds, retries them, and writes
+recordings that have no socket left. Deleting a session ends its row,
+closes its relay (4002) and discards the open chunk before its objects go.
+A session a live relay connected with, but that no longer records there,
+answers 409: the relay needs that row to reconnect.
 
-A share code moves with one relay session to the next event. It stays where
-it is when another connected relay still records there, and when the same
-event starts over (a Lap-restart split of a reused recording).
+A share code moves with one relay session to the next event, and spectators
+who are already watching move with it (`ShareLinkMoves`, one move at a time
+per owner). It stays where it is when another connected relay still records
+there, and when the same event starts over (a Lap-restart split of a reused
+recording).
 
 ## Hot spots
 
