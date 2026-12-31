@@ -149,6 +149,8 @@ function FuelBody({
   const toAdd = fuelToAdd(fuel.litersToAdd, fuel.canFinish, units, format);
   // An older server doesn't say whether the fuel reaches the flag at all.
   const shortOfReserve = !fuel.canFinish && fuel.reachesFlag === true;
+  const lapsCanGrow =
+    fuel.assumptions?.includes("player_laps_follow_leader_finish") === true;
   return (
     <>
       {fuel.dryBeforeNextPit === true && (
@@ -181,7 +183,7 @@ function FuelBody({
           value={t(fuel.canFinish ? "yes" : shortOfReserve ? "yesShort" : "no")}
         />
       </dl>
-      {(shortOfReserve || reserve.value > 0) && (
+      {(shortOfReserve || reserve.value > 0 || lapsCanGrow) && (
         <div className="flex flex-col gap-1 text-sm text-muted-foreground">
           {shortOfReserve && (
             <p className={cn(!dimmed && "font-medium text-foreground")}>
@@ -191,6 +193,7 @@ function FuelBody({
           {reserve.value > 0 && (
             <p>{t("reserveTarget", { amount: quantity(reserve, format) })}</p>
           )}
+          {lapsCanGrow && <p>{t("lapsCanGrow")}</p>}
         </div>
       )}
     </>

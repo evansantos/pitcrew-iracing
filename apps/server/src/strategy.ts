@@ -253,18 +253,21 @@ function rivalInfoFrom(
 }
 
 /**
- * `lapsLeft`, told whether this is a race. Session info for another
+ * Whether this frame is planned as a race. Session info for another
  * `SessionNum` says nothing about this frame's session, so that is read as a
  * race: after practice, the race's first frames can arrive before its info.
  */
-function sessionLapsLeft(state: SessionStrategy, frame: RawSdkFrame): LapsLeft {
+function isRaceFrame(state: SessionStrategy, frame: RawSdkFrame): boolean {
   const info = state.rivalInfo;
-  return lapsLeft(state.tracker, frame, {
-    isRace:
-      info === null ||
-      info.sessionNum !== frame.SessionNum ||
-      info.context.isRace,
-  });
+  return (
+    info === null ||
+    info.sessionNum !== frame.SessionNum ||
+    info.context.isRace !== false
+  );
+}
+
+function sessionLapsLeft(state: SessionStrategy, frame: RawSdkFrame): LapsLeft {
+  return lapsLeft(state.tracker, frame, { isRace: isRaceFrame(state, frame) });
 }
 
 /**
@@ -555,6 +558,28 @@ const WIRE_REASON: Record<
  * `insufficient_data`, as `planFuel` does when the median is not ready. It
  * then says why, and carries the fuel use when that is known.
  */
+/**
+ * In a lap-limited race a car behind drives until the leader finishes. A stop
+ * or slower laps by the cars ahead can still give it one lap more, which no
+ * count can know in advance. Timed races carry this from the planner.
+ */
+function lapCountFollowsLeader(
+  state: SessionStrategy,
+  frame: RawSdkFrame,
+  distance: LapsLeft,
+): boolean {
+  const player = state.tracker.options.playerCarIdx;
+  const leader = frame.CarIdxPosition?.indexOf(1) ?? -1;
+  return (
+    distance.status === "ok" &&
+    distance.kind === "laps" &&
+    isRaceFrame(state, frame) &&
+    player !== null &&
+    leader >= 0 &&
+    leader !== player
+  );
+}
+
 function fuelBlock(state: SessionStrategy, frame: RawSdkFrame): FuelBlock {
   const lapTimeS = playerLapTimeS(state.tracker);
   const distance = sessionLapsLeft(state, frame);
@@ -629,6 +654,9 @@ function fuelBlock(state: SessionStrategy, frame: RawSdkFrame): FuelBlock {
     for (const assumption of distance.assumptions ?? []) {
       assumptions.add(assumption);
     }
+  }
+  if (lapCountFollowsLeader(state, frame, distance)) {
+    assumptions.add("player_laps_follow_leader_finish");
   }
   return {
     status: "estimated",

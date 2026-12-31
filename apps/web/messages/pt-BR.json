@@ -260,6 +260,7 @@
     "dryBeforeNextPit": "O tanque seca antes de o carro chegar aos boxes.",
     "shortOfReserve": "O combustível chega à bandeirada, mas faltam {amount} para a reserva.",
     "reserveTarget": "O plano busca terminar com {amount} no tanque.",
+    "lapsCanGrow": "A contagem de voltas supõe tempos de volta constantes e nenhuma nova parada dos carros à frente. Se isso mudar, pode ser preciso combustível para mais uma volta.",
     "known": {
       "this_stint": "O consumo é deste stint.",
       "last_stint": "O consumo é do último stint."

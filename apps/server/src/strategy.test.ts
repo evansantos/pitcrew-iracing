@@ -727,7 +727,29 @@ describe("StrategyEngine: the numbers on the card", () => {
     expect(fuel).toMatchObject({
       litersRemaining: expect.closeTo(22.75, 6),
       litersToAdd: expect.closeTo(33.75, 6),
-      assumptions: expect.arrayContaining(["player_still_on_leaders_last_lap"]),
+      assumptions: expect.arrayContaining([
+        "player_still_on_leaders_last_lap",
+        "player_laps_follow_leader_finish",
+      ]),
+    });
+  });
+
+  it("says a lap race's count rests on the car ahead, except for the leader", () => {
+    const inPlace = (positions: number[]) =>
+      cardAt({
+        perLap: 2.5,
+        fuelAtOne: 40,
+        until: 7.5,
+        extra: { CarIdxPosition: positions },
+      });
+    const follows = expect.arrayContaining([
+      "player_laps_follow_leader_finish",
+    ]);
+    expect(inPlace([1, 2])).toMatchObject({ assumptions: follows });
+    expect(inPlace([2, 1])).toMatchObject({
+      assumptions: expect.not.arrayContaining([
+        "player_laps_follow_leader_finish",
+      ]),
     });
   });
 

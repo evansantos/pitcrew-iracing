@@ -297,6 +297,27 @@ describe("FuelCard amounts", () => {
     expect(card().queryByText(/aims to finish/)).toBeNull();
   });
 
+  it("says when the lap count rests on the cars ahead", () => {
+    const line = /assumes steady lap times/;
+    feed(
+      setup(),
+      estimated({
+        canFinish: true,
+        assumptions: ["player_laps_follow_leader_finish"],
+      }),
+    );
+    expect(card().getByText(line)).toBeTruthy();
+    cleanup();
+
+    feed(setup(), estimated({ assumptions: ["reserve_kept"] }));
+    expect(card().queryByText(line)).toBeNull();
+    cleanup();
+
+    // An older server sends no assumptions.
+    feed(setup(), estimated({}));
+    expect(card().queryByText(line)).toBeNull();
+  });
+
   it("says how far short of the reserve a car is that reaches the flag", () => {
     const short = estimated({
       litersToAdd: 0.55,

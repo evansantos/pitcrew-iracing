@@ -19,6 +19,7 @@ A friend opens `/<locale>/view#CODE` on a phone and follows a driver's fuel with
 ## Gotchas
 
 - The plan aims to finish with half a lap of fuel in the tank, so fuel to add is that much more than the race needs. It is shown rounded up, and the reserve rounded down. A car that reaches the flag without the full reserve reads "Yes, short of the reserve", not "Needs a stop".
+- When the lap count rests on the cars ahead, the fuel card says so: a later stop or slower laps by them can mean one more lap for the driver.
 - When nothing new has come for 10 seconds, or the view has ended, a notice at the top gives the age. Speed, gear, RPM and pedals go blank, and the rest is dimmed.
 - The plan needs two clean laps, and the lap a stream starts or a stop ends on doesn't count.
 - A plan goes old 10 seconds after the server sent it, not after it arrived. It may be the replay a late viewer gets, or have waited in a frozen page. The phone's clock may be wrong, so the live ticket's times say how far off it is. A slow ticket can make a replayed plan look older than it is, by the ticket's delay at most, and never newer.

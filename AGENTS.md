@@ -59,7 +59,9 @@ There is no sim reader in this tree. A paired relay (outside the repo) opens
    `@pitcrew/core`. It publishes `strategy.recommendation`. The plan keeps
    half a lap of fuel in reserve (`DEFAULT_RESERVE_LAPS`) and carries its
    assumptions, or the reasons there is no plan. `canFinish` counts the
-   reserve; `reachesFlag` does not. A frame with the same `SessionTick` and
+   reserve; `reachesFlag` does not. `player_laps_follow_leader_finish` marks a
+   lap count that a later stop or slower laps by the cars ahead can raise by
+   one, and the card says so. A frame with the same `SessionTick` and
    `SessionTime` as the last one still steps the tracker but publishes
    nothing. It also steps `stepRivals` and sends `rivalReport` as the
    optional `rivals` block (EVA-19, keyed by `CarIdx`). Undercut and
