@@ -5,8 +5,12 @@ import type { StrategyPayload } from "@pitcrew/protocol";
 import { useFormatter, useTranslations } from "next-intl";
 import { inWholeUnits, useOldPlanAge } from "@/lib/live/plan-age";
 import { useLive } from "@/lib/live/provider";
-import { selectStrategy, selectStrategySentAt } from "@/lib/live/selectors";
-import { displayFuel } from "@/lib/units";
+import {
+  selectStatus,
+  selectStrategy,
+  selectStrategySentAt,
+} from "@/lib/live/selectors";
+import { roundedFuel, roundedLapsOfFuel } from "@/lib/units";
 import { cn } from "@/lib/utils";
 import { Panel } from "./panel";
 
@@ -25,6 +29,7 @@ export function FuelCard({ units }: { units: UnitSystem }) {
   const t = useTranslations("fuel");
   const strategy = useLive(selectStrategy);
   const oldAge = useOldPlanAge(useLive(selectStrategySentAt));
+  const ended = useLive(selectStatus) === "ended";
 
   return (
     <Panel title={t("title")}>
@@ -32,7 +37,9 @@ export function FuelCard({ units }: { units: UnitSystem }) {
       <FuelBody
         fuel={strategy?.fuel ?? null}
         units={units}
-        dimmed={oldAge !== null}
+        // Once the view has ended nothing newer comes, and the status line
+        // above says why. Full strength would make the plan look current.
+        dimmed={oldAge !== null || ended}
       />
     </Panel>
   );
@@ -64,12 +71,32 @@ function OldPlanNotice({ age }: { age: number | null }) {
   );
 }
 
+type Fuel = StrategyPayload["fuel"];
+type FuelReason = NonNullable<
+  Extract<Fuel, { status: "insufficient_data" }>["reasons"]
+>[number];
+
+/** The sentence for each reason. Reasons a driver can't tell apart share one. */
+const REASON_TEXT = {
+  clock_not_started: "reason.clock",
+  unlimited_time: "reason.distance",
+  no_race_distance: "reason.distance",
+  leader_unknown: "reason.lapTime",
+  unknown_lap_time: "reason.lapTime",
+  no_fuel_per_lap: "insufficient",
+  too_few_sample_laps: "insufficient",
+  stale_fuel_per_lap: "reason.stale",
+  tank_below_one_lap: "reason.tank",
+  no_tank_size: "reason.tankSize",
+  invalid_input: "reason.invalid",
+} as const satisfies Record<FuelReason, string>;
+
 function FuelBody({
   fuel,
   units,
   dimmed,
 }: {
-  fuel: StrategyPayload["fuel"] | null;
+  fuel: Fuel | null;
   units: UnitSystem;
   /** Shows the numbers in the labels' gray, which stays readable. */
   dimmed: boolean;
@@ -85,48 +112,109 @@ function FuelBody({
   const tone = dimmed && "text-muted-foreground";
 
   if (fuel.status === "insufficient_data") {
+    const known = fuel.known ?? null;
+    // An older server sends no reasons. Then too few laps was the usual one.
+    const texts =
+      fuel.reasons === undefined || fuel.reasons.length === 0
+        ? (["insufficient"] as const)
+        : [...new Set(fuel.reasons.map((reason) => REASON_TEXT[reason]))];
     return (
-      <dl className={cn("grid gap-3 sm:grid-cols-2", tone)}>
-        <FuelStat label={t("onBoard")} value={onBoard} />
-        <p className="text-sm text-muted-foreground sm:col-span-2">
-          {t("insufficient")}
-        </p>
-      </dl>
+      <>
+        <dl className={cn("grid gap-3 sm:grid-cols-2 lg:grid-cols-3", tone)}>
+          <FuelStat label={t("onBoard")} value={onBoard} />
+          {known !== null && (
+            <>
+              <FuelStat
+                label={t("perLap")}
+                value={fuelAmount(known.litersPerLap, units, format)}
+              />
+              <FuelStat
+                label={t("lapsUntilEmpty")}
+                value={lapsOfFuel(known.lapsUntilEmpty, format)}
+              />
+            </>
+          )}
+        </dl>
+        <div className="flex flex-col gap-1 text-sm text-muted-foreground">
+          {known !== null && <p>{t(`known.${known.source}`)}</p>}
+          {texts.map((text) => (
+            <p key={text}>{t(text)}</p>
+          ))}
+        </div>
+      </>
     );
   }
 
+  const reserve = fuel.reserveLiters ?? 0;
   return (
-    <dl className={cn("grid gap-3 sm:grid-cols-2 lg:grid-cols-3", tone)}>
-      <FuelStat label={t("onBoard")} value={onBoard} />
-      <FuelStat
-        label={t("perLap")}
-        value={fuelAmount(fuel.litersPerLap, units, format)}
-      />
-      <FuelStat
-        label={t("toAdd")}
-        value={fuelAmount(fuel.litersToAdd, units, format)}
-      />
-      <FuelStat
-        label={t("lapsUntilEmpty")}
-        value={format.number(fuel.lapsUntilEmpty, {
-          maximumFractionDigits: 1,
-        })}
-      />
-      <FuelStat
-        label={t("canFinish")}
-        value={fuel.canFinish ? t("yes") : t("no")}
-      />
-    </dl>
+    <>
+      {fuel.dryBeforeNextPit === true && (
+        <p
+          role="alert"
+          className="rounded-lg border border-destructive px-4 py-2 text-sm font-semibold text-destructive"
+        >
+          {t("dryBeforeNextPit")}
+        </p>
+      )}
+      <dl className={cn("grid gap-3 sm:grid-cols-2 lg:grid-cols-3", tone)}>
+        <FuelStat label={t("onBoard")} value={onBoard} />
+        <FuelStat
+          label={t("perLap")}
+          value={fuelAmount(fuel.litersPerLap, units, format)}
+        />
+        <FuelStat
+          label={t("toAdd")}
+          value={fuelToAdd(fuel.litersToAdd, fuel.canFinish, units, format)}
+        />
+        <FuelStat
+          label={t("lapsUntilEmpty")}
+          value={lapsOfFuel(fuel.lapsUntilEmpty, format)}
+        />
+        <FuelStat
+          label={t("canFinish")}
+          value={fuel.canFinish ? t("yes") : t("no")}
+        />
+      </dl>
+      {reserve > 0 && (
+        <p className="text-sm text-muted-foreground">
+          {t(fuel.canFinish ? "reserveKept" : "reserveIncluded", {
+            amount: fuelAmount(reserve, units, format),
+          })}
+        </p>
+      )}
+    </>
   );
 }
 
-function fuelAmount(
+type Format = ReturnType<typeof useFormatter>;
+
+function fuelAmount(liters: number, units: UnitSystem, format: Format): string {
+  return quantity(roundedFuel(liters, units, "nearest"), format);
+}
+
+/** A car that needs a stop needs some fuel, so its amount never reads zero. */
+function fuelToAdd(
   liters: number,
+  canFinish: boolean,
   units: UnitSystem,
-  format: ReturnType<typeof useFormatter>,
+  format: Format,
 ): string {
-  const shown = displayFuel(liters, units);
-  return `${format.number(shown.value, { maximumFractionDigits: 1 })} ${shown.unit}`;
+  const { value, unit, step } = roundedFuel(liters, units, "up");
+  return quantity(
+    { value: canFinish ? value : Math.max(value, step), unit },
+    format,
+  );
+}
+
+function quantity(
+  { value, unit }: { value: number; unit: string },
+  format: Format,
+): string {
+  return `${format.number(value, { maximumFractionDigits: 2 })} ${unit}`;
+}
+
+function lapsOfFuel(laps: number, format: Format): string {
+  return format.number(roundedLapsOfFuel(laps), { maximumFractionDigits: 1 });
 }
 
 function FuelStat({ label, value }: { label: string; value: string }) {

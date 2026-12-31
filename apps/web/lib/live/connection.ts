@@ -41,6 +41,14 @@ export const LIVE_CLOSE_REASONS: Readonly<Record<number, LiveEndReason>> = {
 
 /** 1013: too many viewers, or this client fell too far behind. */
 const TRY_AGAIN_LATER = 1013;
+const TOO_MANY_VIEWERS = "too_many_viewers";
+
+/**
+ * A full session's socket opens and is closed at once. After one of those, a
+ * new socket counts as open once a message comes or it has lasted this long,
+ * so the page doesn't say it is connected on every try.
+ */
+const ADMITTED_AFTER_MS = 1_000;
 
 /**
  * How long a ticket lasts (`LIVE_TICKET_TTL_MS` in apps/server). It expires
@@ -97,10 +105,25 @@ export function startLiveConnection(
   let opened = false;
   let socket: LiveSocket | null = null;
   let timer: unknown = null;
+  let full = false;
+  let admission: unknown = null;
 
   function end(reason: LiveEndReason): void {
     stopped = true;
     options.dispatch({ type: "ended", reason });
+  }
+
+  function cancelAdmission(): void {
+    if (admission !== null) {
+      clearTimer(admission);
+      admission = null;
+    }
+  }
+
+  function admit(): void {
+    cancelAdmission();
+    full = false;
+    options.dispatch({ type: "opened" });
   }
 
   function retry(floorMs = 0): void {
@@ -163,6 +186,13 @@ export function startLiveConnection(
         return;
       }
       opened = true;
+      if (full) {
+        admission = setTimer(() => {
+          admission = null;
+          admit();
+        }, ADMITTED_AFTER_MS);
+        return;
+      }
       options.dispatch({ type: "opened" });
     };
     current.onmessage = (event) => {
@@ -177,6 +207,9 @@ export function startLiveConnection(
       }
       const parsed = parseWireMessage(input);
       if (parsed.ok) {
+        if (full) {
+          admit();
+        }
         // Backoff resets only once data flows, so a socket that opens and
         // is closed at once still backs off.
         attempt = 0;
@@ -196,10 +229,15 @@ export function startLiveConnection(
         return;
       }
       socket = null;
+      cancelAdmission();
       const reason = LIVE_CLOSE_REASONS[event.code];
       if (reason !== undefined) {
         end(reason);
         return;
+      }
+      if (event.code === TRY_AGAIN_LATER && event.reason === TOO_MANY_VIEWERS) {
+        full = true;
+        options.dispatch({ type: "full" });
       }
       retry(event.code === TRY_AGAIN_LATER ? LIVE_BACKOFF.tryAgainLaterMs : 0);
     };
@@ -217,6 +255,7 @@ export function startLiveConnection(
         clearTimer(timer);
         timer = null;
       }
+      cancelAdmission();
       const open = socket;
       socket = null;
       open?.close(1000, "client closed");

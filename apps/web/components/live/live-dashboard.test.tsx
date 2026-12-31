@@ -117,6 +117,29 @@ describe("LiveDashboard", () => {
     expect(screen.queryByText(/Connecting|Waiting/)).toBeNull();
   });
 
+  it("says why the dials are blank until a snapshot arrives", () => {
+    const { store } = setup(dashboard());
+    const note = /stay blank until that data arrives/;
+    feed(
+      store,
+      { type: "opened" },
+      { type: "message", message: live("session.info", 0) },
+    );
+    expect(screen.queryByText(note)).toBeNull();
+    feed(store, {
+      type: "message",
+      message: live("strategy.recommendation", 1),
+    });
+    expect(screen.getByText(note)).toBeTruthy();
+    feed(store, { type: "message", message: live("domain.snapshot", 2) });
+    expect(screen.queryByText(note)).toBeNull();
+    expect(
+      screen
+        .getByRole("meter", { name: "Speed" })
+        .getAttribute("aria-valuetext"),
+    ).toBe("225 km/h");
+  });
+
   it("converts to imperial units", () => {
     const { store } = setup(dashboard("imperial"));
     connect(store);
@@ -196,6 +219,30 @@ describe("LiveStatusBanner", () => {
       expect(screen.getByRole("status").textContent).toBe(text);
     }
     feed(store, { type: "ended", reason: "share_revoked" });
+    expect(screen.getByRole("alert").textContent).toBe(
+      "The owner stopped sharing this session.",
+    );
+  });
+});
+
+describe("LiveStatusBanner on a full session", () => {
+  const FULL =
+    "Too many people are watching right now. This page joins when there is room…";
+
+  it("says so on every retry, until the viewer gets in", () => {
+    const { store } = setup(<LiveStatusBanner />);
+    const banner = () => screen.getByRole("status").textContent;
+    feed(store, { type: "opened" }, { type: "full" });
+    expect(banner()).toBe(FULL);
+    feed(store, { type: "connecting", reconnect: true });
+    expect(banner()).toBe(FULL);
+    feed(store, { type: "opened" });
+    expect(banner()).toBe("Connected. Waiting for data from the relay…");
+  });
+
+  it("gives way to the reason the view ended", () => {
+    const { store } = setup(<LiveStatusBanner />);
+    feed(store, { type: "full" }, { type: "ended", reason: "share_revoked" });
     expect(screen.getByRole("alert").textContent).toBe(
       "The owner stopped sharing this session.",
     );

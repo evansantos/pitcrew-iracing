@@ -89,6 +89,7 @@ function TrackCanvas({
   othersLabel: string;
   schematic: string;
 }) {
+  const t = useTranslations("trackMap");
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
   useEffect(() => {
@@ -105,7 +106,7 @@ function TrackCanvas({
         ref={canvasRef}
         width={SIZE}
         height={SIZE}
-        className="max-w-full"
+        className="h-auto max-w-full"
         role="img"
         aria-label={`${youLabel}, ${othersLabel}`}
       />
@@ -118,7 +119,7 @@ function TrackCanvas({
         ))}
       </ul>
       <p className="text-xs text-muted-foreground">
-        {youLabel} · {othersLabel} · {cars.length} cars
+        {youLabel} · {othersLabel} · {t("cars", { count: cars.length })}
       </p>
       <p className="text-xs text-muted-foreground">{schematic}</p>
     </div>

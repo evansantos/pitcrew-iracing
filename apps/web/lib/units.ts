@@ -5,6 +5,9 @@ const METERS_PER_SECOND_TO_KMH = 3.6;
 const METERS_PER_SECOND_TO_MPH = 2.2369362920544;
 const KPA_TO_PSI = 0.14503773773;
 
+/** Keeps 73.00000000001 L from reading as 73.1, in units of the last digit. */
+const FLOAT_NOISE = 1e-6;
+
 export interface DisplayQuantity {
   value: number;
   unit: string;
@@ -19,6 +22,29 @@ export function displayFuel(
     return { value: liters / US_GALLON_IN_LITERS, unit: "gal" };
   }
   return { value: liters, unit: "L" };
+}
+
+/**
+ * Fuel cut to the decimals a card shows: 0.1 L or 0.01 gal. "up" is for fuel
+ * the car still needs, so the number on screen is never less than the plan.
+ */
+export function roundedFuel(
+  liters: number,
+  units: UnitSystem,
+  direction: "up" | "nearest",
+): DisplayQuantity & { step: number } {
+  const { value, unit } = displayFuel(liters, units);
+  const perUnit = units === "imperial" ? 100 : 10;
+  const steps =
+    direction === "up"
+      ? Math.max(0, Math.ceil(value * perUnit - FLOAT_NOISE))
+      : Math.round(value * perUnit);
+  return { value: steps / perUnit, unit, step: 1 / perUnit };
+}
+
+/** Laps of fuel to one decimal, never more than the fuel lasts. */
+export function roundedLapsOfFuel(laps: number): number {
+  return Math.floor(laps * 10 + FLOAT_NOISE) / 10;
 }
 
 export function displaySpeed(

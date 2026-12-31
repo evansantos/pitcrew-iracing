@@ -5,8 +5,13 @@ import { useTranslations } from "next-intl";
 import { buttonVariants } from "@/components/ui/button";
 
 export interface RelayDevicesProps {
-  devices: readonly ApiRelayDevice[];
+  /** Null until a load succeeds. */
+  devices: readonly ApiRelayDevice[] | null;
   pairingCode: string | null;
+  loadFailed?: boolean;
+  /** The last action, when it failed. */
+  failed?: "pair" | "revoke" | null;
+  onRetry?: () => void;
   onPair: () => void;
   onRevoke: (id: string) => void;
   pending?: boolean;
@@ -16,12 +21,15 @@ export interface RelayDevicesProps {
 export function RelayDevices({
   devices,
   pairingCode,
+  loadFailed = false,
+  failed = null,
+  onRetry,
   onPair,
   onRevoke,
   pending = false,
 }: RelayDevicesProps) {
   const t = useTranslations("relay");
-  const active = devices.filter((device) => device.revokedAt === null);
+  const active = devices?.filter((device) => device.revokedAt === null);
 
   return (
     <section aria-label={t("label")} className="flex flex-col gap-3">
@@ -37,12 +45,25 @@ export function RelayDevices({
         </button>
       </div>
       <p className="text-sm text-muted-foreground">{t("hint")}</p>
+      {failed !== null && (
+        <p role="alert" className="text-sm text-destructive">
+          {failed === "pair" ? t("pairFailed") : t("revokeFailed")}
+        </p>
+      )}
       {pairingCode !== null && (
         <p className="rounded-lg border px-3 py-2 text-sm">
           {t("codeOnce")} <strong className="font-mono">{pairingCode}</strong>
         </p>
       )}
-      {active.length === 0 ? (
+      {loadFailed && (
+        <p role="alert" className="text-sm text-destructive">
+          {t("loadFailed")}{" "}
+          <button type="button" className="underline" onClick={onRetry}>
+            {t("retry")}
+          </button>
+        </p>
+      )}
+      {active === undefined ? null : active.length === 0 ? (
         <p className="text-sm text-muted-foreground">{t("empty")}</p>
       ) : (
         <ul className="grid gap-2">
@@ -55,6 +76,7 @@ export function RelayDevices({
               <button
                 type="button"
                 className="underline"
+                disabled={pending}
                 onClick={() => onRevoke(device.id)}
               >
                 {t("revoke")}

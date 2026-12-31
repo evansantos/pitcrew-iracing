@@ -40,3 +40,10 @@ export function shareCodeFromHash(hash: string): string | null {
   const code = decoded.trim().toUpperCase();
   return SHARE_CODE.test(code) ? code : null;
 }
+
+/** The share code in what somebody typed or pasted: the code or a whole link. */
+export function shareCodeFromInput(input: string): string | null {
+  return shareCodeFromHash(
+    input.slice(input.indexOf("#") + 1).replace(/\s+/g, ""),
+  );
+}

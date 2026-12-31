@@ -6,6 +6,7 @@ import { LiveStoreProvider } from "@/lib/live/provider";
 import { createLiveStore, type LiveStore } from "@/lib/live/store";
 import { live, SESSION, snapshotWith } from "@/lib/live/test-fixtures";
 import en from "@/messages/en.json";
+import ptBR from "@/messages/pt-BR.json";
 import { TrackMap } from "./track-map";
 
 afterEach(() => {
@@ -13,10 +14,14 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function setup() {
+function setup(locale: "en" | "pt-BR" = "en") {
   const store = createLiveStore(SESSION);
   render(
-    <NextIntlClientProvider locale="en" messages={en} timeZone="UTC">
+    <NextIntlClientProvider
+      locale={locale}
+      messages={locale === "en" ? en : ptBR}
+      timeZone="UTC"
+    >
       <LiveStoreProvider store={store}>
         <TrackMap />
       </LiveStoreProvider>
@@ -81,6 +86,15 @@ describe("TrackMap", () => {
     expect(map.textContent).toContain("2 cars");
     expect(map.textContent).toMatch(/schematic/i);
     expect(map.textContent).toMatch(/not the real circuit/i);
+  });
+
+  it("counts the cars in the reader's language", () => {
+    spyCanvas();
+    const store = setup("pt-BR");
+    feed(store, live("domain.snapshot", 1));
+    expect(
+      screen.getByRole("region", { name: "Mapa da pista" }).textContent,
+    ).toContain("2 carros");
   });
 
   it("moves cars when a later snapshot changes lap distance", () => {

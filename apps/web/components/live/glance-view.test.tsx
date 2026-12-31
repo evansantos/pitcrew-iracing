@@ -85,6 +85,31 @@ describe("GlanceView", () => {
     expect(screen.queryByText("8")).toBeNull();
   });
 
+  it("doesn't claim there are no other drivers before it has any data", () => {
+    const store = setup();
+    const none = "No other drivers in this snapshot.";
+    const unknown = "No data about other drivers on this stream yet.";
+    feed(store, live("strategy.recommendation", 0, { sessionId: BOUND }));
+    expect(screen.queryByText(none)).toBeNull();
+    expect(screen.getByText(unknown)).toBeTruthy();
+    expect(screen.getByText(/sends only fuel so far/)).toBeTruthy();
+
+    const alone = live("domain.snapshot", 1, { sessionId: BOUND });
+    alone.payload = { ...alone.payload, opponents: [] };
+    feed(store, alone);
+    expect(screen.getByText(none)).toBeTruthy();
+    expect(screen.queryByText(unknown)).toBeNull();
+    expect(screen.queryByText(/sends only fuel so far/)).toBeNull();
+  });
+
+  it("keeps every label and value inside a description list", () => {
+    const store = setup();
+    feed(store, live("domain.snapshot", 0, { sessionId: BOUND }));
+    const terms = [...document.querySelectorAll("dt, dd")];
+    expect(terms.length).toBeGreaterThan(0);
+    expect(terms.filter((term) => term.closest("dl") === null)).toEqual([]);
+  });
+
   it("shows a clear error when a share link is refused", () => {
     const store = setup(null);
     act(() => {

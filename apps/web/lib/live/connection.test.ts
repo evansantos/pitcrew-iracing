@@ -172,6 +172,58 @@ describe("startLiveConnection", () => {
     expect(h.timers[0]?.ms).toBe(LIVE_BACKOFF.tryAgainLaterMs);
   });
 
+  it("keeps saying the session is full while each try is turned away", async () => {
+    const h = harness();
+    await settle();
+    h.latest().open();
+    h.latest().serverClose(1013, "too_many_viewers");
+    expect(h.store.getState().full).toBe(true);
+
+    h.timers[0]?.run();
+    await settle();
+    h.latest().open();
+    // The socket opened, but that doesn't mean there is room.
+    expect(h.store.getState().full).toBe(true);
+    expect(h.store.getState().status).toBe("reconnecting");
+    const admission = h.timers.at(-1);
+    h.latest().serverClose(1013, "too_many_viewers");
+    expect(admission?.cleared).toBe(true);
+    expect(h.store.getState().full).toBe(true);
+    expect(h.timers.at(-1)?.ms).toBeGreaterThanOrEqual(
+      LIVE_BACKOFF.tryAgainLaterMs,
+    );
+  });
+
+  it.each(["a message", "a socket that stays open"])(
+    "stops saying the session is full after %s",
+    async (sign) => {
+      const h = harness();
+      await settle();
+      h.latest().open();
+      h.latest().serverClose(1013, "too_many_viewers");
+      h.timers[0]?.run();
+      await settle();
+      h.latest().open();
+      if (sign === "a message") {
+        h.latest().send(live("domain.snapshot", 0));
+        expect(h.store.getState().snapshot).not.toBeNull();
+        expect(h.timers.at(-1)?.cleared).toBe(true);
+      } else {
+        h.timers.at(-1)?.run();
+      }
+      expect(h.store.getState().full).toBe(false);
+      expect(h.store.getState().status).toBe("open");
+    },
+  );
+
+  it("doesn't call a viewer that fell behind a full session", async () => {
+    const h = harness();
+    await settle();
+    h.latest().open();
+    h.latest().serverClose(1013, "too_slow");
+    expect(h.store.getState().full).toBe(false);
+  });
+
   it.each([
     [4004, "session_ended"],
     [4005, "share_revoked"],
