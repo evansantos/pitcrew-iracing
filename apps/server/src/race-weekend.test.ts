@@ -64,6 +64,8 @@ function frame(num: number, seconds: number, startLiters: number) {
   const laps = seconds / LAP_S;
   const lap = Math.floor(laps);
   const fuel = startLiters - laps * LITERS_PER_LAP;
+  // Real lap times differ, which is how the recorder knows a new one is in.
+  const reported = lap === 0 ? -1 : LAP_S + lap / 100;
   return {
     ...Object.fromEntries(TIRES),
     SessionTime: seconds,
@@ -83,8 +85,8 @@ function frame(num: number, seconds: number, startLiters: number) {
     Lap: lap + 1,
     LapDistPct: laps - lap,
     LapCurrentLapTime: seconds - lap * LAP_S,
-    LapLastLapTime: lap === 0 ? -1 : LAP_S,
-    LapBestLapTime: lap === 0 ? -1 : LAP_S,
+    LapLastLapTime: reported,
+    LapBestLapTime: lap === 0 ? -1 : LAP_S + 0.01,
     FuelLevel: fuel,
     FuelLevelPct: fuel / TANK_LITERS,
     TrackTemp: 30,
@@ -100,7 +102,7 @@ function frame(num: number, seconds: number, startLiters: number) {
     CarIdxLapDistPct: [laps - lap],
     CarIdxPosition: [1],
     CarIdxOnPitRoad: [false],
-    CarIdxLastLapTime: [lap === 0 ? -1 : LAP_S],
+    CarIdxLastLapTime: [reported],
     CarIdxLapCompleted: [lap],
     OilTemp: null,
   };
@@ -260,7 +262,10 @@ it("records a race weekend across a restart and replays to the same plan", async
           return { type: kind as string, payload };
         }),
     );
-    return { lines, laps: laps.json().laps as { lapNumber: number }[] };
+    return {
+      lines,
+      laps: laps.json().laps as { lapNumber: number; lapTimeSeconds: number }[],
+    };
   }
 
   const relayId = await relaySession();
@@ -307,8 +312,15 @@ it("records a race weekend across a restart and replays to the same plan", async
     ...before.sent.slice(practice),
     ...after.sent,
   ]);
-  expect(raceRecording.laps.map((lap) => lap.lapNumber).sort()).toEqual([
-    2, 3, 4, 5, 6,
+  // Row N holds the time of the lap before it.
+  expect(
+    raceRecording.laps.map((lap) => [lap.lapNumber, lap.lapTimeSeconds]),
+  ).toEqual([
+    [2, 10.01],
+    [3, 10.02],
+    [4, 10.03],
+    [5, 10.04],
+    [6, 10.05],
   ]);
 
   // The recording is a fixture: sent again, it gives the same plan.

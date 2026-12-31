@@ -105,15 +105,38 @@ test("the fuel card gives the right plan after three clean laps", {
 }, async ({ page, owner, capture }) => {
   const relay = await openShared(page, owner);
   await relay.driveTo(4.6);
-  // 3.6 laps at 2.5 L leave 31 L of 40. 16.4 laps to go need 41 L.
+  // 3.6 laps at 2.5 L leave 31 L of 40. 16.4 laps to go need 41 L, and half a
+  // lap in reserve 1.25 L more. 11.25 L is shown rounded up.
   await expectPlan(page, {
     "On board": "31 L",
     "Per lap": "2.5 L",
-    "Total fuel to add": "10 L",
+    "Total fuel to add": "11.3 L",
     "Laps of fuel": "12.4",
     "Can finish": "Needs a stop",
   });
   await capture("needs-a-stop");
+  await relay.disconnect();
+});
+
+test("the view shows speed, gear, lap, position and the other car", {
+  tag: "@watch-speed-position",
+}, async ({ page, owner, capture }) => {
+  const relay = await openShared(page, owner);
+  await relay.driveTo(2.3);
+  const view = page.getByRole("region", { name: "Glance" });
+  const stat = (label: string) =>
+    view
+      .locator("dl div")
+      .filter({ has: page.getByText(label, { exact: true }) })
+      .locator("dd");
+  // The fixture drives at 62.4 m/s, which is 224.64 km/h.
+  await expect(stat("Speed")).toContainText("225 km/h");
+  await expect(stat("Gear")).toHaveText("4");
+  await expect(stat("Lap")).toHaveText("2");
+  await expect(stat("Position")).toHaveText("P4");
+  await expect(view.getByRole("listitem").first()).toContainText("#12");
+  await expect(view).not.toContainText("No other drivers");
+  await capture("driving");
   await relay.disconnect();
 });
 
@@ -127,7 +150,7 @@ test("the plan survives the relay dropping out mid-lap", {
   await expectPlan(page, {
     "On board": "32 L",
     "Per lap": "2.5 L",
-    "Total fuel to add": "10 L",
+    "Total fuel to add": "11.3 L",
     "Laps of fuel": "12.8",
     "Can finish": "Needs a stop",
   });
@@ -138,7 +161,7 @@ test("the plan survives the relay dropping out mid-lap", {
   await expectPlan(page, {
     "On board": "31.5 L",
     "Per lap": "2.5 L",
-    "Total fuel to add": "10 L",
+    "Total fuel to add": "11.3 L",
     "Laps of fuel": "12.6",
     "Can finish": "Needs a stop",
   });
@@ -158,7 +181,7 @@ test("a plan is marked old when no newer one comes, until one does", {
   const plan = {
     "On board": "31.5 L",
     "Per lap": "2.5 L",
-    "Total fuel to add": "10 L",
+    "Total fuel to add": "11.3 L",
     "Laps of fuel": "12.6",
     "Can finish": "Needs a stop",
   };
@@ -195,7 +218,7 @@ test("a plan is marked old when no newer one comes, until one does", {
     await expectPlan(open, {
       "On board": "31 L",
       "Per lap": "2.5 L",
-      "Total fuel to add": "10 L",
+      "Total fuel to add": "11.3 L",
       "Laps of fuel": "12.4",
       "Can finish": "Needs a stop",
     });
