@@ -1305,6 +1305,25 @@ export class SessionRecorder {
     return this.splitBySocket.size;
   }
 
+  /**
+   * Test-only: how many recording epochs and epoch holds this recorder
+   * still keeps. Production code does not call this.
+   */
+  debugCounts(): { recordingEpoch: number; recordingEpochHolds: number } {
+    return {
+      recordingEpoch: this.recordingEpoch.size,
+      recordingEpochHolds: this.recordingEpochHolds.size,
+    };
+  }
+
+  /**
+   * Test-only: the in-flight tail for a session, if any. Production code
+   * does not call this.
+   */
+  debugTail(sessionId: string): Promise<void> | undefined {
+    return this.tail.get(sessionId);
+  }
+
   private async finish(
     ownerUserId: string,
     sessionId: string,
