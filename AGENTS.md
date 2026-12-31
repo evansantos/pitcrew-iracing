@@ -235,7 +235,17 @@ still needs the bump.
 
 Separately, the first `session.info` on an unkeyed connection finishes
 that original placeholder when it reuses another open recording. That
-finish is not a key change.
+finish is not a key change. If attaching or creating that key hits
+`sessions_owner_iracing_key_uidx`, the recorder uses the open row
+`findOwnedSessionByIracingKey` returns. A lap-restart split that loses
+that race routes the restart onto the winning row. The split remaps
+onto that winner only while the row is still open, using the same
+finish, split, and epoch checks as a `session.info` map. If the winner
+ends first, the split opens a fresh recording for the key. After that
+split returns, the restart frame follows the socket's current mapping
+and does not wait on the split that just finished. If the winner itself
+splits before the restart is appended, the frame goes to the recording
+that mapping now names.
 
 A later event that reuses an open key and drops `Lap` by more than two
 starts a clean recording so those two events do not mix lap rows. A
