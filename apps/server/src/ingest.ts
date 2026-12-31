@@ -313,7 +313,14 @@ export class IngestGateway {
       } else if (live.waiting.length < this.limits.burst) {
         live.waiting.push({ data, isBinary });
       } else if (!live.closed) {
-        this.reject("rate_limited", log, live);
+        // Dropping some would hide a session.info that starts another event,
+        // and what follows would go into the old one. The relay starts over.
+        log.warn({ deviceId: live.deviceId }, "relay not confirmed in time");
+        this.dropUnconfirmed(
+          live,
+          INGEST_CLOSE.tryAgainLater,
+          "try_again_later",
+        );
       }
     });
 

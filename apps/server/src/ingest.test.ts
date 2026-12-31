@@ -687,17 +687,29 @@ describe("refused messages", () => {
       expect(accepted.map(({ message }) => message.seq)).toEqual([0, 1, 2]);
     });
 
-    it("keeps only a burst of what it sends", async () => {
+    it("takes all of what it sends or nothing, so no new event goes missing", async () => {
       const { accepted, connect, gateway } = setup({ burst: 3 });
       const check = pending();
       const relay = connect(check.confirm);
-      for (let i = 0; i < 100; i += 1) {
+      const codes = closes(relay);
+      for (let i = 0; i < 3; i += 1) {
         relay.deliver(frame(sessionId, i));
       }
+      expect(codes).toEqual([]);
+      // The session.info of the next event is one too many.
+      relay.deliver(info(3));
+      expect(codes).toEqual([INGEST_CLOSE.tryAgainLater]);
+      relay.deliver(frame(sessionId, 4));
       check.resolve(true);
       await settle();
-      expect(accepted.map(({ message }) => message.seq)).toEqual([0, 1, 2]);
-      expect(gateway.metrics().rejected.rate_limited).toBe(97);
+      expect(accepted).toEqual([]);
+      expect(gateway.hasSession(sessionId)).toBe(false);
+
+      // It connects again and has room for everything.
+      const again = connect(async () => true);
+      again.deliver(frame(sessionId, 0));
+      await settle();
+      expect(accepted).toHaveLength(1);
     });
 
     it("uses nothing after a revoke, whatever the check says later", async () => {
