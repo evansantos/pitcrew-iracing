@@ -911,6 +911,71 @@ describe("StrategyEngine rivals (EVA-19)", () => {
     });
   });
 
+  describe("when a slot in session info changes", () => {
+    const base = rivalInfo().payload.drivers;
+    /** Session info with car 0's entry changed. */
+    const withCar0 = (change: Partial<(typeof base)[number]>) =>
+      rivalInfo(
+        {},
+        base.map((driver) =>
+          driver.carIdx === 0
+            ? ({ ...driver, ...change } as typeof driver)
+            : driver,
+        ),
+      );
+    /** Cars 0 and 1 each stop for 2 s; then the infos arrive. */
+    const stopsAfter = (...infos: SessionInfoMessage[]) => {
+      const engine = new StrategyEngine();
+      engine.accept(rivalInfo());
+      for (let i = 0; i < 120; i += 1) {
+        const pit = i >= 70 && i < 78;
+        engine.accept(
+          rivalFrame(i, { CarIdxOnPitRoad: [pit, pit, false, false] }),
+        );
+      }
+      for (const info of infos) {
+        engine.accept(info);
+      }
+      const rivals = engine.accept(rivalFrame(120))?.payload.rivals;
+      if (rivals?.status !== "ok") {
+        throw new Error("expected a rivals block");
+      }
+      return [0, 1].map((carIdx) => {
+        const row = rivals.rivals.find((r) => r.carIdx === carIdx);
+        return [row?.pit.stops, row?.recentPaceS === null];
+      });
+    };
+    const kept = [1, false];
+    const dropped = [0, true];
+
+    it.each([
+      ["number", { carNumber: "777" }],
+      ["class", { carClass: "GT4" }],
+      ["car", { carScreenName: "Other GT3" }],
+    ])("drops that slot's history on another %s", (_name, change) => {
+      expect(stopsAfter(withCar0(change))).toEqual([dropped, kept]);
+    });
+
+    it("keeps it through a driver swap, a repeat and a blank", () => {
+      const swapped = withCar0({ consent: true, displayName: "Second Driver" });
+      expect(stopsAfter(swapped)).toEqual([kept, kept]);
+      expect(stopsAfter(rivalInfo())).toEqual([kept, kept]);
+      expect(stopsAfter(withCar0({ carNumber: "" }))).toEqual([kept, kept]);
+    });
+
+    it("tells the next car in a slot that was empty for a while", () => {
+      const without = rivalInfo(
+        {},
+        base.filter((driver) => driver.carIdx !== 0),
+      );
+      expect(stopsAfter(without, rivalInfo())).toEqual([kept, kept]);
+      expect(stopsAfter(without, withCar0({ carNumber: "777" }))).toEqual([
+        dropped,
+        kept,
+      ]);
+    });
+  });
+
   it("ranks a class by the SDK position and makes no pit call in practice", () => {
     const engine = new StrategyEngine();
     const info = rivalInfo();

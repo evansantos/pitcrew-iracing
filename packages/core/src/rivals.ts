@@ -771,6 +771,26 @@ function forgetCar(cars: (CarTrack | null)[], idx: number): void {
 }
 
 /**
+ * Drops everything known about these slots: another car has taken each of
+ * them, and the stops, pace and stint there are not its own.
+ */
+export function forgetRivals(
+  state: RivalState,
+  slots: readonly number[],
+): RivalState {
+  const known = slots.filter((idx) => (state.cars[idx] ?? null) !== null);
+  if (known.length === 0) {
+    return state;
+  }
+  const cars = [...state.cars];
+  for (const idx of known) {
+    cars[idx] = null;
+    forgetCar(cars, idx);
+  }
+  return { ...state, cars };
+}
+
+/**
  * Snapshots local positions for cars that crossed the line this frame, on
  * this frame and the one before. Cars that started their local count over
  * this frame have no position before.

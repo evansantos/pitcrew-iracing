@@ -136,6 +136,7 @@ export {
   evaluateOvercut,
   evaluateUndercut,
   fitClassDegradation,
+  forgetRivals,
   HISTORY_LAPS,
   initialRivalState,
   MARKERS_PER_LAP,

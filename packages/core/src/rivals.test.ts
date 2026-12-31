@@ -4,6 +4,7 @@ import {
   evaluateOvercut,
   evaluateUndercut,
   fitClassDegradation,
+  forgetRivals,
   initialRivalState,
   type ManeuverInput,
   type RivalCarInfo,
@@ -1804,5 +1805,52 @@ describe("a car towed to a stall near the line", () => {
     expect(towed(3)).toBeCloseTo(6.02, 9);
     expect(towed(5)).toBeCloseTo(5.02, 9);
     expect(towed(60)).toBeCloseTo(5.02, 9);
+  });
+});
+
+describe("forgetRivals", () => {
+  it("starts a slot's stops, pace and stint over and keeps the others", () => {
+    const race = generateRivalRace({
+      hz: 2,
+      durationS: 300,
+      withLapCompleted: true,
+      cars: [0, 1, 2].map((carIdx) => ({
+        carIdx,
+        carNumber: String(carIdx),
+        carClass: "GT3",
+        startPos: 3 + 0.1 * carIdx,
+        baseLapS: 60,
+        pits: [{ entryAbs: 6.3, laneTimeS: 10, laneSpan: 0.1 }],
+      })),
+    });
+    const context: RivalContext = {
+      playerCarIdx: 0,
+      playerClass: "GT3",
+      cars: race.info,
+    };
+    const state = run(race.frames);
+    const copy = structuredClone(state);
+    const forgotten = forgetRivals(state, [1, 40]);
+    expect(state).toEqual(copy);
+    const next = stepRivals(
+      forgotten,
+      { ...(race.frames.at(-1) as RivalFrame), SessionTime: 400.5 },
+      context,
+    );
+    const rivals = ok(rivalReport(next, context)).rivals;
+    expect(rivals.find((r) => r.carIdx === 1)).toMatchObject({
+      recentPaceS: null,
+      pit: {
+        stops: 0,
+        lastStopLap: null,
+        lastPitLaneTimeS: null,
+        stintLaps: null,
+      },
+    });
+    expect(rivals.find((r) => r.carIdx === 2)).toMatchObject({
+      recentPaceS: expect.closeTo(60, 6),
+      pit: { stops: 1, lastPitLaneTimeS: expect.closeTo(10, 6) },
+    });
+    expect(forgetRivals(state, [40])).toBe(state);
   });
 });
