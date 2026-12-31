@@ -37,7 +37,12 @@
  * time and no pit-loss sample (see `advanceCar`).
  */
 
-import { CAUTION_FLAGS, median, SESSION_STATE } from "./lap-tracker.js";
+import {
+  CAUTION_FLAGS,
+  CHECKERED_FLAG,
+  median,
+  SESSION_STATE,
+} from "./lap-tracker.js";
 
 /** Distance markers per lap for timing-loop gaps. */
 export const MARKERS_PER_LAP = 100;
@@ -62,6 +67,11 @@ export const TREND_SAMPLES = 5;
 export const MIN_DEGRADATION_LAPS = 6;
 /** Least within-stint spread, sum of (stintLap - mean)^2, before a fit. */
 export const MIN_DEGRADATION_SPREAD = 2;
+/**
+ * Least laps in the current stint, once outliers are out, before a car's pace
+ * is used in a call. With fewer, one slow lap cannot be told from a slow car.
+ */
+export const MIN_PACE_LAPS = 3;
 /** Default margin an undercut or overcut must beat the interval by. */
 export const DEFAULT_MANEUVER_MARGIN_S = 0.5;
 /** Default longest window searched for the smallest viable k. */
@@ -81,6 +91,32 @@ const LAP_RECORDS = 12;
 const PIT_LOSS_SAMPLES = 5;
 const EPS = 1e-9;
 const CAUTION_MASK = Object.values(CAUTION_FLAGS).reduce((a, b) => a | b, 0);
+/**
+ * The caution bits that slow the whole field. The plain yellow bits are left
+ * out: they are usually local, and green pace goes on elsewhere.
+ */
+const FULL_COURSE_MASK =
+  CAUTION_FLAGS.RED |
+  CAUTION_FLAGS.ONE_LAP_TO_GREEN |
+  CAUTION_FLAGS.CAUTION |
+  CAUTION_FLAGS.CAUTION_WAVING;
+/** irsdk_white: the leader is on the last lap. Assumed, like the other bits. */
+const WHITE_FLAG = 0x0002;
+/** Laps a pit call needs besides the k compared: this lap and the last out lap. */
+const LAPS_AROUND_MANEUVER = 2;
+/**
+ * A lap this many standard deviations off its stint's pace is no sample of
+ * it: a spin, damage or traffic. Never closer than `MIN_OUTLIER_S`.
+ */
+const OUTLIER_SIGMAS = 3.5;
+const MIN_OUTLIER_S = 0.2;
+/** Median of |a - b| for two draws of a normal with standard deviation 1. */
+const MEDIAN_ABS_DIFFERENCE = 0.954;
+/**
+ * How long the lap counter may be a lap off the distance near the line. Past
+ * that it is not lagging a crossing: the car was towed to a stall there.
+ */
+const LAP_COUNT_LAG_S = 2;
 
 export type LapCountSource = "sdk" | "inferred";
 
@@ -113,6 +149,12 @@ export interface RivalContext {
   playerClass: string | null;
   /** Car index of the pace car, when known. It is never tracked. */
   paceCarIdx?: number | undefined;
+  /**
+   * False in practice, qualifying and warmup, where cars rank by best lap.
+   * Null when the session's type is unknown: cars rank as in a race, but no
+   * pit call is made. Taken as a race when left out.
+   */
+  isRace?: boolean | null | undefined;
 }
 
 interface Markers {
@@ -164,6 +206,8 @@ interface CarTrack {
   readonly timeS: number;
   readonly anchor: number | null;
   readonly source: LapCountSource | null;
+  /** Since when `sdkLaps` overrules the lap counter; null while they agree. */
+  readonly countOffSinceS: number | null;
   /** Valid sample on the latest frame. */
   readonly visible: boolean;
   /** `CarIdxPosition` on the latest frame; 0 when not visible. */
@@ -215,11 +259,23 @@ interface CarTrack {
 export interface RivalState {
   readonly sessionNum: number | null;
   readonly lastTimeS: number | null;
+  /** `SessionState` and `SessionFlags` of the latest frame. */
+  readonly sessionState: number | null;
+  readonly flags: number;
+  /** The checkered flag was shown, even if its bit has dropped since. */
+  readonly finished: boolean;
   readonly cars: readonly (CarTrack | null)[];
 }
 
 export function initialRivalState(): RivalState {
-  return { sessionNum: null, lastTimeS: null, cars: [] };
+  return {
+    sessionNum: null,
+    lastTimeS: null,
+    sessionState: null,
+    flags: 0,
+    finished: false,
+    cars: [],
+  };
 }
 
 function markerIndex(pos: number): number {
@@ -291,6 +347,7 @@ function freshCar(time: number, pendingRaceStart: boolean): CarTrack {
     timeS: time,
     anchor: null,
     source: null,
+    countOffSinceS: null,
     visible: false,
     position: 0,
     markers: EMPTY_MARKERS,
@@ -715,6 +772,26 @@ function forgetCar(cars: (CarTrack | null)[], idx: number): void {
 }
 
 /**
+ * Drops everything known about these slots: another car has taken each of
+ * them, and the stops, pace and stint there are not its own.
+ */
+export function forgetRivals(
+  state: RivalState,
+  slots: readonly number[],
+): RivalState {
+  const known = slots.filter((idx) => (state.cars[idx] ?? null) !== null);
+  if (known.length === 0) {
+    return state;
+  }
+  const cars = [...state.cars];
+  for (const idx of known) {
+    cars[idx] = null;
+    forgetCar(cars, idx);
+  }
+  return { ...state, cars };
+}
+
+/**
  * Snapshots local positions for cars that crossed the line this frame, on
  * this frame and the one before. Cars that started their local count over
  * this frame have no position before.
@@ -1017,7 +1094,8 @@ export function stepRivals(
   ) {
     base = initialRivalState();
   }
-  const caution = ((frame.SessionFlags ?? 0) & CAUTION_MASK) !== 0;
+  const flags = frame.SessionFlags ?? 0;
+  const caution = (flags & CAUTION_MASK) !== 0;
   const beforeRacing =
     frame.SessionState !== undefined &&
     frame.SessionState < SESSION_STATE.RACING;
@@ -1071,7 +1149,12 @@ export function stepRivals(
     if (sdkCount !== null) {
       const predicted =
         car.anchor === null ? null : car.anchor + car.localLaps + dist;
-      const laps = sdkLaps(sdkCount, dist, predicted);
+      let laps = sdkLaps(sdkCount, dist, predicted);
+      const countOffSinceS =
+        laps === sdkCount ? null : (car.countOffSinceS ?? time);
+      if (countOffSinceS !== null && time - countOffSinceS > LAP_COUNT_LAG_S) {
+        laps = sdkCount;
+      }
       const anchor = laps - car.localLaps;
       if (car.anchor !== null && anchor !== car.anchor) {
         // The counter disagrees with the wraps counted here (a missed wrap,
@@ -1086,7 +1169,7 @@ export function stepRivals(
         };
         draft.completed = [];
       }
-      car = { ...car, anchor, source: "sdk" };
+      car = { ...car, anchor, source: "sdk", countOffSinceS };
     }
     cars.push(car);
     drafts.set(idx, draft);
@@ -1159,6 +1242,12 @@ export function stepRivals(
   let next: RivalState = {
     sessionNum: frame.SessionNum ?? base.sessionNum,
     lastTimeS: time,
+    sessionState: frame.SessionState ?? null,
+    flags,
+    finished:
+      base.finished ||
+      (flags & CHECKERED_FLAG) !== 0 ||
+      (frame.SessionState ?? 0) >= SESSION_STATE.CHECKERED,
     cars,
   };
 
@@ -1267,6 +1356,59 @@ export function rivalGapS(
   return null;
 }
 
+/**
+ * `rivalGapS` as reported. A car that stands still crosses no markers, so its
+ * last crossing says less and less. It will reach its next marker no sooner
+ * than now, which puts a floor under the gap while the race runs: the gap
+ * grows as the car stands. A gap that still comes out negative means the car
+ * behind was first at the marker (the two just swapped places), and is null.
+ */
+function shownGapS(
+  state: RivalState,
+  behindIdx: number,
+  aheadIdx: number,
+): number | null {
+  const gap = rivalGapS(state, behindIdx, aheadIdx);
+  if (gap === null) {
+    return null;
+  }
+  const floor = state.finished
+    ? null
+    : standingGapS(state, behindIdx, aheadIdx);
+  const shown = floor === null ? gap : Math.max(gap, floor);
+  return shown < -EPS ? null : Math.max(0, shown);
+}
+
+/**
+ * Least gap of a car that has crossed no marker for longer than a frame gap:
+ * now minus when the car ahead passed the marker this one has yet to reach.
+ */
+function standingGapS(
+  state: RivalState,
+  behindIdx: number,
+  aheadIdx: number,
+): number | null {
+  const behind = state.cars[behindIdx];
+  const ahead = state.cars[aheadIdx];
+  const last = behind == null ? null : lastMarker(behind.markers);
+  if (
+    behind?.anchor == null ||
+    ahead?.anchor == null ||
+    behind.dist === null ||
+    last === null
+  ) {
+    return null;
+  }
+  const next = last + 1 + (behind.anchor - ahead.anchor) * MARKERS_PER_LAP;
+  const tLast = markerTime(behind.markers, last);
+  const tNext = markerTime(ahead.markers, next);
+  return tLast === null ||
+    tNext === null ||
+    behind.timeS - tLast <= MAX_SAMPLE_GAP_S
+    ? null
+    : behind.timeS - tNext;
+}
+
 /** Signed: positive when the rival is ahead of the player, negative behind. */
 function gapToPlayerS(
   state: RivalState,
@@ -1279,9 +1421,9 @@ function gapToPlayerS(
     return null;
   }
   if (rival >= player) {
-    return rivalGapS(state, playerCarIdx, carIdx);
+    return shownGapS(state, playerCarIdx, carIdx);
   }
-  const gap = rivalGapS(state, carIdx, playerCarIdx);
+  const gap = shownGapS(state, carIdx, playerCarIdx);
   return gap === null ? null : -gap;
 }
 
@@ -1332,32 +1474,121 @@ export interface DegradationModel {
   sPerLap: number;
   /** Lap time at stint lap 0, per group. */
   intercepts: ReadonlyMap<string, number>;
+  /** Laps used, outliers left out. */
   laps: number;
+  /** Laps used per group and their mean stint lap. */
+  groups: ReadonlyMap<string, { laps: number; meanStintLap: number }>;
+  /** Spread of the used laps' stint laps around their group means, squared. */
+  spread: number;
+  /** Standard deviation of one lap about the model. Null with no laps to spare. */
+  lapSdS: number | null;
+  /** Laps used beyond the numbers fitted (one per group, and the slope). */
+  spareLaps: number;
+}
+
+/** Value at half the total weight, between two values when it falls there. */
+function weightedMedian(
+  items: { value: number; weight: number }[],
+): number | null {
+  items.sort((a, b) => a.value - b.value);
+  const half = items.reduce((sum, item) => sum + item.weight, 0) / 2;
+  let sum = 0;
+  for (const [i, item] of items.entries()) {
+    sum += item.weight;
+    if (sum > half + EPS) {
+      return item.value;
+    }
+    if (sum >= half - EPS) {
+      return (item.value + (items[i + 1]?.value ?? item.value)) / 2;
+    }
+  }
+  return null;
+}
+
+function byGroup(
+  laps: readonly DegradationLap[],
+): Map<string, DegradationLap[]> {
+  const groups = new Map<string, DegradationLap[]>();
+  for (const lap of laps) {
+    const list = groups.get(lap.group);
+    if (list === undefined) {
+      groups.set(lap.group, [lap]);
+    } else {
+      list.push(lap);
+    }
+  }
+  return groups;
 }
 
 /**
- * Least squares for `lapTime = intercept[group] + sPerLap * stintLap`, one
- * slope shared by all groups. The slope is the pooled within-group
+ * The laps that follow their stint's pace. A spin or damage lap counts as
+ * green, and in plain least squares one of them moves the slope of the whole
+ * class. The first slope is the weighted median of the slopes between every
+ * two laps of a group (Theil-Sen, longer spans counting more), which such
+ * laps barely move. The lap noise comes from the same pairs, and laps too far
+ * from their group's median are left out. When that is more than a third of
+ * them, the car has no steady pace to be off, and the whole group goes:
+ * what is left would only be the half of its laps nearest each other.
+ */
+function withoutOutliers(laps: readonly DegradationLap[]): DegradationLap[] {
+  const groups = byGroup(laps);
+  const pairs: { ds: number; dt: number }[] = [];
+  for (const list of groups.values()) {
+    list.forEach((a, i) => {
+      for (const b of list.slice(i + 1)) {
+        pairs.push({ ds: b.stintLap - a.stintLap, dt: b.timeS - a.timeS });
+      }
+    });
+  }
+  const slope = weightedMedian(
+    pairs
+      .filter(({ ds }) => ds !== 0)
+      .map(({ ds, dt }) => ({ value: dt / ds, weight: Math.abs(ds) })),
+  );
+  const difference = median(
+    pairs.map(({ ds, dt }) => Math.abs(dt - (slope ?? 0) * ds)),
+  );
+  if (slope === null || difference === null) {
+    return [...laps];
+  }
+  const cut = Math.max(
+    MIN_OUTLIER_S,
+    (OUTLIER_SIGMAS * difference) / MEDIAN_ABS_DIFFERENCE,
+  );
+  return [...groups.values()].flatMap((list) => {
+    const base = median(list.map((lap) => lap.timeS - slope * lap.stintLap));
+    const steady = list.filter(
+      (lap) =>
+        base !== null &&
+        Math.abs(lap.timeS - slope * lap.stintLap - base) <= cut,
+    );
+    return 3 * steady.length >= 2 * list.length ? steady : [];
+  });
+}
+
+/**
+ * Fits `lapTime = intercept[group] + sPerLap * stintLap`, one slope shared
+ * by all groups. Laps off their stint's pace go first (`withoutOutliers`);
+ * the rest get least squares. The slope is the pooled within-group
  * regression; each intercept is its group's mean time minus slope times its
  * mean stint lap. Null below `MIN_DEGRADATION_LAPS` laps or when the
  * within-group spread of stint laps is under `MIN_DEGRADATION_SPREAD`.
  */
 export function fitClassDegradation(
-  laps: readonly DegradationLap[],
+  allLaps: readonly DegradationLap[],
 ): DegradationModel | null {
+  if (allLaps.length < MIN_DEGRADATION_LAPS) {
+    return null;
+  }
+  const laps = withoutOutliers(allLaps);
   if (laps.length < MIN_DEGRADATION_LAPS) {
     return null;
   }
-  const groups = new Map<string, DegradationLap[]>();
-  for (const lap of laps) {
-    const list = groups.get(lap.group) ?? [];
-    list.push(lap);
-    groups.set(lap.group, list);
-  }
+  const byStint = byGroup(laps);
   const means = new Map<string, { s: number; t: number }>();
   let sxx = 0;
   let sxy = 0;
-  for (const [group, list] of groups) {
+  for (const [group, list] of byStint) {
     const s = list.reduce((a, lap) => a + lap.stintLap, 0) / list.length;
     const t = list.reduce((a, lap) => a + lap.timeS, 0) / list.length;
     means.set(group, { s, t });
@@ -1371,10 +1602,53 @@ export function fitClassDegradation(
   }
   const slope = sxy / sxx;
   const intercepts = new Map<string, number>();
-  for (const [group, mean] of means) {
-    intercepts.set(group, mean.t - slope * mean.s);
+  const groups = new Map<string, { laps: number; meanStintLap: number }>();
+  let squares = 0;
+  for (const [group, list] of byStint) {
+    const mean = means.get(group) ?? { s: 0, t: 0 };
+    const intercept = mean.t - slope * mean.s;
+    intercepts.set(group, intercept);
+    groups.set(group, { laps: list.length, meanStintLap: mean.s });
+    for (const lap of list) {
+      squares += (lap.timeS - intercept - slope * lap.stintLap) ** 2;
+    }
   }
-  return { sPerLap: slope, intercepts, laps: laps.length };
+  const spareLaps = laps.length - byStint.size - 1;
+  return {
+    sPerLap: slope,
+    intercepts,
+    laps: laps.length,
+    groups,
+    spread: sxx,
+    lapSdS: spareLaps > 0 ? Math.sqrt(squares / spareLaps) : null,
+    spareLaps,
+  };
+}
+
+/**
+ * How far off the gain per lap of a maneuver can be, seconds: about a 95%
+ * bound from the scatter of the fitted laps, wider with few laps to spare
+ * (close to Student's t). The gain compares two cars' mean lap times and
+ * carries them over `|slopeLaps|` laps of tyre age with the shared slope, so
+ * both errors count. Infinite when the scatter is unknown.
+ */
+function gainUncertaintyS(
+  model: DegradationModel,
+  me: { laps: number; meanStintLap: number },
+  ahead: { laps: number; meanStintLap: number },
+  /** Tyre age compared: the car ahead's in an undercut, minus the player's in an overcut. */
+  stintLaps: number,
+): number {
+  if (model.lapSdS === null) {
+    return Number.POSITIVE_INFINITY;
+  }
+  const slopeLaps = stintLaps - ahead.meanStintLap + me.meanStintLap;
+  return (
+    2 *
+    (1 + 2 / model.spareLaps) *
+    model.lapSdS *
+    Math.sqrt(1 / me.laps + 1 / ahead.laps + slopeLaps ** 2 / model.spread)
+  );
 }
 
 export interface ManeuverInput {
@@ -1393,6 +1667,11 @@ export interface ManeuverInput {
   outLapPenaltyS: number;
   marginS: number;
   maxLaps: number;
+  /**
+   * How far off the gain can be, per lap compared. A gain must beat the
+   * interval and margin by this much too. Default 0.
+   */
+  uncertaintySPerLap?: number;
 }
 
 export interface ManeuverNumbers {
@@ -1409,7 +1688,9 @@ function maneuver(
   input: ManeuverInput,
   gain: (k: number) => number,
 ): ManeuverNumbers {
-  const viableAt = (k: number) => gain(k) > input.intervalS + input.marginS;
+  const uncertaintyS = input.uncertaintySPerLap ?? 0;
+  const viableAt = (k: number) =>
+    gain(k) - k * uncertaintyS > input.intervalS + input.marginS;
   let smallest: number | null = null;
   for (let k = 1; k <= input.maxLaps; k += 1) {
     if (viableAt(k)) {
@@ -1483,7 +1764,13 @@ export type ManeuverReason =
   | "no_gap"
   | "no_degradation_model"
   | "no_pace"
-  | "stint_unknown";
+  | "stint_unknown"
+  | "not_racing"
+  | "caution"
+  | "in_pits"
+  | "too_few_laps_left"
+  | "session_type_unknown"
+  | "distance_unknown";
 
 export type ManeuverAssumption =
   | "equal_pit_loss"
@@ -1556,6 +1843,12 @@ export interface RivalReportOptions {
   outLapPenaltyS?: number;
   marginS?: number;
   maxLaps?: number;
+  /**
+   * Laps the player still has to complete, counting the one in progress.
+   * Null when that can't be told, and then no call is made. Left out, it is
+   * not looked at.
+   */
+  lapsRemaining?: number | null;
   /** Fixes the pit loss instead of estimating it from observed stops. */
   pitLossOverrideS?: number;
 }
@@ -1598,10 +1891,52 @@ function pitStatus(car: CarTrack): PitStatus {
 }
 
 /**
+ * The last fit for a class, by the first car's laps array. Laps arrays are
+ * never changed in place, so the same arrays mean the same laps, and the fit
+ * is only worth redoing when some car completes a lap.
+ */
+const fits = new WeakMap<
+  readonly LapRecord[],
+  { from: (readonly LapRecord[])[]; model: DegradationModel | null }
+>();
+
+function classModel(
+  classCars: readonly { idx: number; car: CarTrack }[],
+): DegradationModel | null {
+  const first = classCars[0]?.car.laps;
+  if (first === undefined) {
+    return null;
+  }
+  const known = fits.get(first);
+  if (
+    known?.from.length === classCars.length &&
+    classCars.every(({ car }, i) => known.from[i] === car.laps)
+  ) {
+    return known.model;
+  }
+  const model = fitClassDegradation(
+    classCars.flatMap(({ idx, car }) =>
+      car.laps
+        .filter((lap) => lap.green && lap.stintLap !== null)
+        .map((lap) => ({
+          group: `${idx}:${lap.stint}`,
+          stintLap: lap.stintLap ?? 0,
+          timeS: lap.timeS,
+        })),
+    ),
+  );
+  fits.set(first, { from: classCars.map(({ car }) => car.laps), model });
+  return model;
+}
+
+/**
  * The report for the latest frame. Only visible, classified cars that
  * session info describes (plus the player) are ranked; the pace car is
- * never tracked. Class position is by race position when every car in the
- * class has an anchor, otherwise by overall position.
+ * never tracked. While a race runs, class position is by race position when
+ * every car in the class has an anchor. Otherwise, and before the start,
+ * after the checkered flag and outside a race, it is by overall position:
+ * distance driven says nothing about the order there. Outside a race the
+ * order is by best lap, so there are no gaps to the cars ahead in it.
  */
 export function rivalReport(
   state: RivalState,
@@ -1612,6 +1947,11 @@ export function rivalReport(
   if (playerClass === null) {
     return { status: "insufficient_data", reason: "player_class_unknown" };
   }
+  const isRace = context.isRace !== false;
+  const racing =
+    isRace &&
+    !state.finished &&
+    (state.sessionState ?? SESSION_STATE.RACING) === SESSION_STATE.RACING;
   const classOf = (idx: number): string | null =>
     idx === playerCarIdx
       ? playerClass
@@ -1633,9 +1973,10 @@ export function rivalReport(
 
   const standings = new Map<number, Standing>();
   for (const [carClass, list] of byClass) {
-    const allAnchored = list.every((entry) => entry.car.anchor !== null);
+    const byDistance =
+      racing && list.every((entry) => entry.car.anchor !== null);
     list.sort((a, b) => {
-      if (allAnchored) {
+      if (byDistance) {
         const diff = (absPos(b.car) ?? 0) - (absPos(a.car) ?? 0);
         if (diff !== 0) {
           return diff;
@@ -1657,13 +1998,15 @@ export function rivalReport(
         gapToClassLeaderS:
           rank === 0
             ? 0
-            : leader === undefined
+            : leader === undefined || !isRace
               ? null
-              : rivalGapS(state, idx, leader.idx),
+              : shownGapS(state, idx, leader.idx),
         intervalToCarAheadS:
-          ahead === undefined ? null : rivalGapS(state, idx, ahead.idx),
+          ahead === undefined || !isRace
+            ? null
+            : shownGapS(state, idx, ahead.idx),
         lapsToClassLeader:
-          abs === null || leaderAbs === null
+          abs === null || leaderAbs === null || !isRace
             ? null
             : Math.max(0, Math.floor(leaderAbs - abs + EPS)),
         recentPaceS: recentPace(car.laps),
@@ -1727,21 +2070,31 @@ export function rivalReport(
             stops: lossSamples.length,
           }
         : null;
-  const degLaps: DegradationLap[] = classCars.flatMap(({ idx, car }) =>
-    car.laps
-      .filter((lap) => lap.green && lap.stintLap !== null)
-      .map((lap) => ({
-        group: `${idx}:${lap.stint}`,
-        stintLap: lap.stintLap ?? 0,
-        timeS: lap.timeS,
-      })),
-  );
-  const model = fitClassDegradation(degLaps);
+  const model = classModel(classCars);
 
   const player = standings.get(playerCarIdx) ?? null;
   const outLapPenaltyS = options.outLapPenaltyS ?? 0;
   const marginS = options.marginS ?? DEFAULT_MANEUVER_MARGIN_S;
-  const maxLaps = options.maxLaps ?? DEFAULT_MANEUVER_MAX_LAPS;
+  const lapsLeft = options.lapsRemaining ?? null;
+  const maxLaps = Math.min(
+    options.maxLaps ?? DEFAULT_MANEUVER_MAX_LAPS,
+    lapsLeft === null ? Infinity : lapsLeft - LAPS_AROUND_MANEUVER,
+  );
+  /** Why no call can be used now, whatever the numbers say. */
+  const unusable = (target: CarTrack): ManeuverReason | null =>
+    !racing
+      ? "not_racing"
+      : (state.flags & FULL_COURSE_MASK) !== 0
+        ? "caution"
+        : playerCar?.onPit === true || target.onPit === true
+          ? "in_pits"
+          : maxLaps < 1 || (state.flags & WHITE_FLAG) !== 0
+            ? "too_few_laps_left"
+            : context.isRace === null
+              ? "session_type_unknown"
+              : options.lapsRemaining === null
+                ? "distance_unknown"
+                : null;
 
   const evaluate = (kind: "undercut" | "overcut"): ManeuverResult => {
     if (player === null || playerCar === null) {
@@ -1761,6 +2114,10 @@ export function rivalReport(
       };
     }
     const targetCarIdx = target.idx;
+    const reason = unusable(target.car);
+    if (reason !== null) {
+      return { status: "insufficient_data", reason, targetCarIdx };
+    }
     const intervalS = player.intervalToCarAheadS;
     if (intervalS === null) {
       return { status: "insufficient_data", reason: "no_gap", targetCarIdx };
@@ -1772,11 +2129,20 @@ export function rivalReport(
         targetCarIdx,
       };
     }
-    const baseMeS = model.intercepts.get(`${playerCarIdx}:${playerCar.stint}`);
-    const baseAheadS = model.intercepts.get(
-      `${targetCarIdx}:${target.car.stint}`,
-    );
-    if (baseMeS === undefined || baseAheadS === undefined) {
+    const groupMe = `${playerCarIdx}:${playerCar.stint}`;
+    const groupAhead = `${targetCarIdx}:${target.car.stint}`;
+    const baseMeS = model.intercepts.get(groupMe);
+    const baseAheadS = model.intercepts.get(groupAhead);
+    const fitMe = model.groups.get(groupMe);
+    const fitAhead = model.groups.get(groupAhead);
+    if (
+      baseMeS === undefined ||
+      baseAheadS === undefined ||
+      fitMe === undefined ||
+      fitAhead === undefined ||
+      fitMe.laps < MIN_PACE_LAPS ||
+      fitAhead.laps < MIN_PACE_LAPS
+    ) {
       return { status: "insufficient_data", reason: "no_pace", targetCarIdx };
     }
     const stintLapsMe = player.pit.stintLaps;
@@ -1788,6 +2154,12 @@ export function rivalReport(
         targetCarIdx,
       };
     }
+    const uncertaintySPerLap = gainUncertaintyS(
+      model,
+      fitMe,
+      fitAhead,
+      kind === "undercut" ? stintLapsAhead : -stintLapsMe,
+    );
     const input: ManeuverInput = {
       intervalS,
       degSPerLap: model.sPerLap,
@@ -1798,9 +2170,25 @@ export function rivalReport(
       outLapPenaltyS,
       marginS,
       maxLaps,
+      uncertaintySPerLap,
     };
     const numbers =
       kind === "undercut" ? evaluateUndercut(input) : evaluateOvercut(input);
+    // A gain that only clears the bar with luck is no call. Neither is one
+    // that falls short of it by less than an error larger than the margin.
+    const neededS = intervalS + marginS;
+    const unclear =
+      numbers.gainS > neededS
+        ? !numbers.viable
+        : uncertaintySPerLap >= marginS &&
+          numbers.gainS + uncertaintySPerLap > neededS;
+    if (unclear) {
+      return {
+        status: "insufficient_data",
+        reason: "no_degradation_model",
+        targetCarIdx,
+      };
+    }
     const targetAbs = absPos(target.car);
     const sameLap =
       playerAbs !== null && targetAbs !== null && targetAbs - playerAbs < 1;

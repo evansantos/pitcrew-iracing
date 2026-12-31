@@ -182,7 +182,9 @@
       "not_racing": "As chamadas de box só funcionam durante uma corrida.",
       "caution": "Sem chamada de box sob bandeira amarela.",
       "in_pits": "Você ou o carro à frente está no pit lane.",
-      "too_few_laps_left": "Faltam poucas voltas para funcionar."
+      "too_few_laps_left": "Faltam poucas voltas para funcionar.",
+      "session_type_unknown": "Sem chamada de box: não se sabe se esta é uma corrida.",
+      "distance_unknown": "Sem chamada de box: não se sabe quanto falta da corrida."
     },
     "lastUpdate": {
       "second": "Última atualização há {count, plural, one {# segundo} other {# segundos}}.",
