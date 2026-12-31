@@ -181,6 +181,32 @@ function spyOnRecordingAfterPendingSplit(recorder: SessionRecorder) {
   };
 }
 
+type RecorderDrain = (
+  ...args: Parameters<SessionRecorder["drain"]>
+) => ReturnType<SessionRecorder["drain"]>;
+
+type RecorderAppend = (
+  ...args: Parameters<SessionRecorder["append"]>
+) => ReturnType<SessionRecorder["append"]>;
+
+function spyOnRecorderDrain(recorder: SessionRecorder) {
+  const target = recorder as unknown as { drain: RecorderDrain };
+  const originalDrain = target.drain.bind(recorder);
+  return {
+    originalDrain,
+    spy: vi.spyOn(target, "drain"),
+  };
+}
+
+function spyOnRecorderAppend(recorder: SessionRecorder) {
+  const target = recorder as unknown as { append: RecorderAppend };
+  const originalAppend = target.append.bind(recorder);
+  return {
+    originalAppend,
+    spy: vi.spyOn(target, "append"),
+  };
+}
+
 function ingested(
   ownerUserId: string,
   deviceId: string,
@@ -5975,22 +6001,15 @@ describe("session recordings", () => {
     const drainHeld = latch();
     const drainGate = latch();
     let holdDrain = false;
-    const drainTarget = recorder as unknown as {
-      drain: (
-        ownerUserId: string,
-        sessionId: string,
-        keep: () => boolean,
-      ) => Promise<void>;
-    };
-    const originalDrain = drainTarget.drain.bind(recorder);
-    drainTarget.drain = async (ownerUserId, sessionId, keep) => {
+    const { originalDrain, spy: drainSpy } = spyOnRecorderDrain(recorder);
+    drainSpy.mockImplementation(async (ownerUserId, sessionId, keep) => {
       if (holdDrain && sessionId === session.id) {
         holdDrain = false;
         drainHeld.open();
         await drainGate.wait;
       }
       return originalDrain(ownerUserId, sessionId, keep);
-    };
+    });
     try {
       holdDrain = true;
       recorder.accept(
@@ -6087,7 +6106,7 @@ describe("session recordings", () => {
       ).toBe(true);
     } finally {
       drainGate.open();
-      drainTarget.drain = originalDrain;
+      drainSpy.mockRestore();
     }
   }, 15_000);
 
@@ -6133,22 +6152,15 @@ describe("session recordings", () => {
     const drainHeld = latch();
     const drainGate = latch();
     let holdDrain = false;
-    const drainTarget = recorder as unknown as {
-      drain: (
-        ownerUserId: string,
-        sessionId: string,
-        keep: () => boolean,
-      ) => Promise<void>;
-    };
-    const originalDrain = drainTarget.drain.bind(recorder);
-    drainTarget.drain = async (ownerUserId, sessionId, keep) => {
+    const { originalDrain, spy: drainSpy } = spyOnRecorderDrain(recorder);
+    drainSpy.mockImplementation(async (ownerUserId, sessionId, keep) => {
       if (holdDrain && sessionId === session.id) {
         holdDrain = false;
         drainHeld.open();
         await drainGate.wait;
       }
       return originalDrain(ownerUserId, sessionId, keep);
-    };
+    });
     try {
       holdDrain = true;
       recorder.accept(
@@ -6243,7 +6255,7 @@ describe("session recordings", () => {
     } finally {
       drainGate.open();
       heldMark.release();
-      drainTarget.drain = originalDrain;
+      drainSpy.mockRestore();
     }
   }, 15_000);
 
@@ -6288,34 +6300,20 @@ describe("session recordings", () => {
     const drainHeld = latch();
     const drainGate = latch();
     let holdDrain = false;
-    const drainTarget = recorder as unknown as {
-      drain: (
-        ownerUserId: string,
-        sessionId: string,
-        keep: () => boolean,
-      ) => Promise<void>;
-    };
-    const originalDrain = drainTarget.drain.bind(recorder);
-    drainTarget.drain = async (ownerUserId, sessionId, keep) => {
+    const { originalDrain, spy: drainSpy } = spyOnRecorderDrain(recorder);
+    drainSpy.mockImplementation(async (ownerUserId, sessionId, keep) => {
       if (holdDrain && sessionId === session.id) {
         holdDrain = false;
         drainHeld.open();
         await drainGate.wait;
       }
       return originalDrain(ownerUserId, sessionId, keep);
-    };
+    });
     const appendHeld = latch();
     const appendGate = latch();
     let holdAppend = false;
-    const appendTarget = recorder as unknown as {
-      append: (
-        ownerUserId: string,
-        sessionId: string,
-        line: string,
-      ) => Promise<void>;
-    };
-    const originalAppend = appendTarget.append.bind(recorder);
-    appendTarget.append = async (ownerUserId, sessionId, line) => {
+    const { originalAppend, spy: appendSpy } = spyOnRecorderAppend(recorder);
+    appendSpy.mockImplementation(async (ownerUserId, sessionId, line) => {
       await originalAppend(ownerUserId, sessionId, line);
       if (
         holdAppend &&
@@ -6326,7 +6324,7 @@ describe("session recordings", () => {
         appendHeld.open();
         await appendGate.wait;
       }
-    };
+    });
     try {
       holdDrain = true;
       recorder.accept(
@@ -6362,10 +6360,7 @@ describe("session recordings", () => {
           ingested(owner.id, device.id, rawFrame(other.id, seq, lap, time)),
         );
       }
-      const tails = recorder as unknown as {
-        tail: Map<string, Promise<void>>;
-      };
-      await tails.tail.get(other.id);
+      await recorder.debugTail(other.id);
       holdAppend = true;
       drainGate.open();
       await appendHeld.wait;
@@ -6431,8 +6426,8 @@ describe("session recordings", () => {
     } finally {
       drainGate.open();
       appendGate.open();
-      drainTarget.drain = originalDrain;
-      appendTarget.append = originalAppend;
+      drainSpy.mockRestore();
+      appendSpy.mockRestore();
     }
   }, 15_000);
 

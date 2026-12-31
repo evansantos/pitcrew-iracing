@@ -1316,6 +1316,14 @@ export class SessionRecorder {
     };
   }
 
+  /**
+   * Test-only: the in-flight tail for a session, if any. Production code
+   * does not call this.
+   */
+  debugTail(sessionId: string): Promise<void> | undefined {
+    return this.tail.get(sessionId);
+  }
+
   private async finish(
     ownerUserId: string,
     sessionId: string,
