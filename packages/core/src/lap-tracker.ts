@@ -1221,8 +1221,10 @@ function sessionTagsDiffer(left: number | null, right: number | null): boolean {
  * clears everything measured in the old session: the fuel median, the refuel
  * low, the player's lap times, every car's clock, the checkered flag and the
  * retained checkered plan. A missing `SessionNum` keeps the last known
- * session. Options stay, and stint numbers keep counting up so events stay
- * unique.
+ * session, unless only one side has a tag and the session clock went
+ * back: that mixed-tag clock reset is a new session. A running clock
+ * across tagged and untagged frames stays one session. Options stay, and
+ * stint numbers keep counting up so events stay unique.
  */
 export function stepTracker(
   state: LapTrackerState,
@@ -1368,7 +1370,19 @@ export function stepTracker(
   // A missing SessionNum is not a new session. Compare the frame tag, not
   // the preserved last valid session, so an omitted SessionNum cannot look
   // like a change away from a pending formation tag.
-  if (state.started && sessionTagsDiffer(frameSessionNum, previousSessionNum)) {
+  // Direct callers can mix tagged and untagged frames. If only one side
+  // has a tag and the session clock went back, that is a new session:
+  // otherwise the old lap times and fuel median would carry over. A
+  // running clock across the untagged part stays one session.
+  const mixedTagClockReset =
+    (frameSessionNum === null) !== (previousSessionNum === null) &&
+    last !== null &&
+    time < last.timeS;
+  if (
+    state.started &&
+    (sessionTagsDiffer(frameSessionNum, previousSessionNum) ||
+      mixedTagClockReset)
+  ) {
     breakReason = "session_change";
   } else if (last !== null) {
     const dt = time - last.timeS;
@@ -1401,7 +1415,10 @@ export function stepTracker(
       // Keep a formation observation already recorded for this SessionNum
       // on invalid frames. An observation from the old session is dropped.
       // Compare against the frame tag, not the preserved last valid
-      // session. A null tag is kept: it is not a different session.
+      // session. A mixed-tag clock reset can fire session_change on an
+      // untagged frame, so frameSessionNum can be null here. A null tag
+      // is kept: it is not a different session, and the pending formation
+      // tag stays until a later tagged frame.
       sawNonRacing =
         state.sawNonRacing &&
         !sessionTagsDiffer(state.sawNonRacingSessionNum, frameSessionNum);
