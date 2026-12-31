@@ -121,6 +121,12 @@
       "waiting": "Connected. Waiting for data from the relay…",
       "full": "Too many people are watching right now. This page joins when there is room…"
     },
+    "lastUpdate": {
+      "second": "Last update {count, plural, one {# second} other {# seconds}} ago.",
+      "minute": "Last update {count, plural, one {# minute} other {# minutes}} ago.",
+      "hour": "Last update {count, plural, one {# hour} other {# hours}} ago."
+    },
+    "notLive": "This page isn't live now. It shows the last data received.",
     "ended": {
       "session_ended": "This session has ended.",
       "share_revoked": "The owner stopped sharing this session.",

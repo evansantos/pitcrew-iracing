@@ -3,6 +3,7 @@
 import { useFormatter, useLocale, useTranslations } from "next-intl";
 import { formatLapTime } from "@/lib/format";
 import { isPersonalBest, lapDelta } from "@/lib/live/dashboard";
+import { useNotLive } from "@/lib/live/plan-age";
 import { useLive } from "@/lib/live/provider";
 import {
   selectBestLapSeconds,
@@ -26,6 +27,7 @@ export function LapTimes() {
   const incidents = useLive(selectIncidentCount);
   const last = useLive(selectLastLapSeconds);
   const best = useLive(selectBestLapSeconds);
+  const dimmed = useNotLive();
 
   const none = t("noValue");
   const lapTime = (seconds: number | null) =>
@@ -35,7 +37,12 @@ export function LapTimes() {
 
   return (
     <Panel title={t("lapTimes")}>
-      <dl className="grid grid-cols-2 gap-x-4 gap-y-3 sm:grid-cols-4">
+      <dl
+        className={cn(
+          "grid grid-cols-2 gap-x-4 gap-y-3 sm:grid-cols-4",
+          dimmed && "text-muted-foreground",
+        )}
+      >
         <Stat
           label={t("lap")}
           value={lap === null ? none : format.number(lap)}
@@ -55,7 +62,12 @@ export function LapTimes() {
           }
         />
       </dl>
-      <dl className="grid grid-cols-2 gap-4">
+      <dl
+        className={cn(
+          "grid grid-cols-2 gap-4",
+          dimmed && "text-muted-foreground",
+        )}
+      >
         <div className="flex flex-col gap-1">
           <dt className="text-xs text-muted-foreground">{t("lastLap")}</dt>
           <dd className="flex flex-wrap items-baseline gap-2">
@@ -78,7 +90,7 @@ export function LapTimes() {
             <dd
               className={cn(
                 "font-mono text-sm tabular-nums",
-                delta > 0 ? "text-destructive" : "text-green-600",
+                !dimmed && (delta > 0 ? "text-destructive" : "text-green-600"),
               )}
             >
               {formatDelta(delta, locale)}
@@ -121,6 +133,7 @@ export function LapProgress() {
       ? null
       : Math.round(state.snapshot.lapDistPct * 100),
   );
+  const dimmed = useNotLive();
   const value = percent ?? 0;
   return (
     <div
@@ -137,7 +150,10 @@ export function LapProgress() {
       className="h-1.5 overflow-hidden rounded-full bg-muted"
     >
       <span
-        className="block h-full origin-left bg-primary"
+        className={cn(
+          "block h-full origin-left",
+          dimmed ? "bg-muted-foreground" : "bg-primary",
+        )}
         style={{ transform: `scaleX(${value / 100})` }}
       />
     </div>

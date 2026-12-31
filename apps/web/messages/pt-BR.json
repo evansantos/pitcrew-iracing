@@ -121,6 +121,12 @@
       "waiting": "Conectado. Aguardando dados do relay…",
       "full": "Há gente demais assistindo agora. Esta página entra quando houver vaga…"
     },
+    "lastUpdate": {
+      "second": "Última atualização há {count, plural, one {# segundo} other {# segundos}}.",
+      "minute": "Última atualização há {count, plural, one {# minuto} other {# minutos}}.",
+      "hour": "Última atualização há {count, plural, one {# hora} other {# horas}}."
+    },
+    "notLive": "Esta página não está ao vivo agora. Ela mostra os últimos dados recebidos.",
     "ended": {
       "session_ended": "Esta sessão terminou.",
       "share_revoked": "O dono parou de compartilhar esta sessão.",

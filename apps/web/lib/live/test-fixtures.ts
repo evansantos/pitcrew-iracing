@@ -32,7 +32,7 @@ function fixture<T extends WireMessage["type"]>(
 
 export const SESSION = "session-1";
 
-/** The fixture restamped as the server sends it: stream "live", new seq. */
+/** The fixture restamped as the server sends it: stream "live", new seq, now. */
 export function live<T extends WireMessage["type"]>(
   type: T,
   seq: number,
@@ -54,6 +54,7 @@ export function live<T extends WireMessage["type"]>(
     ...structuredClone(base),
     streamId: "live",
     seq,
+    sentAt: new Date().toISOString(),
     sessionId: overrides.sessionId ?? SESSION,
   };
 }

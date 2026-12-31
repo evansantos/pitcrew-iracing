@@ -21,6 +21,7 @@ import {
   selectPlayerCarNumber,
   selectPlayerOwnName,
   selectRivals,
+  selectStatus,
   selectStrategySentAt,
 } from "@/lib/live/selectors";
 import { cn } from "@/lib/utils";
@@ -77,7 +78,8 @@ function OpponentsReady({ rivals }: { rivals: OkRivals }) {
   const bestLapS = useLive(selectBestLapSeconds);
   const [carClass, setCarClass] = useState("all");
   const oldAge = useOldPlanAge(useLive(selectStrategySentAt));
-  const dimmed = oldAge !== null;
+  const ended = useLive(selectStatus) === "ended";
+  const dimmed = oldAge !== null || ended;
 
   const rows = useMemo(
     () =>
