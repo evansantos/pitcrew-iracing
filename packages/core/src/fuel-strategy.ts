@@ -18,6 +18,8 @@ export interface FuelPerLapSample {
   laps: number;
   /** The last lap that fed the median. */
   lastSampleLap: number;
+  /** Which laps `liters` comes from. Defaults to the whole stint. */
+  basis?: "stint" | "recent";
 }
 
 /** Where a car is on its lap, and how long its laps take. */
@@ -51,7 +53,10 @@ export interface FuelStrategyInput {
   tankLiters: number;
   fuelPerLap: FuelPerLapSample | null;
   distance: RaceDistance;
-  /** Fuel to keep in the tank at every point. Defaults to 0. */
+  /**
+   * Fuel to keep in the tank at every point. Defaults to 0. Not asked for on
+   * the last lap when the fuel on board reaches the flag.
+   */
   reserveLiters?: number;
   /** Pit-lane loss measured from this driver's own stops at this track. */
   pitLaneLossS?: number | null;
@@ -75,6 +80,7 @@ export type InsufficientReason =
 /** Stated with every plan so the UI and the AI can explain where it came from. */
 export type FuelAssumption =
   | "fuel_per_lap_is_stint_median"
+  | "fuel_per_lap_is_recent_laps"
   | "reserve_kept"
   | "timed_race_ends_at_leader_first_crossing_after_zero"
   | "player_laps_follow_leader_finish"
@@ -102,9 +108,11 @@ export interface FuelPlan {
   lapsRemaining: number;
   /** Fuel to reach the flag from here, reserve included. */
   fuelToFinishLiters: number;
+  /** Reserve this plan keeps. Zero on a last lap the fuel on board covers. */
+  reserveLiters: number;
   /** Fuel to add across all stops. Zero when no stop is needed. */
   fuelToAddLiters: number;
-  /** Laps the fuel on board lasts, reserve held back. */
+  /** Laps the fuel on board lasts, down to an empty tank. */
   lapsOfFuel: number;
   /** The lap on which the tank runs dry. Null when the fuel on board reaches the flag. */
   dryOnLap: number | null;
@@ -122,6 +130,38 @@ export interface FuelInsufficient {
 export type FuelStrategyResult = FuelPlan | FuelInsufficient;
 
 const EPSILON = 1e-9;
+
+/** Green laps needed behind a median before it is planned on. */
+export const MIN_SAMPLE_LAPS = 2;
+
+/**
+ * Reserve the live plan keeps, in laps of fuel. A plan aimed at the median
+ * alone runs dry about as often as not. In simulated races with 3% fuel
+ * noise per lap the worst shortage was about 0.4 lap.
+ */
+export const DEFAULT_RESERVE_LAPS = 0.5;
+
+/**
+ * Share of the reserve that may be missing before a stop is planned. Fuel
+ * drifts by a few hundredths of a liter after every fill, and that must not
+ * call for another stop. With the default reserve this is 0.1 lap, which
+ * leaves the 0.4 lap the reserve is there for.
+ */
+export const RESERVE_TOLERANCE = 0.2;
+
+/**
+ * `DEFAULT_RESERVE_LAPS` in liters, smaller when the tank holds less than a
+ * lap and the reserve, so a small tank still gets a plan.
+ */
+export function defaultReserveLiters(
+  litersPerLap: number,
+  tankLiters: number,
+): number {
+  return Math.max(
+    0,
+    Math.min(DEFAULT_RESERVE_LAPS * litersPerLap, tankLiters - litersPerLap),
+  );
+}
 
 /**
  * Leader line crossings left, assuming the race ends at the leader's first
@@ -163,8 +203,8 @@ function isFraction(value: number): boolean {
 }
 
 export function planFuel(input: FuelStrategyInput): FuelStrategyResult {
-  const reserve = input.reserveLiters ?? 0;
-  const minSampleLaps = input.minSampleLaps ?? 2;
+  const askedReserve = input.reserveLiters ?? 0;
+  const minSampleLaps = input.minSampleLaps ?? MIN_SAMPLE_LAPS;
   const maxSampleAgeLaps = input.maxSampleAgeLaps ?? 3;
   const reasons: InsufficientReason[] = [];
 
@@ -176,8 +216,8 @@ export function planFuel(input: FuelStrategyInput): FuelStrategyResult {
     Number.isFinite(input.tankLiters) &&
     input.tankLiters > 0 &&
     input.fuelLiters <= input.tankLiters + EPSILON &&
-    isFiniteNonNegative(reserve) &&
-    reserve < input.tankLiters &&
+    isFiniteNonNegative(askedReserve) &&
+    askedReserve < input.tankLiters &&
     (input.distance.kind === "laps"
       ? Number.isInteger(input.distance.lapsRemaining) &&
         input.distance.lapsRemaining >= 0
@@ -199,7 +239,7 @@ export function planFuel(input: FuelStrategyInput): FuelStrategyResult {
     if (input.currentLap - sample.lastSampleLap > maxSampleAgeLaps) {
       reasons.push("stale_fuel_per_lap");
     }
-    if (sample.liters > input.tankLiters - reserve) {
+    if (sample.liters > input.tankLiters - askedReserve + EPSILON) {
       reasons.push("tank_below_one_lap");
     }
   }
@@ -243,12 +283,19 @@ export function planFuel(input: FuelStrategyInput): FuelStrategyResult {
   }
 
   const perLap = sample.liters;
-  const position = input.currentLap + input.player.lapFraction;
   const distanceLaps = Math.max(0, lapsRemaining - input.player.lapFraction);
+  // On the last lap, or with the flag taken, the next line is the finish: a
+  // stop for reserve alone is pointless. A car that is short, as one stopped
+  // in a stall past the line can be, is still told to take the reserve too.
+  const reserve =
+    lapsRemaining <= 1 && input.fuelLiters + EPSILON >= distanceLaps * perLap
+      ? 0
+      : askedReserve;
+  const tolerance = reserve * RESERVE_TOLERANCE + EPSILON;
+  const position = input.currentLap + input.player.lapFraction;
   const finish = position + distanceLaps;
   const fuelToFinish = distanceLaps * perLap + reserve;
-  const usable = Math.max(0, input.fuelLiters - reserve);
-  const lapsOfFuel = usable / perLap;
+  const lapsOfFuel = input.fuelLiters / perLap;
   const dryPosition = position + lapsOfFuel;
   const dryOnLap =
     dryPosition + EPSILON >= finish ? null : Math.floor(dryPosition);
@@ -263,7 +310,7 @@ export function planFuel(input: FuelStrategyInput): FuelStrategyResult {
   const stops: FuelStop[] = [];
   let at = position;
   let fuel = input.fuelLiters;
-  while ((finish - at) * perLap + reserve > fuel + EPSILON) {
+  while ((finish - at) * perLap + reserve > fuel + tolerance) {
     const reach = at + Math.max(0, fuel - reserve) / perLap;
     // Pit at the last line crossing the car can reach, but always after `at`.
     let stopAt = Math.floor(reach + EPSILON);
@@ -286,7 +333,11 @@ export function planFuel(input: FuelStrategyInput): FuelStrategyResult {
     fuel = arriving + add;
   }
 
-  assumptions.push("fuel_per_lap_is_stint_median");
+  assumptions.push(
+    sample.basis === "recent"
+      ? "fuel_per_lap_is_recent_laps"
+      : "fuel_per_lap_is_stint_median",
+  );
   if (reserve > 0) {
     assumptions.push("reserve_kept");
   }
@@ -303,7 +354,9 @@ export function planFuel(input: FuelStrategyInput): FuelStrategyResult {
     distanceLaps,
     lapsRemaining,
     fuelToFinishLiters: fuelToFinish,
-    fuelToAddLiters: Math.max(0, fuelToFinish - input.fuelLiters),
+    reserveLiters: reserve,
+    fuelToAddLiters:
+      stops.length === 0 ? 0 : Math.max(0, fuelToFinish - input.fuelLiters),
     lapsOfFuel,
     dryOnLap,
     dryBeforeNextPit,

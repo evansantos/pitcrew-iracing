@@ -190,12 +190,19 @@ describe("StrategyEngine", () => {
     expect(inPit.status).toBe("estimated");
     expect(inPit.litersPerLap).toBeCloseTo(2, 6);
 
-    // Out of the pits: a new stint, no green lap yet, so no estimate.
+    // Out of the pits: a new stint, no green lap yet, so no estimate. The
+    // last stint's 2 L a lap is still known.
     const outLap = at(messages, 6.5).payload.fuel;
     expect(outLap).toEqual({
       status: "insufficient_data",
       litersRemaining: expect.any(Number),
       litersPerLap: null,
+      reasons: ["no_fuel_per_lap"],
+      known: {
+        litersPerLap: expect.closeTo(2, 6),
+        lapsUntilEmpty: expect.closeTo(outLap.litersRemaining / 2, 6),
+        source: "last_stint",
+      },
     });
 
     // Laps 6 and 7 at 2.5 L. The 2 L laps are gone from the median.
@@ -488,9 +495,10 @@ describe("StrategyEngine: end of session and session changes", () => {
 
     // First estimate after two green race laps, 3600 s left. 90 s laps for
     // both cars: about 41 laps at 3 L, 123 L, with about 73.8 L on board.
+    // Half a lap of reserve is 1.5 L more.
     expect(clean?.payload.fuel).toMatchObject({
       status: "estimated",
-      litersToAdd: expect.closeTo(49.17, 1),
+      litersToAdd: expect.closeTo(50.67, 1),
     });
     expect(first?.payload.fuel).toEqual(clean?.payload.fuel);
     const tracker = afterPractice.trackerFor(SESSION);
@@ -524,6 +532,401 @@ describe("StrategyEngine: end of session and session changes", () => {
     for (const message of messages.values()) {
       expect(message?.payload.fuel.status).toBe("insufficient_data");
     }
+  });
+});
+
+describe("StrategyEngine: the numbers on the card", () => {
+  interface CardInput {
+    perLap: number;
+    /** Fuel at progress 1, the start of lap 1. */
+    fuelAtOne: number;
+    until: number;
+    tank?: number;
+    extra?: Partial<RawSdkFrame>;
+    info?: SessionInfoMessage;
+  }
+
+  /** The player leads, no stop, `perLap` liters on every lap. */
+  function cardAt(
+    { perLap, fuelAtOne, until, tank = TANK, extra, info }: CardInput,
+    engine = new StrategyEngine(),
+  ) {
+    engine.accept(info ?? sessionInfo(1));
+    let message: StrategyMessage | null = null;
+    const frames = Math.round((until - 0.98) / STEP);
+    for (let i = 0; i <= frames; i += 1) {
+      const progress = 0.98 + i * STEP;
+      const fuel = fuelAtOne - perLap * (progress - 1);
+      message = engine.accept(
+        frame({
+          i,
+          progress,
+          fuel,
+          onPit: false,
+          extra: { FuelLevelPct: fuel / tank, ...extra },
+        }),
+      );
+    }
+    expect(strategyMessageSchema.safeParse(message).success).toBe(true);
+    if (message === null) {
+      throw new Error("no recommendation");
+    }
+    return message.payload.fuel;
+  }
+
+  // The frame builder counts RACE_LAPS - lap to go, so at 7.5 it is
+  // 30 - 7 = 23 laps with the one in progress, 22.5 laps of distance.
+
+  it("mid-lap, a car that needs a stop", () => {
+    // 40 L at 1.0 and 2.5 L a lap: 40 - 6.5 * 2.5 = 23.75 L at 7.5. The
+    // flag is 22.5 laps away, 56.25 L, plus 1.25 L for half a lap of
+    // reserve: 57.5 - 23.75 = 33.75 L. 23.75 L last 9.5 laps.
+    const fuel = cardAt({ perLap: 2.5, fuelAtOne: 40, until: 7.5 });
+    expect(fuel).toEqual({
+      status: "estimated",
+      litersRemaining: expect.closeTo(23.75, 6),
+      litersPerLap: expect.closeTo(2.5, 6),
+      litersToAdd: expect.closeTo(33.75, 6),
+      lapsUntilEmpty: expect.closeTo(9.5, 6),
+      canFinish: false,
+      reachesFlag: false,
+      reserveLiters: expect.closeTo(1.25, 6),
+      dryBeforeNextPit: false,
+      assumptions: expect.arrayContaining([
+        "reserve_kept",
+        "stops_as_late_as_possible",
+      ]),
+    });
+  });
+
+  it("mid-lap, a car that reaches the flag with the reserve", () => {
+    // 75 L at 1.0 is 58.75 L at 7.5, 1.25 L over the 57.5 L it takes.
+    expect(cardAt({ perLap: 2.5, fuelAtOne: 75, until: 7.5 })).toMatchObject({
+      litersToAdd: 0,
+      lapsUntilEmpty: expect.closeTo(23.5, 6),
+      canFinish: true,
+    });
+  });
+
+  it("says when the flag is reached though part of the reserve is missing", () => {
+    const flags = (fuelAtOne: number) => {
+      const fuel = cardAt({ perLap: 2.5, fuelAtOne, until: 7.5 });
+      return fuel.status === "estimated"
+        ? [fuel.canFinish, fuel.reachesFlag]
+        : null;
+    };
+    // At 7.5, 16.25 L are gone and the flag takes 56.25 L more: 72.5 L at
+    // 1.0. The reserve is 1.25 L on top.
+    expect(flags(75)).toEqual([true, true]);
+    expect(flags(73.125)).toEqual([false, true]);
+    expect(flags(72.4)).toEqual([false, false]);
+  });
+
+  it("a car that reaches the flag only on its reserve needs a stop", () => {
+    // 73 L at 1.0 is 56.75 L at 7.5: over the 56.25 L to the flag, but
+    // 0.75 L short of the reserve.
+    expect(cardAt({ perLap: 2.5, fuelAtOne: 73, until: 7.5 })).toMatchObject({
+      litersToAdd: expect.closeTo(0.75, 6),
+      canFinish: false,
+    });
+    // 0.05 L short of it is not worth a stop, and none is asked for.
+    expect(cardAt({ perLap: 2.5, fuelAtOne: 73.7, until: 7.5 })).toMatchObject({
+      litersToAdd: 0,
+      canFinish: true,
+    });
+  });
+
+  it("says when the tank runs dry before the next chance to pit", () => {
+    // 17 L at 1.0 is 0.75 L at 7.5: 0.3 lap of fuel, 0.5 lap to the line.
+    expect(cardAt({ perLap: 2.5, fuelAtOne: 17, until: 7.5 })).toMatchObject({
+      lapsUntilEmpty: expect.closeTo(0.3, 6),
+      canFinish: false,
+      dryBeforeNextPit: true,
+    });
+  });
+
+  it("still plans with a tank of barely more than a lap", () => {
+    // 3 L tank, 2.5 L a lap. Only 0.5 L is left for a reserve.
+    expect(
+      cardAt({
+        perLap: 2.5,
+        fuelAtOne: 17.5,
+        until: 7.5,
+        tank: 3,
+        extra: { FuelLevelPct: 1.25 / 3 },
+      }),
+    ).toMatchObject({
+      status: "estimated",
+      reserveLiters: expect.closeTo(0.5, 6),
+    });
+  });
+
+  it("gives the fuel use and the reason when the race distance is unknown", () => {
+    const open = {
+      SessionLapsRemainEx: 32767,
+      SessionTimeRemain: SDK_UNLIMITED_TIME,
+    };
+    expect(
+      cardAt({ perLap: 2.5, fuelAtOne: 40, until: 7.5, extra: open }),
+    ).toEqual({
+      status: "insufficient_data",
+      litersRemaining: expect.closeTo(23.75, 6),
+      litersPerLap: null,
+      reasons: ["unlimited_time"],
+      known: {
+        litersPerLap: expect.closeTo(2.5, 6),
+        lapsUntilEmpty: expect.closeTo(9.5, 6),
+        source: "this_stint",
+      },
+    });
+    // On the first lap nothing is known yet.
+    expect(
+      cardAt({ perLap: 2.5, fuelAtOne: 40, until: 1.5, extra: open }),
+    ).toMatchObject({
+      reasons: ["unlimited_time", "no_fuel_per_lap"],
+      known: null,
+    });
+    // One green lap, and no readable tank size.
+    expect(
+      cardAt({
+        perLap: 2.5,
+        fuelAtOne: 40,
+        until: 2.5,
+        extra: { FuelLevelPct: 0 },
+      }),
+    ).toMatchObject({ reasons: ["no_tank_size"] });
+    expect(cardAt({ perLap: 2.5, fuelAtOne: 40, until: 2.5 })).toMatchObject({
+      reasons: ["too_few_sample_laps"],
+    });
+  });
+
+  it("adds the lap a follower still owes, and says so", () => {
+    // Car 0 leads by 0.2 lap. At 7.9 it is at 8.1, so the count is
+    // 30 - 8 = 22, while the player has 23 laps with the one in progress:
+    // 22.1 laps, 55.25 L, plus 1.25 L. 40 - 6.9 * 2.5 = 22.75 L on board.
+    const engine = new StrategyEngine();
+    engine.accept(sessionInfo(1));
+    let fuel: StrategyMessage["payload"]["fuel"] | undefined;
+    for (let i = 0; i <= 173; i += 1) {
+      const progress = 0.98 + i * STEP;
+      const liters = 40 - 2.5 * (progress - 1);
+      fuel = engine.accept(
+        frame({
+          i,
+          progress,
+          fuel: liters,
+          onPit: false,
+          extra: {
+            SessionLapsRemainEx: RACE_LAPS - Math.floor(progress + 0.2),
+            CarIdxLapDistPct: [(progress + 0.2) % 1, progress % 1],
+            CarIdxPosition: [1, 2],
+          },
+        }),
+      )?.payload.fuel;
+    }
+    expect(fuel).toMatchObject({
+      litersRemaining: expect.closeTo(22.75, 6),
+      litersToAdd: expect.closeTo(33.75, 6),
+      assumptions: expect.arrayContaining([
+        "player_still_on_leaders_last_lap",
+        "player_laps_follow_leader_finish",
+      ]),
+    });
+  });
+
+  it("says a lap race's count rests on the car ahead, except for the leader", () => {
+    const inPlace = (positions: number[]) =>
+      cardAt({
+        perLap: 2.5,
+        fuelAtOne: 40,
+        until: 7.5,
+        extra: { CarIdxPosition: positions },
+      });
+    const follows = expect.arrayContaining([
+      "player_laps_follow_leader_finish",
+    ]);
+    expect(inPlace([1, 2])).toMatchObject({ assumptions: follows });
+    expect(inPlace([2, 1])).toMatchObject({
+      assumptions: expect.not.arrayContaining([
+        "player_laps_follow_leader_finish",
+      ]),
+    });
+  });
+
+  describe("the leader's crossing by session type", () => {
+    /**
+     * Car 0 is position 1 and 0.4 lap ahead on the road; the sim counts
+     * `count` laps. Liters to add with the player at 7.5 (car 0 at 7.9)
+     * and at 7.7 (car 0 at 8.1).
+     */
+    function toAdd(info: SessionInfoMessage | null, sessionNum = 2) {
+      const engine = new StrategyEngine();
+      engine.accept(sessionInfo(1));
+      const seen: number[] = [];
+      for (let i = 0; i <= 168; i += 1) {
+        const progress = 0.98 + i * STEP;
+        if (i === 100 && info !== null) {
+          engine.accept(info);
+        }
+        const fuel = engine.accept(
+          frame({
+            i,
+            progress,
+            fuel: 40 - 2.5 * (progress - 1),
+            onPit: false,
+            extra: {
+              SessionNum: sessionNum,
+              SessionLapsRemainEx: RACE_LAPS - Math.floor(progress),
+              CarIdxLapDistPct: [(progress + 0.4) % 1, progress % 1],
+              CarIdxPosition: [1, 2],
+            },
+          }),
+        )?.payload.fuel;
+        if ((i === 163 || i === 168) && fuel?.status === "estimated") {
+          seen.push(fuel.litersToAdd);
+        }
+      }
+      return seen;
+    }
+    const typed = (type: SessionInfoMessage["payload"]["session"]["type"]) => {
+      const info = sessionInfo(1);
+      return {
+        ...info,
+        payload: {
+          ...info.payload,
+          session: { ...info.payload.session, type },
+        },
+      };
+    };
+    // The count is 30 - 7 = 23, so the flag takes 23 laps of 2.5 L from the
+    // start of lap 7, where 40 - 15 = 25 L are on board, plus 1.25 L:
+    // 57.5 + 1.25 - 25 = 33.75 L, and an owed lap is 2.5 L more.
+    const same = [33.75, 33.75].map((liters) => expect.closeTo(liters, 6));
+    const owed = [33.75, 36.25].map((liters) => expect.closeTo(liters, 6));
+
+    it.each(["practice", "qualify", "warmup", "testing"] as const)(
+      "adds no lap in %s, where position 1 is the best lap",
+      (type) => {
+        expect(toAdd(typed(type))).toEqual(same);
+      },
+    );
+
+    it.each(["race", "unknown"] as const)("adds it in %s", (type) => {
+      expect(toAdd(typed(type))).toEqual(owed);
+    });
+
+    it("adds it when session info is still about another session", () => {
+      expect(toAdd(typed("practice"), 3)).toEqual(owed);
+    });
+  });
+
+  describe("after session info", () => {
+    const onTrack = (
+      track: Partial<SessionInfoMessage["payload"]["track"]>,
+    ): SessionInfoMessage => {
+      const info = sessionInfo(1);
+      return {
+        ...info,
+        payload: {
+          ...info.payload,
+          track: { ...info.payload.track, ...track },
+        },
+      };
+    };
+    const warm = (engine: StrategyEngine): void => {
+      cardAt(
+        {
+          perLap: 2.5,
+          fuelAtOne: 40,
+          until: 7.5,
+          info: onTrack({ id: 10, configName: "GP" }),
+        },
+        engine,
+      );
+    };
+
+    it("forgets the laps of another track or layout", () => {
+      for (const track of [
+        { id: 11, configName: "GP" },
+        { id: 10, configName: "National" },
+      ]) {
+        const engine = new StrategyEngine();
+        warm(engine);
+        expect(engine.trackerFor(SESSION)?.stintLaps).toHaveLength(6);
+        expect(engine.rivalsFor(SESSION)?.cars).toHaveLength(2);
+        engine.accept(onTrack(track));
+        expect(engine.trackerFor(SESSION)?.stintLaps).toEqual([]);
+        expect(engine.trackerFor(SESSION)?.options.playerCarIdx).toBe(1);
+        expect(engine.rivalsFor(SESSION)?.cars).toEqual([]);
+        // The tank size went too: this frame has no readable one.
+        const next = engine.accept(
+          frame({
+            i: 0,
+            progress: 0.1,
+            fuel: 30,
+            onPit: false,
+            extra: { FuelLevelPct: 0 },
+          }),
+        );
+        expect(next?.payload.fuel).toMatchObject({
+          reasons: ["no_fuel_per_lap", "no_tank_size"],
+          known: null,
+        });
+      }
+    });
+
+    it("keeps them for the same track, and when the layout goes blank", () => {
+      const engine = new StrategyEngine();
+      warm(engine);
+      for (const configName of ["GP", "", "GP"]) {
+        engine.accept(onTrack({ id: 10, configName }));
+        expect(engine.trackerFor(SESSION)?.stintLaps).toHaveLength(6);
+      }
+    });
+  });
+});
+
+describe("StrategyEngine: a frame of the same sim tick", () => {
+  const paused = (extra: Partial<RawSdkFrame> = {}) =>
+    frame({ i: 5, progress: 1.2, fuel: 40, onPit: false, extra });
+
+  it("gives no new recommendation, but still reads caution", () => {
+    const engine = new StrategyEngine();
+    engine.accept(sessionInfo(1));
+    expect(engine.accept(paused())?.seq).toBe(0);
+    expect(engine.accept(paused())).toBeNull();
+    // irsdk_caution, 0x4000, on the repeat still marks the lap.
+    expect(engine.accept(paused({ SessionFlags: 0x4000 }))).toBeNull();
+    expect(engine.trackerFor(SESSION)?.lap.reasons).toContain("caution");
+    // The sim moves on.
+    const next = engine.accept(
+      frame({ i: 6, progress: 1.24, fuel: 39.9, onPit: false }),
+    );
+    expect(next?.seq).toBe(1);
+    // A new tick at the same time, or the same tick at a new time, is news.
+    const { SessionTick, SessionTime } = paused().payload;
+    expect(
+      engine.accept(paused({ SessionTick: SessionTick + 1 })),
+    ).not.toBeNull();
+    expect(
+      engine.accept(
+        paused({
+          SessionTick: SessionTick + 1,
+          SessionTime: SessionTime + 0.1,
+        }),
+      ),
+    ).not.toBeNull();
+  });
+
+  it("answers again after session info changed, not after a repeat of it", () => {
+    const engine = new StrategyEngine();
+    engine.accept(sessionInfo(1));
+    engine.accept(paused());
+    engine.accept(sessionInfo(1));
+    expect(engine.accept(paused())).toBeNull();
+    engine.accept(sessionInfo(1, 0.75));
+    expect(engine.accept(paused())).not.toBeNull();
+    expect(engine.accept(paused())).toBeNull();
   });
 });
 
