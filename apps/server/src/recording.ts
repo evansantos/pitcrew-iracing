@@ -40,6 +40,22 @@ export const RECORDING_BUFFER_MAX_BYTES = 64 * 1024 * 1024;
 export const HELD_MAX_BYTES = 32 * 1024 * 1024;
 
 /**
+ * Messages one relay socket keeps, as JSON, before the recorder gets to them.
+ * They pile up while storage or the database is slow but does not fail.
+ */
+export const QUEUE_MAX_BYTES = 32 * 1024 * 1024;
+
+/** Everything the recorder keeps in memory, over all relays. */
+export const TOTAL_MAX_BYTES = 256 * 1024 * 1024;
+
+/**
+ * session.info messages one socket may add to a full queue. Each starts
+ * another event, so none can stand for another. A relay that sends more has
+ * to send a session.info again once the queue has room.
+ */
+export const OVERFLOW_INFO_MAX = 16;
+
+/**
  * How long the messages of a relay that left are kept while the database
  * refuses them. A relay that comes back in that time goes on behind them.
  */
@@ -627,6 +643,8 @@ export class SessionRecorder {
    * socket had before a session.info that is still to be handled.
    */
   private readonly held = new Map<string, HeldMessages>();
+  /** Accepted messages the recorder has not got to yet, by socket. */
+  private readonly queued = new Map<string, MessageQueue>();
   /**
    * Recordings a socket left that its session.info has not ended and drained
    * yet. Kept across a failed try, because the next one finds the socket
@@ -692,15 +710,40 @@ export class SessionRecorder {
     private readonly boot: RecordingBoot = processBoot,
     private readonly bufferMaxBytes = RECORDING_BUFFER_MAX_BYTES,
     private readonly heldMaxBytes = HELD_MAX_BYTES,
+    private readonly queueMaxBytes = QUEUE_MAX_BYTES,
+    private readonly totalMaxBytes = TOTAL_MAX_BYTES,
   ) {}
 
-  /** Never throws. A store failure is logged and the ingest socket keeps going. */
+  /**
+   * Never throws. A store failure is logged and the ingest socket keeps going.
+   * The limit is checked here, because a message counts from now on, however
+   * long the ones before it take.
+   */
   accept(message: IngestedMessage): void {
+    const { type } = message.message;
+    if (type !== "session.info" && type !== "relay.raw_frame") {
+      return;
+    }
+    const socket = socketKey(message);
+    const queue = this.queued.get(socket) ?? emptyQueue();
+    const entry = this.admit(queue, message, this.queueMaxBytes);
+    if (entry === null) {
+      return;
+    }
+    this.queued.set(socket, queue);
     const key = message.sessionId;
     const previous = this.tail.get(key) ?? Promise.resolve();
     const next = previous
       .catch(() => undefined)
-      .then(() => this.handle(message));
+      .then(() => {
+        // From here on it can not be replaced by a newer one.
+        entry.started = true;
+        if (entry.lost) {
+          restart(queue);
+        }
+        return this.handle(entry);
+      })
+      .finally(() => this.leaveQueue(socket, queue, entry));
     this.tail.set(
       key,
       next.catch((error: unknown) => {
@@ -718,54 +761,161 @@ export class SessionRecorder {
     );
   }
 
-  private async handle(message: IngestedMessage): Promise<void> {
-    const { type } = message.message;
-    if (type !== "session.info" && type !== "relay.raw_frame") {
+  /**
+   * Adds a message to a queue, or returns null when it is not to be added.
+   *
+   * A full queue drops frames. The stored ones then skip in `seq` and
+   * `SessionTime`, and a lap with a hole gets no time. A session.info is what
+   * tells one event's frames from the next one's, so it takes the place of
+   * the one just before it only when both are about the same event and no
+   * frame is between them. Others are added up to `OVERFLOW_INFO_MAX`. After
+   * that nothing is, and the last entry says that the event is unknown.
+   */
+  private admit(
+    queue: MessageQueue,
+    message: IngestedMessage,
+    maxBytes: number,
+  ): QueuedMessage | null {
+    const bytes = Buffer.byteLength(JSON.stringify(message.message));
+    if (queue.stopped) {
+      queue.dropped += 1;
+      return null;
+    }
+    const entry = { message, bytes, started: false, lost: false };
+    if (
+      queue.bytes + bytes > maxBytes ||
+      this.waitingBytes() + bytes > this.totalMaxBytes
+    ) {
+      if (!queue.full) {
+        queue.full = true;
+        this.log.warn(
+          { sessionId: message.sessionId },
+          "recording queue full, dropping frames",
+        );
+      }
+      if (message.message.type === "relay.raw_frame") {
+        queue.dropped += 1;
+        return null;
+      }
+      const { last } = queue;
+      if (
+        last !== null &&
+        !last.started &&
+        !last.lost &&
+        sessionInfoKey(last.message) === sessionInfoKey(message)
+      ) {
+        queue.bytes += bytes - last.bytes;
+        last.message = message;
+        last.bytes = bytes;
+        return null;
+      }
+      queue.overflowInfos += 1;
+      if (queue.overflowInfos > OVERFLOW_INFO_MAX) {
+        queue.stopped = true;
+        entry.lost = true;
+        this.log.error(
+          { sessionId: message.sessionId },
+          "recording stopped until the next session.info, queue full",
+        );
+      }
+    }
+    queue.bytes += bytes;
+    queue.last = entry;
+    return entry;
+  }
+
+  private leaveQueue(
+    socket: string,
+    queue: MessageQueue,
+    entry: QueuedMessage,
+  ): void {
+    queue.bytes -= entry.bytes;
+    if (queue.last !== entry) {
       return;
     }
-    const socket = socketKey(message);
+    // The queue is empty.
+    if (this.queued.get(socket) === queue) {
+      this.queued.delete(socket);
+    }
+    this.logDropped(socket, queue);
+  }
+
+  private logDropped(socket: string, queue: MessageQueue): void {
+    queue.full = false;
+    if (queue.dropped > 0) {
+      this.log.warn(
+        { sessionId: socketSessionId(socket), dropped: queue.dropped },
+        "recording has a gap, messages were dropped",
+      );
+      queue.dropped = 0;
+    }
+  }
+
+  private waitingBytes(): number {
+    let bytes = 0;
+    for (const { bytes: waiting } of [
+      ...this.queued.values(),
+      ...this.held.values(),
+      ...this.buffers.values(),
+    ]) {
+      bytes += waiting;
+    }
+    return bytes;
+  }
+
+  private async handle(entry: QueuedMessage): Promise<void> {
+    const socket = socketKey(entry.message);
     const held = this.held.get(socket);
     if (held !== undefined) {
-      this.hold(held, message);
+      this.hold(held, entry);
       if (this.now().getTime() >= held.retryAt) {
         await this.replayHeld(socket, held);
       }
       return;
     }
     try {
-      await this.process(message);
+      await this.processEntry(entry);
     } catch (error) {
       const waiting: HeldMessages = {
+        ...emptyQueue(),
         messages: [],
-        bytes: 0,
-        capped: false,
         failures: 0,
         retryAt: 0,
       };
       this.held.set(socket, waiting);
-      this.hold(waiting, message);
+      this.hold(waiting, entry);
       this.heldFailed(socket, waiting, error);
     }
   }
 
-  private hold(held: HeldMessages, message: IngestedMessage): void {
-    const bytes = Buffer.byteLength(JSON.stringify(message.message));
-    // A session.info is never dropped. Without it the frames have no home.
-    if (
-      message.message.type === "relay.raw_frame" &&
-      held.bytes + bytes > this.heldMaxBytes
-    ) {
-      if (!held.capped) {
-        held.capped = true;
-        this.log.warn(
-          { sessionId: message.sessionId },
-          "recording hold full, dropping frames",
-        );
-      }
+  private hold(held: HeldMessages, entry: QueuedMessage): void {
+    if (entry.lost && !held.stopped) {
+      const lost = { ...entry, started: false };
+      held.messages.push(lost);
+      held.bytes += lost.bytes;
+      held.last = lost;
       return;
     }
-    held.messages.push({ message, bytes });
-    held.bytes += bytes;
+    const waiting = this.admit(held, entry.message, this.heldMaxBytes);
+    if (waiting !== null) {
+      held.messages.push(waiting);
+    }
+  }
+
+  private async processEntry({ message, lost }: QueuedMessage): Promise<void> {
+    if (!lost) {
+      await this.process(message);
+      return;
+    }
+    // More events went by than could be kept. The frames that come now belong
+    // to none that is known, so they must not go on into the old recording.
+    // It ends, so that the same event driven again later opens its own.
+    const socket = socketKey(message);
+    this.lastSessionInfo.delete(socket);
+    await this.leaveRecording(message, UNKNOWN_EVENT);
+    for (const id of this.leftBySocket.get(socket) ?? []) {
+      await this.finishIfDeparted(message, UNKNOWN_EVENT, id);
+    }
   }
 
   /**
@@ -784,7 +934,11 @@ export class SessionRecorder {
         if ("releasedAt" in next) {
           await this.forgetSocket(socket);
         } else {
-          await this.process(next.message);
+          next.started = true;
+          await this.processEntry(next);
+          if (next.lost) {
+            restart(held);
+          }
         }
       } catch (error) {
         this.heldFailed(socket, held, error);
@@ -794,6 +948,7 @@ export class SessionRecorder {
       held.bytes -= next.bytes;
     }
     this.held.delete(socket);
+    this.logDropped(socket, held);
     this.log.info(
       { sessionId: socketSessionId(socket), failures: held.failures },
       "recording resumed",
@@ -976,9 +1131,19 @@ export class SessionRecorder {
     ) {
       return;
     }
+    this.lastSessionInfo.delete(socket);
+    await this.leaveRecording(message, key);
+  }
+
+  /** Later frames wait for a session.info with this key. */
+  private async leaveRecording(
+    message: IngestedMessage,
+    key: string,
+  ): Promise<void> {
+    const socket = socketKey(message);
+    const mapped = this.socketRecording.get(socket);
     this.dropRefusedFrames(socket, key);
     this.refusedBySocket.set(socket, key);
-    this.lastSessionInfo.delete(socket);
     this.socketRecording.delete(socket);
     if (mapped !== undefined) {
       // The next session.info ends it if its key is another one.
@@ -1565,6 +1730,15 @@ export class SessionRecorder {
     const buffer =
       this.buffers.get(sessionId) ??
       (await this.bufferFor(ownerUserId, sessionId));
+    if (
+      buffer.bytes >= this.bufferMaxBytes &&
+      buffer.writing === undefined &&
+      isSessionInfoLine(line) &&
+      isSessionInfoLine(buffer.lines.at(-1) ?? "")
+    ) {
+      // Full, so no frame came between the two. The newer one says it all.
+      buffer.bytes -= Buffer.byteLength(buffer.lines.pop() ?? "");
+    }
     pushLine(buffer, line);
     if (this.uploadDue(buffer)) {
       await this.writeChunk(ownerUserId, sessionId, buffer, false).catch(
@@ -1914,8 +2088,9 @@ export class SessionRecorder {
           }
           const pendingKey = `pending:${socket}`;
           if (
-            this.refusedBySocket.has(socket) &&
-            this.leftBySocket.has(socket) &&
+            (this.refusedBySocket.get(socket) === UNKNOWN_EVENT ||
+              (this.refusedBySocket.has(socket) &&
+                this.leftBySocket.has(socket))) &&
             this.buffers.has(pendingKey)
           ) {
             // The relay's own row can hold the session before this one.
@@ -1999,6 +2174,11 @@ export class SessionRecorder {
       this.held
         .get(socket)
         ?.messages.push({ releasedAt: this.now().getTime(), bytes: 0 });
+      const kept = this.held.get(socket);
+      if (kept !== undefined) {
+        // What a relay that comes back sends is not joined to what is before.
+        kept.last = null;
+      }
       this.log.warn(
         { sessionId, frames: this.heldFrames(socket) },
         "recording messages kept after the relay left",
@@ -3368,14 +3548,50 @@ function unblockSessionInfo(state: SessionInfoState): void {
   state.phaseSettled = false;
 }
 
-interface HeldMessages extends Backoff {
-  /** `releasedAt` marks where the relay disconnected. */
-  messages: Array<
-    | { message: IngestedMessage; bytes: number }
-    | { releasedAt: number; bytes: number }
-  >;
+/** Matches no event's key, so only a new session.info can follow it. */
+const UNKNOWN_EVENT = "";
+
+interface QueuedMessage {
+  message: IngestedMessage;
   bytes: number;
-  capped: boolean;
+  /** Being handled, so it is what it is. */
+  started: boolean;
+  /** Stands for all that was dropped here, session.info among it. */
+  lost: boolean;
+}
+
+interface MessageQueue {
+  bytes: number;
+  last: QueuedMessage | null;
+  /** session.info messages added although the queue was full. */
+  overflowInfos: number;
+  /** Nothing more is added until the lost entry has been handled. */
+  stopped: boolean;
+  /** Said so in the log already. */
+  full: boolean;
+  dropped: number;
+}
+
+function emptyQueue(): MessageQueue {
+  return {
+    bytes: 0,
+    last: null,
+    overflowInfos: 0,
+    stopped: false,
+    full: false,
+    dropped: 0,
+  };
+}
+
+/** The lost entry has been handled, so there is a known place to go on from. */
+function restart(queue: MessageQueue): void {
+  queue.stopped = false;
+  queue.overflowInfos = 0;
+}
+
+interface HeldMessages extends Backoff, MessageQueue {
+  /** `releasedAt` marks where the relay disconnected. */
+  messages: Array<QueuedMessage | { releasedAt: number; bytes: number }>;
 }
 
 interface ChunkBuffer {
@@ -3404,6 +3620,13 @@ function emptyBuffer(): ChunkBuffer {
     upload: { failures: 0, retryAt: 0 },
     rowSave: { failures: 0, retryAt: 0 },
   };
+}
+
+function isSessionInfoLine(line: string): boolean {
+  return (
+    line.includes('"type":"session.info"') &&
+    storedMessage(line)?.type === "session.info"
+  );
 }
 
 function pushLine(buffer: ChunkBuffer, line: string): void {
