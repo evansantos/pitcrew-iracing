@@ -62,7 +62,7 @@ function oldPlanAge(sentAt: number | null, now: number): number | null {
   return Math.floor((now - sentAt) / SECOND_MS);
 }
 
-function isNotLive(state: LiveState, now: number): boolean {
+export function isNotLive(state: LiveState, now: number): boolean {
   return (
     state.status === "ended" ||
     oldPlanAge(selectDataSentAt(state), now) !== null
