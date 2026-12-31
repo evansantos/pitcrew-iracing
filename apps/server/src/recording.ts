@@ -39,6 +39,12 @@ export const RECORDING_BUFFER_MAX_BYTES = 64 * 1024 * 1024;
  */
 export const HELD_MAX_BYTES = 32 * 1024 * 1024;
 
+/**
+ * How long the messages of a relay that left are kept while the database
+ * refuses them. A relay that comes back in that time goes on behind them.
+ */
+export const HELD_AFTER_RELEASE_MS = 10 * 60 * 1000;
+
 /** The second retry waits this long, and each later one twice as long. */
 const RETRY_FIRST_MS = 500;
 const RETRY_MAX_MS = 15_000;
@@ -61,6 +67,26 @@ function backOff(backoff: Backoff, now: number): void {
       ? now
       : now +
         Math.min(RETRY_FIRST_MS * 2 ** (backoff.failures - 2), RETRY_MAX_MS);
+}
+
+/**
+ * Whether the database will refuse the same query every time: SQLSTATE class
+ * 22 (data exception) or 23 (constraint). A unique key is a race with another
+ * writer, so that one is worth another try.
+ */
+function isRefusedForGood(error: unknown): boolean {
+  let current: unknown = error;
+  while (typeof current === "object" && current !== null) {
+    if (
+      "code" in current &&
+      typeof current.code === "string" &&
+      /^2[23][0-9A-Z]{3}$/.test(current.code)
+    ) {
+      return !isUniqueViolation(error);
+    }
+    current = "cause" in current ? current.cause : undefined;
+  }
+  return false;
 }
 
 /**
@@ -606,6 +632,11 @@ export class SessionRecorder {
    */
   private readonly leftBySocket = new Map<string, Set<string>>();
   /**
+   * The key of a session.info the database refused for good, by socket. The
+   * frames behind it wait for a session.info with that key.
+   */
+  private readonly refusedBySocket = new Map<string, string>();
+  /**
    * session.info handlers still running. finish() waits for the current
    * phase of same-owner handlers, not the handler's whole lifetime. A
    * handler that later blocks on a split releases that wait, so a raw
@@ -738,6 +769,8 @@ export class SessionRecorder {
   /**
    * Handles the held messages in order and stops at the first that fails. A
    * message leaves the list only once it is handled, so none is stored twice.
+   * A disconnect among them forgets the socket there, so a relay that came
+   * back starts afresh behind it.
    */
   private async replayHeld(socket: string, held: HeldMessages): Promise<void> {
     for (;;) {
@@ -746,7 +779,11 @@ export class SessionRecorder {
         break;
       }
       try {
-        await this.process(next.message);
+        if ("releasedAt" in next) {
+          await this.forgetSocket(socket);
+        } else {
+          await this.process(next.message);
+        }
       } catch (error) {
         this.heldFailed(socket, held, error);
         return;
@@ -769,16 +806,6 @@ export class SessionRecorder {
         "recording failed",
       );
     }
-    // A split that failed after it ended the old recording leaves the socket
-    // with none. Its session.info goes first again and opens one.
-    const info = this.lastSessionInfo.get(socket);
-    if (
-      info !== undefined &&
-      held.messages[0]?.message.message.type === "relay.raw_frame" &&
-      !this.socketRecording.has(socket)
-    ) {
-      held.messages.unshift({ message: info, bytes: 0 });
-    }
   }
 
   /** Tries held messages now, twice, whatever the wait. False when some stay. */
@@ -796,11 +823,26 @@ export class SessionRecorder {
   private async process(message: IngestedMessage): Promise<void> {
     if (message.message.type === "session.info") {
       const key = socketKey(message);
+      const unchanged = this.unchangedRecording(message);
+      if (unchanged !== undefined) {
+        this.lastSessionInfo.set(key, message);
+        await this.append(
+          message.ownerUserId,
+          unchanged,
+          JSON.stringify(message.message),
+        );
+        return;
+      }
       const work = this.onSessionInfo(message);
       this.sessionInfoWork.set(work, newSessionInfoState(message.ownerUserId));
       this.sessionInfoBySocket.set(key, work);
       try {
         await work;
+      } catch (error) {
+        if (!isRefusedForGood(error)) {
+          throw error;
+        }
+        await this.skipSessionInfo(message, message.message.payload, error);
       } finally {
         const state = this.sessionInfoWork.get(work);
         if (state !== undefined) {
@@ -823,6 +865,13 @@ export class SessionRecorder {
     if (recordingId === undefined) {
       recordingId = this.socketRecording.get(socketKey(message));
     }
+    // A split that failed after it ended the old recording leaves all its
+    // sockets with none. Each one's session.info goes again and opens one.
+    const info = this.lastSessionInfo.get(socketKey(message));
+    if (recordingId === undefined && info !== undefined) {
+      await this.process(info);
+      recordingId = this.socketRecording.get(socketKey(message));
+    }
     if (recordingId === undefined) {
       const pendingKey = `pending:${socketKey(message)}`;
       const buffer = this.buffers.get(pendingKey) ?? emptyBuffer();
@@ -835,7 +884,10 @@ export class SessionRecorder {
         this.buffers.set(pendingKey, buffer);
       }
       const line = JSON.stringify(message.message);
-      if (buffer.bytes + Buffer.byteLength(line) + 1 > this.pendingMaxBytes) {
+      const maxBytes = this.refusedBySocket.has(socketKey(message))
+        ? this.heldMaxBytes
+        : this.pendingMaxBytes;
+      if (buffer.bytes + Buffer.byteLength(line) + 1 > maxBytes) {
         if (!buffer.capped) {
           buffer.capped = true;
           this.log.warn(
@@ -866,6 +918,91 @@ export class SessionRecorder {
       recordingId,
       JSON.stringify(message.message),
       message.message.payload,
+    );
+  }
+
+  /**
+   * The recording a repeated session.info belongs to, such as a roster
+   * change: the one this socket writes to already. That line needs no
+   * database, so an outage does not hold the frames behind it. Undefined when
+   * the key changed, or a split, a finish or an earlier try is not done.
+   */
+  private unchangedRecording(message: IngestedMessage): string | undefined {
+    const socket = socketKey(message);
+    const recordingId = this.socketRecording.get(socket);
+    const last = this.lastSessionInfo.get(socket);
+    if (
+      recordingId === undefined ||
+      last === undefined ||
+      last === message ||
+      sessionInfoKey(last) !== sessionInfoKey(message) ||
+      !this.buffers.has(recordingId) ||
+      this.buffers.has(`pending:${socket}`) ||
+      this.leftBySocket.has(socket) ||
+      this.departedBySocket.has(socket) ||
+      this.splitBySocket.has(socket) ||
+      this.splits.has(recordingId) ||
+      this.finishing.has(recordingId)
+    ) {
+      return undefined;
+    }
+    return recordingId;
+  }
+
+  /**
+   * Goes on without a session.info the database will never take. Its frames
+   * are not the old recording's, so the socket leaves that one, and they wait
+   * for a corrected session.info.
+   */
+  private async skipSessionInfo(
+    message: IngestedMessage,
+    info: SessionInfoPayload,
+    error: unknown,
+  ): Promise<void> {
+    const socket = socketKey(message);
+    const key = iracingSessionKey(info);
+    this.log.error(
+      { err: error, sessionId: message.sessionId },
+      "recording session.info refused, skipped",
+    );
+    const mapped = this.socketRecording.get(socket);
+    const last = this.lastSessionInfo.get(socket);
+    if (
+      mapped !== undefined &&
+      last !== undefined &&
+      sessionInfoKey(last) === key
+    ) {
+      return;
+    }
+    this.dropRefusedFrames(socket, key);
+    this.refusedBySocket.set(socket, key);
+    this.lastSessionInfo.delete(socket);
+    this.socketRecording.delete(socket);
+    if (mapped !== undefined) {
+      // The next session.info ends it if its key is another one.
+      const left = this.leftBySocket.get(socket) ?? new Set<string>();
+      this.leftBySocket.set(socket, left.add(mapped));
+      await this.drain(message.ownerUserId, mapped, () =>
+        this.hasSocket(mapped),
+      );
+    }
+  }
+
+  /**
+   * The session.info a refused one was waiting for has come. Frames of a
+   * session that never got one go, so they are not stored under another.
+   */
+  private dropRefusedFrames(socket: string, key: string): void {
+    const refused = this.refusedBySocket.get(socket);
+    this.refusedBySocket.delete(socket);
+    const pending = this.buffers.get(`pending:${socket}`);
+    if (refused === undefined || refused === key || pending === undefined) {
+      return;
+    }
+    this.buffers.delete(`pending:${socket}`);
+    this.log.error(
+      { sessionId: socketSessionId(socket), frames: pending.lines.length },
+      "recording frames lost, session.info refused",
     );
   }
 
@@ -910,6 +1047,7 @@ export class SessionRecorder {
       }
     }
     this.leftBySocket.delete(socket);
+    this.dropRefusedFrames(socket, key);
     const pending = this.buffers.get(`pending:${socketKey(message)}`);
     // A split this socket starts stores its session.info. A split it joins
     // stored the other socket's line, so this one still has to be written.
@@ -1730,7 +1868,7 @@ export class SessionRecorder {
    * and tries messages held after a failure once more. Each recording waits
    * only for its own relay sessions, so one that fails or hangs does not keep
    * the others from being saved. A failed write is retried once. Rejects at
-   * the end when something was lost.
+   * the end when something was lost, except messages of a relay that left.
    */
   async flushAll(): Promise<void> {
     const failed = new Map<string, unknown>();
@@ -1759,15 +1897,30 @@ export class SessionRecorder {
         await this.tail.get(relaySessionId)?.catch(() => undefined);
         for (const socket of this.socketsOf(relaySessionId)) {
           if (!(await this.drainHeld(socket))) {
-            const frames = this.held.get(socket)?.messages.length;
+            const frames = this.heldFrames(socket);
             const error = new Error("recording messages were never accepted");
             this.log.error(
               { err: error, sessionId: relaySessionId, frames },
               "recording not saved",
             );
-            failed.set(`held:${socket}`, error);
+            // A shutdown closes every relay first. What one that left still
+            // held is logged, and does not fail the shutdown.
+            const last = this.held.get(socket)?.messages.at(-1);
+            if (last === undefined || !("releasedAt" in last)) {
+              failed.set(`held:${socket}`, error);
+            }
           }
-          await save(`pending:${socket}`);
+          const pendingKey = `pending:${socket}`;
+          if (
+            this.refusedBySocket.has(socket) &&
+            this.leftBySocket.has(socket) &&
+            this.buffers.has(pendingKey)
+          ) {
+            // The relay's own row can hold the session before this one.
+            failed.set(pendingKey, new Error("session.info was refused"));
+          } else {
+            await save(pendingKey);
+          }
           const recordingId = this.socketRecording.get(socket);
           if (recordingId !== undefined) {
             await save(recordingId);
@@ -1830,42 +1983,129 @@ export class SessionRecorder {
   }
 
   /**
-   * Drops in-memory state for a relay socket. Frames still waiting for
-   * session.info are discarded. A recording that already has an identity
-   * flushes its open chunk first. Its buffer stays while another relay socket
-   * still maps to the recording, and goes with the last one.
+   * Drops in-memory state for a relay socket, behind the messages it already
+   * sent. When the database still refuses those, they are kept for `sweep()`
+   * to try again, and the socket is forgotten once they are handled.
    */
   release(ownerUserId: string, sessionId: string): void {
-    const key = socketKeyOf(ownerUserId, sessionId);
+    const socket = socketKeyOf(ownerUserId, sessionId);
+    this.enqueue(sessionId, "recording release failed", async () => {
+      if (await this.drainHeld(socket)) {
+        await this.forgetSocket(socket);
+        return;
+      }
+      this.held
+        .get(socket)
+        ?.messages.push({ releasedAt: this.now().getTime(), bytes: 0 });
+      this.log.warn(
+        { sessionId, frames: this.heldFrames(socket) },
+        "recording messages kept after the relay left",
+      );
+      // The recording the socket was on needs only the store.
+      const recordingId = this.socketRecording.get(socket);
+      if (recordingId !== undefined) {
+        await this.flush(ownerUserId, recordingId).catch(() => undefined);
+      }
+    });
+  }
+
+  /** Runs after everything queued for a relay session. Never throws. */
+  private enqueue(
+    sessionId: string,
+    failure: string,
+    job: () => Promise<void>,
+  ): void {
     const previous = this.tail.get(sessionId) ?? Promise.resolve();
-    const next = previous
-      .catch(() => undefined)
-      .then(async () => {
-        if (!(await this.drainHeld(key))) {
-          this.log.error(
-            { sessionId, frames: this.held.get(key)?.messages.length },
-            "recording frames lost, never accepted",
-          );
-          this.held.delete(key);
-        }
-        this.leftBySocket.delete(key);
-        const recordingId = this.socketRecording.get(key);
-        this.socketRecording.delete(key);
-        this.departedBySocket.delete(key);
-        this.lastSessionInfo.delete(key);
-        this.buffers.delete(`pending:${key}`);
-        if (recordingId !== undefined) {
-          await this.drop(ownerUserId, recordingId, () =>
-            this.hasSocket(recordingId),
-          );
-        }
-      });
+    const next = previous.catch(() => undefined).then(job);
     this.tail.set(
       sessionId,
       next.catch((error: unknown) => {
-        this.log.error({ err: error, sessionId }, "recording release failed");
+        this.log.error({ err: error, sessionId }, failure);
       }),
     );
+  }
+
+  /**
+   * Frames still waiting for session.info are discarded. A recording that
+   * already has an identity flushes its open chunk first. Its buffer stays
+   * while another relay socket still maps to the recording, and goes with the
+   * last one. One that cannot be written stays for `sweep()`.
+   */
+  private async forgetSocket(socket: string): Promise<void> {
+    this.leftBySocket.delete(socket);
+    this.refusedBySocket.delete(socket);
+    const recordingId = this.socketRecording.get(socket);
+    this.socketRecording.delete(socket);
+    this.departedBySocket.delete(socket);
+    this.lastSessionInfo.delete(socket);
+    this.buffers.delete(`pending:${socket}`);
+    if (recordingId !== undefined) {
+      await this.drain(socketOwnerId(socket), recordingId, () =>
+        this.hasSocket(recordingId),
+      );
+    }
+  }
+
+  private heldFrames(socket: string): number {
+    const messages = this.held.get(socket)?.messages ?? [];
+    return messages.filter(
+      (entry) =>
+        "message" in entry && entry.message.message.type === "relay.raw_frame",
+    ).length;
+  }
+
+  /**
+   * Tries again what no new frame will: messages held after a failure, and
+   * recordings with no socket whose last lines or lap rows could not be
+   * written. Call it from a timer. Never rejects.
+   */
+  async sweep(): Promise<void> {
+    const jobs: Promise<unknown>[] = [];
+    for (const socket of this.held.keys()) {
+      const sessionId = socketSessionId(socket);
+      this.enqueue(sessionId, "recording retry failed", () =>
+        this.sweepHeld(socket),
+      );
+      jobs.push(this.tail.get(sessionId) ?? Promise.resolve());
+    }
+    for (const [id, buffer] of this.buffers) {
+      if (
+        buffer.ownerUserId !== undefined &&
+        !id.startsWith("pending:") &&
+        !this.isRecording(id) &&
+        !this.finishing.has(id)
+      ) {
+        // The first failure of each kind of write is already logged.
+        jobs.push(this.drop(buffer.ownerUserId, id, () => this.hasSocket(id)));
+      }
+    }
+    await Promise.allSettled(jobs);
+  }
+
+  private async sweepHeld(socket: string): Promise<void> {
+    const held = this.held.get(socket);
+    if (held === undefined) {
+      return;
+    }
+    const now = this.now().getTime();
+    if (now >= held.retryAt) {
+      await this.replayHeld(socket, held);
+    }
+    // Only with the disconnect last: a relay that came back still needs them.
+    const last = held.messages.at(-1);
+    if (
+      last === undefined ||
+      !("releasedAt" in last) ||
+      now - last.releasedAt < HELD_AFTER_RELEASE_MS
+    ) {
+      return;
+    }
+    this.log.error(
+      { sessionId: socketSessionId(socket), frames: this.heldFrames(socket) },
+      "recording frames lost, never accepted",
+    );
+    this.held.delete(socket);
+    await this.forgetSocket(socket);
   }
 
   /** The relay sessions writing to one of the owner's recordings now. */
@@ -2028,7 +2268,7 @@ export class SessionRecorder {
           this.buffers.get(sessionId) !== undefined
         ) {
           // A mapped socket keeps the buffer. A failed drain leaves the
-          // lines in memory; retrying that forever is out of scope (EVA-43).
+          // lines in memory for sweep() to write.
           return;
         }
         continue;
@@ -3122,7 +3362,11 @@ function unblockSessionInfo(state: SessionInfoState): void {
 }
 
 interface HeldMessages extends Backoff {
-  messages: Array<{ message: IngestedMessage; bytes: number }>;
+  /** `releasedAt` marks where the relay disconnected. */
+  messages: Array<
+    | { message: IngestedMessage; bytes: number }
+    | { releasedAt: number; bytes: number }
+  >;
   bytes: number;
   capped: boolean;
 }
@@ -3167,6 +3411,16 @@ function socketKey(message: IngestedMessage): string {
 
 function socketKeyOf(ownerUserId: string, sessionId: string): string {
   return `${ownerUserId}:${sessionId}`;
+}
+
+function socketOwnerId(socket: string): string {
+  return socket.slice(0, socket.lastIndexOf(":"));
+}
+
+function sessionInfoKey(message: IngestedMessage): string | null {
+  return message.message.type === "session.info"
+    ? iracingSessionKey(message.message.payload)
+    : null;
 }
 
 function socketSessionId(socket: string): string {

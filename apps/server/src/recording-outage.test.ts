@@ -1,7 +1,9 @@
 import { readFileSync } from "node:fs";
 import { gunzipSync } from "node:zlib";
 import type { FastifyBaseLogger } from "fastify";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { buildServer, RECORDER_SWEEP_MS } from "./app.js";
+import { loadConfig } from "./config.js";
 import type { AppDatabase } from "./db/client.js";
 import {
   createRelayDevice,
@@ -15,6 +17,7 @@ import type { IngestedMessage } from "./ingest.js";
 import { MemoryObjectStore } from "./object-store.js";
 import {
   applyRetention,
+  HELD_AFTER_RELEASE_MS,
   readRecordingLines,
   recordingPrefix,
   SessionRecorder,
@@ -134,10 +137,12 @@ describe("recording through an outage", () => {
     return { recorder, store, flaky, logs, clock };
   }
 
-  /** One relay socket. */
+  /** One relay socket. `beside` puts it on that relay's server and owner. */
   async function rig(
     options: {
       server?: Server;
+      beside?: { server: Server; ownerId: string };
+      firstTick?: number;
       chunkBytes?: number;
       bufferMaxBytes?: number;
       heldMaxBytes?: number;
@@ -145,7 +150,10 @@ describe("recording through an outage", () => {
     } = {},
   ) {
     owners += 1;
-    const owner = await createUser(database.db, `clerk_outage_${owners}`);
+    const owner =
+      options.beside === undefined
+        ? await createUser(database.db, `clerk_outage_${owners}`)
+        : { id: options.beside.ownerId };
     const device = await createRelayDevice(database.db, owner.id, "rig");
     const session = await createSession(database.db, {
       ownerUserId: owner.id,
@@ -156,9 +164,10 @@ describe("recording through an outage", () => {
       startedAt: options.startedAt ?? new Date("2026-06-01T12:00:00.000Z"),
       recordingObjectKey: null,
     });
-    const server = options.server ?? newServer(options);
+    const server =
+      options.beside?.server ?? options.server ?? newServer(options);
     const { recorder, store, clock } = server;
-    let tick = 0;
+    let tick = (options.firstTick ?? 1) - 1;
     const send = (type: string, payload: unknown) => {
       recorder.accept({
         ownerUserId: owner.id,
@@ -181,10 +190,10 @@ describe("recording through an outage", () => {
       server,
       ownerId: owner.id,
       sessionId: session.id,
-      info(trackId: number) {
+      info(trackId: number, name = `Track ${trackId}`) {
         send("session.info", {
           track: {
-            name: `Track ${trackId}`,
+            name,
             configName: null,
             id: trackId,
             lengthMeters: 7000,
@@ -579,5 +588,246 @@ describe("recording through an outage", () => {
     );
     expect(await live.ticks()).toMatchObject([{ ended: false, ticks: [1] }]);
     expect(await gone.ticks()).toMatchObject([{ ended: true, ticks: [] }]);
+  });
+
+  it("needs no database for a session.info that changes only the roster", async () => {
+    const r = await rig();
+    r.info(1);
+    await r.frame(1);
+    r.flaky.down.add("select").add("insert").add("update");
+    r.info(1);
+    for (let i = 0; i < 49; i += 1) {
+      await r.frame(1);
+    }
+    r.recorder.release(r.ownerId, r.sessionId);
+    await r.recorder.settled();
+    expect(r.flaky.refused.count).toBe(0);
+    expect(await r.ticks()).toEqual([
+      { track: "1", ended: false, ticks: range(1, 50) },
+    ]);
+    const lines = await readRecordingLines(
+      r.store,
+      recordingPrefix(r.ownerId, r.sessionId),
+    );
+    const types = lines.map((line) => JSON.parse(line).type);
+    // Before frame 1, and between frames 1 and 2.
+    expect(types.indexOf("session.info")).toBe(0);
+    expect(types.lastIndexOf("session.info")).toBe(2);
+    expect(r.logs).toEqual([]);
+  });
+
+  it("goes on without a session.info the database never takes", async () => {
+    const r = await rig();
+    r.info(1);
+    await r.frame(1);
+    // Postgres refuses a NUL in text with 22021.
+    r.info(2, "Spa\u0000");
+    for (let i = 0; i < 40; i += 1) {
+      await r.frame(1);
+    }
+    r.info(2);
+    for (let i = 0; i < 5; i += 1) {
+      await r.frame(1);
+    }
+    await r.recorder.flushAll();
+    expect(await r.ticks()).toEqual([
+      { track: "1", ended: true, ticks: [1] },
+      { track: "2", ended: false, ticks: range(2, 46) },
+    ]);
+    expect(r.logs).toEqual(["error recording session.info refused, skipped"]);
+  });
+
+  it("stores no frame of a refused session under another one", async () => {
+    const r = await rig();
+    r.info(1);
+    await r.frame(1);
+    r.info(2, "Spa\u0000");
+    await r.frame(1);
+    await r.frame(1);
+    r.info(3);
+    await r.frame(1);
+    r.info(4, "Spa\u0000");
+    await r.frame(1);
+    await expect(r.recorder.flushAll()).rejects.toThrow(
+      "1 recordings were not saved completely",
+    );
+    expect(await r.ticks()).toEqual([
+      { track: "1", ended: true, ticks: [1] },
+      { track: "3", ended: false, ticks: [4] },
+    ]);
+    expect(r.logs).toContain(
+      "error recording frames lost, session.info refused",
+    );
+  });
+
+  it("stores held messages after the relay has left", async () => {
+    const r = await rig();
+    r.info(1);
+    await r.frame(1);
+    r.flaky.down.add("select");
+    r.info(2);
+    for (let i = 0; i < 3; i += 1) {
+      await r.frame(1);
+    }
+    r.recorder.release(r.ownerId, r.sessionId);
+    await r.recorder.settled();
+    r.clock.ms += HELD_AFTER_RELEASE_MS - 1;
+    await r.recorder.sweep();
+    r.flaky.down.clear();
+    r.clock.ms += 60_000;
+    await r.recorder.sweep();
+    expect(await r.ticks()).toEqual([
+      { track: "1", ended: true, ticks: [1] },
+      { track: "2", ended: false, ticks: [2, 3, 4] },
+    ]);
+    expect(r.recorder.socketCount()).toBe(0);
+    expect(r.recorder.bufferCount()).toBe(0);
+  });
+
+  it("puts a relay that comes back behind its held messages", async () => {
+    const r = await rig();
+    r.info(1);
+    await r.frame(1);
+    r.flaky.down.add("select");
+    r.info(2);
+    await r.frame(1);
+    r.recorder.release(r.ownerId, r.sessionId);
+    // The new connection sends a frame first. It waits for its session.info,
+    // as after any reconnect, and is not taken for the second event's.
+    await r.frame(1);
+    r.info(3);
+    await r.frame(1);
+    // The relay is back, so its messages have no time limit.
+    r.clock.ms += HELD_AFTER_RELEASE_MS * 2;
+    await r.recorder.sweep();
+    r.flaky.down.clear();
+    r.clock.ms += 60_000;
+    await r.recorder.sweep();
+    await r.frame(1);
+    await r.recorder.flushAll();
+    expect(await r.ticks()).toEqual([
+      { track: "1", ended: true, ticks: [1] },
+      { track: "2", ended: false, ticks: [2] },
+      { track: "3", ended: false, ticks: [3, 4, 5] },
+    ]);
+  });
+
+  it("stores held messages of a relay that left at shutdown", async () => {
+    const r = await rig();
+    r.flaky.down.add("select");
+    r.info(1);
+    await r.frame(1);
+    r.recorder.release(r.ownerId, r.sessionId);
+    await r.recorder.settled();
+    // Still refused: logged, and the shutdown goes on.
+    await r.recorder.flushAll();
+    expect(r.logs.at(-1)).toBe("error recording not saved");
+    r.flaky.down.clear();
+    await r.recorder.flushAll();
+    expect(await r.ticks()).toEqual([{ track: "1", ended: false, ticks: [1] }]);
+  });
+
+  it("gives up held messages ten minutes after the relay left", async () => {
+    const r = await rig();
+    r.info(1);
+    await r.frame(1);
+    r.flaky.down.add("select");
+    r.info(2);
+    await r.frame(1);
+    r.recorder.release(r.ownerId, r.sessionId);
+    await r.recorder.settled();
+    // What needs only the store is not kept waiting.
+    expect((await r.ticks()).map(({ ticks }) => ticks)).toEqual([[1]]);
+    r.clock.ms += 10 * 60 * 1000;
+    await r.recorder.sweep();
+    expect(r.logs.at(-1)).toBe("error recording frames lost, never accepted");
+    expect(r.recorder.socketCount()).toBe(0);
+    expect(r.recorder.bufferCount()).toBe(0);
+    r.flaky.down.clear();
+    await r.recorder.flushAll();
+    expect((await r.ticks()).map(({ ticks }) => ticks)).toEqual([[1]]);
+  });
+
+  it("writes a recording left during a storage outage once storage is back", async () => {
+    const r = await rig();
+    r.info(1);
+    r.store.down = true;
+    for (let i = 0; i < 50; i += 1) {
+      await r.frame(1);
+    }
+    r.info(2);
+    await r.frame(1);
+    await r.recorder.sweep();
+    expect(r.recorder.bufferCount()).toBe(2);
+    r.store.down = false;
+    await r.recorder.sweep();
+    // The open recording keeps its chunk until that is full.
+    expect((await r.ticks()).map(({ ticks }) => ticks)).toEqual(
+      expect.arrayContaining([range(1, 50), []]),
+    );
+    expect(r.recorder.bufferCount()).toBe(1);
+  });
+
+  it("keeps a second relay's race through a lap restart that failed halfway", async () => {
+    const a = await rig();
+    const b = await rig({ beside: a, firstTick: 101 });
+    a.info(1);
+    b.info(1);
+    await a.frame(10);
+    await b.frame(10);
+    // The old recording ends, and the new row cannot be created.
+    a.flaky.down.add("insert");
+    await a.frame(1);
+    a.flaky.down.clear();
+    await b.frame(1);
+    await b.frame(1);
+    await a.frame(1);
+    a.info(2);
+    b.info(2);
+    await b.frame(1);
+    await a.recorder.flushAll();
+    // The second relay's own row stays empty: it joined the first one's.
+    const recordings = (await a.ticks())
+      .filter(({ ticks }) => ticks.length > 0)
+      .map(({ track, ticks }) => ({
+        track,
+        ticks: ticks.sort((x, y) => x - y),
+      }));
+    expect(recordings).toHaveLength(3);
+    expect(recordings).toEqual(
+      expect.arrayContaining([
+        { track: "1", ticks: [1, 101] },
+        { track: "1", ticks: [2, 3, 102, 103] },
+        { track: "2", ticks: [104] },
+      ]),
+    );
+  });
+
+  it("sweeps on a timer that stops with the server", async () => {
+    const sweep = vi
+      .spyOn(SessionRecorder.prototype, "sweep")
+      .mockResolvedValue();
+    const start = vi.spyOn(globalThis, "setInterval");
+    const stop = vi.spyOn(globalThis, "clearInterval");
+    try {
+      const app = await buildServer(
+        loadConfig({
+          NODE_ENV: "test",
+          LOG_LEVEL: "silent",
+          DATABASE_URL: "postgresql://unused:unused@127.0.0.1:9/unused",
+        }),
+        { database: database.db, objectStore: new MemoryObjectStore() },
+      );
+      expect(RECORDER_SWEEP_MS).toBe(30_000);
+      const at = start.mock.calls.findIndex(([, ms]) => ms === 30_000);
+      const timer = start.mock.results[at]?.value as NodeJS.Timeout;
+      expect(timer.hasRef()).toBe(false);
+      start.mock.calls[at]?.[0]();
+      expect(sweep).toHaveBeenCalledTimes(1);
+      await app.close();
+      expect(stop).toHaveBeenCalledWith(timer);
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 });
