@@ -37,7 +37,12 @@
  * time and no pit-loss sample (see `advanceCar`).
  */
 
-import { CAUTION_FLAGS, median, SESSION_STATE } from "./lap-tracker.js";
+import {
+  CAUTION_FLAGS,
+  CHECKERED_FLAG,
+  median,
+  SESSION_STATE,
+} from "./lap-tracker.js";
 
 /** Distance markers per lap for timing-loop gaps. */
 export const MARKERS_PER_LAP = 100;
@@ -87,6 +92,19 @@ const PIT_LOSS_SAMPLES = 5;
 const EPS = 1e-9;
 const CAUTION_MASK = Object.values(CAUTION_FLAGS).reduce((a, b) => a | b, 0);
 /**
+ * The caution bits that slow the whole field. The plain yellow bits are left
+ * out: they are usually local, and green pace goes on elsewhere.
+ */
+const FULL_COURSE_MASK =
+  CAUTION_FLAGS.RED |
+  CAUTION_FLAGS.ONE_LAP_TO_GREEN |
+  CAUTION_FLAGS.CAUTION |
+  CAUTION_FLAGS.CAUTION_WAVING;
+/** irsdk_white: the leader is on the last lap. Assumed, like the other bits. */
+const WHITE_FLAG = 0x0002;
+/** Laps a pit call needs besides the k compared: this lap and the last out lap. */
+const LAPS_AROUND_MANEUVER = 2;
+/**
  * A lap this many standard deviations off its stint's pace is no sample of
  * it: a spin, damage or traffic. Never closer than `MIN_OUTLIER_S`.
  */
@@ -94,6 +112,11 @@ const OUTLIER_SIGMAS = 3.5;
 const MIN_OUTLIER_S = 0.2;
 /** Median of |a - b| for two draws of a normal with standard deviation 1. */
 const MEDIAN_ABS_DIFFERENCE = 0.954;
+/**
+ * How long the lap counter may be a lap off the distance near the line. Past
+ * that it is not lagging a crossing: the car was towed to a stall there.
+ */
+const LAP_COUNT_LAG_S = 2;
 
 export type LapCountSource = "sdk" | "inferred";
 
@@ -126,6 +149,11 @@ export interface RivalContext {
   playerClass: string | null;
   /** Car index of the pace car, when known. It is never tracked. */
   paceCarIdx?: number | undefined;
+  /**
+   * False in practice, qualifying and warmup, where cars rank by best lap.
+   * Taken as a race when left out.
+   */
+  isRace?: boolean | undefined;
 }
 
 interface Markers {
@@ -177,6 +205,8 @@ interface CarTrack {
   readonly timeS: number;
   readonly anchor: number | null;
   readonly source: LapCountSource | null;
+  /** Since when `sdkLaps` overrules the lap counter; null while they agree. */
+  readonly countOffSinceS: number | null;
   /** Valid sample on the latest frame. */
   readonly visible: boolean;
   /** `CarIdxPosition` on the latest frame; 0 when not visible. */
@@ -228,11 +258,23 @@ interface CarTrack {
 export interface RivalState {
   readonly sessionNum: number | null;
   readonly lastTimeS: number | null;
+  /** `SessionState` and `SessionFlags` of the latest frame. */
+  readonly sessionState: number | null;
+  readonly flags: number;
+  /** The checkered flag was shown, even if its bit has dropped since. */
+  readonly finished: boolean;
   readonly cars: readonly (CarTrack | null)[];
 }
 
 export function initialRivalState(): RivalState {
-  return { sessionNum: null, lastTimeS: null, cars: [] };
+  return {
+    sessionNum: null,
+    lastTimeS: null,
+    sessionState: null,
+    flags: 0,
+    finished: false,
+    cars: [],
+  };
 }
 
 function markerIndex(pos: number): number {
@@ -304,6 +346,7 @@ function freshCar(time: number, pendingRaceStart: boolean): CarTrack {
     timeS: time,
     anchor: null,
     source: null,
+    countOffSinceS: null,
     visible: false,
     position: 0,
     markers: EMPTY_MARKERS,
@@ -1030,7 +1073,8 @@ export function stepRivals(
   ) {
     base = initialRivalState();
   }
-  const caution = ((frame.SessionFlags ?? 0) & CAUTION_MASK) !== 0;
+  const flags = frame.SessionFlags ?? 0;
+  const caution = (flags & CAUTION_MASK) !== 0;
   const beforeRacing =
     frame.SessionState !== undefined &&
     frame.SessionState < SESSION_STATE.RACING;
@@ -1084,7 +1128,12 @@ export function stepRivals(
     if (sdkCount !== null) {
       const predicted =
         car.anchor === null ? null : car.anchor + car.localLaps + dist;
-      const laps = sdkLaps(sdkCount, dist, predicted);
+      let laps = sdkLaps(sdkCount, dist, predicted);
+      const countOffSinceS =
+        laps === sdkCount ? null : (car.countOffSinceS ?? time);
+      if (countOffSinceS !== null && time - countOffSinceS > LAP_COUNT_LAG_S) {
+        laps = sdkCount;
+      }
       const anchor = laps - car.localLaps;
       if (car.anchor !== null && anchor !== car.anchor) {
         // The counter disagrees with the wraps counted here (a missed wrap,
@@ -1099,7 +1148,7 @@ export function stepRivals(
         };
         draft.completed = [];
       }
-      car = { ...car, anchor, source: "sdk" };
+      car = { ...car, anchor, source: "sdk", countOffSinceS };
     }
     cars.push(car);
     drafts.set(idx, draft);
@@ -1172,6 +1221,12 @@ export function stepRivals(
   let next: RivalState = {
     sessionNum: frame.SessionNum ?? base.sessionNum,
     lastTimeS: time,
+    sessionState: frame.SessionState ?? null,
+    flags,
+    finished:
+      base.finished ||
+      (flags & CHECKERED_FLAG) !== 0 ||
+      (frame.SessionState ?? 0) >= SESSION_STATE.CHECKERED,
     cars,
   };
 
@@ -1280,6 +1335,59 @@ export function rivalGapS(
   return null;
 }
 
+/**
+ * `rivalGapS` as reported. A car that stands still crosses no markers, so its
+ * last crossing says less and less. It will reach its next marker no sooner
+ * than now, which puts a floor under the gap while the race runs: the gap
+ * grows as the car stands. A gap that still comes out negative means the car
+ * behind was first at the marker (the two just swapped places), and is null.
+ */
+function shownGapS(
+  state: RivalState,
+  behindIdx: number,
+  aheadIdx: number,
+): number | null {
+  const gap = rivalGapS(state, behindIdx, aheadIdx);
+  if (gap === null) {
+    return null;
+  }
+  const floor = state.finished
+    ? null
+    : standingGapS(state, behindIdx, aheadIdx);
+  const shown = floor === null ? gap : Math.max(gap, floor);
+  return shown < -EPS ? null : Math.max(0, shown);
+}
+
+/**
+ * Least gap of a car that has crossed no marker for longer than a frame gap:
+ * now minus when the car ahead passed the marker this one has yet to reach.
+ */
+function standingGapS(
+  state: RivalState,
+  behindIdx: number,
+  aheadIdx: number,
+): number | null {
+  const behind = state.cars[behindIdx];
+  const ahead = state.cars[aheadIdx];
+  const last = behind == null ? null : lastMarker(behind.markers);
+  if (
+    behind?.anchor == null ||
+    ahead?.anchor == null ||
+    behind.dist === null ||
+    last === null
+  ) {
+    return null;
+  }
+  const next = last + 1 + (behind.anchor - ahead.anchor) * MARKERS_PER_LAP;
+  const tLast = markerTime(behind.markers, last);
+  const tNext = markerTime(ahead.markers, next);
+  return tLast === null ||
+    tNext === null ||
+    behind.timeS - tLast <= MAX_SAMPLE_GAP_S
+    ? null
+    : behind.timeS - tNext;
+}
+
 /** Signed: positive when the rival is ahead of the player, negative behind. */
 function gapToPlayerS(
   state: RivalState,
@@ -1292,9 +1400,9 @@ function gapToPlayerS(
     return null;
   }
   if (rival >= player) {
-    return rivalGapS(state, playerCarIdx, carIdx);
+    return shownGapS(state, playerCarIdx, carIdx);
   }
-  const gap = rivalGapS(state, carIdx, playerCarIdx);
+  const gap = shownGapS(state, carIdx, playerCarIdx);
   return gap === null ? null : -gap;
 }
 
@@ -1635,7 +1743,11 @@ export type ManeuverReason =
   | "no_gap"
   | "no_degradation_model"
   | "no_pace"
-  | "stint_unknown";
+  | "stint_unknown"
+  | "not_racing"
+  | "caution"
+  | "in_pits"
+  | "too_few_laps_left";
 
 export type ManeuverAssumption =
   | "equal_pit_loss"
@@ -1708,6 +1820,11 @@ export interface RivalReportOptions {
   outLapPenaltyS?: number;
   marginS?: number;
   maxLaps?: number;
+  /**
+   * Laps the player still has to complete, counting the one in progress.
+   * Null or left out when unknown.
+   */
+  lapsRemaining?: number | null;
   /** Fixes the pit loss instead of estimating it from observed stops. */
   pitLossOverrideS?: number;
 }
@@ -1791,8 +1908,11 @@ function classModel(
 /**
  * The report for the latest frame. Only visible, classified cars that
  * session info describes (plus the player) are ranked; the pace car is
- * never tracked. Class position is by race position when every car in the
- * class has an anchor, otherwise by overall position.
+ * never tracked. While a race runs, class position is by race position when
+ * every car in the class has an anchor. Otherwise, and before the start,
+ * after the checkered flag and outside a race, it is by overall position:
+ * distance driven says nothing about the order there. Outside a race the
+ * order is by best lap, so there are no gaps to the cars ahead in it.
  */
 export function rivalReport(
   state: RivalState,
@@ -1803,6 +1923,11 @@ export function rivalReport(
   if (playerClass === null) {
     return { status: "insufficient_data", reason: "player_class_unknown" };
   }
+  const isRace = context.isRace !== false;
+  const racing =
+    isRace &&
+    !state.finished &&
+    (state.sessionState ?? SESSION_STATE.RACING) === SESSION_STATE.RACING;
   const classOf = (idx: number): string | null =>
     idx === playerCarIdx
       ? playerClass
@@ -1824,9 +1949,10 @@ export function rivalReport(
 
   const standings = new Map<number, Standing>();
   for (const [carClass, list] of byClass) {
-    const allAnchored = list.every((entry) => entry.car.anchor !== null);
+    const byDistance =
+      racing && list.every((entry) => entry.car.anchor !== null);
     list.sort((a, b) => {
-      if (allAnchored) {
+      if (byDistance) {
         const diff = (absPos(b.car) ?? 0) - (absPos(a.car) ?? 0);
         if (diff !== 0) {
           return diff;
@@ -1848,13 +1974,15 @@ export function rivalReport(
         gapToClassLeaderS:
           rank === 0
             ? 0
-            : leader === undefined
+            : leader === undefined || !isRace
               ? null
-              : rivalGapS(state, idx, leader.idx),
+              : shownGapS(state, idx, leader.idx),
         intervalToCarAheadS:
-          ahead === undefined ? null : rivalGapS(state, idx, ahead.idx),
+          ahead === undefined || !isRace
+            ? null
+            : shownGapS(state, idx, ahead.idx),
         lapsToClassLeader:
-          abs === null || leaderAbs === null
+          abs === null || leaderAbs === null || !isRace
             ? null
             : Math.max(0, Math.floor(leaderAbs - abs + EPS)),
         recentPaceS: recentPace(car.laps),
@@ -1923,7 +2051,22 @@ export function rivalReport(
   const player = standings.get(playerCarIdx) ?? null;
   const outLapPenaltyS = options.outLapPenaltyS ?? 0;
   const marginS = options.marginS ?? DEFAULT_MANEUVER_MARGIN_S;
-  const maxLaps = options.maxLaps ?? DEFAULT_MANEUVER_MAX_LAPS;
+  const lapsLeft = options.lapsRemaining ?? null;
+  const maxLaps = Math.min(
+    options.maxLaps ?? DEFAULT_MANEUVER_MAX_LAPS,
+    lapsLeft === null ? Infinity : lapsLeft - LAPS_AROUND_MANEUVER,
+  );
+  /** Why no call can be used now, whatever the numbers say. */
+  const unusable = (target: CarTrack): ManeuverReason | null =>
+    !racing
+      ? "not_racing"
+      : (state.flags & FULL_COURSE_MASK) !== 0
+        ? "caution"
+        : playerCar?.onPit === true || target.onPit === true
+          ? "in_pits"
+          : maxLaps < 1 || (state.flags & WHITE_FLAG) !== 0
+            ? "too_few_laps_left"
+            : null;
 
   const evaluate = (kind: "undercut" | "overcut"): ManeuverResult => {
     if (player === null || playerCar === null) {
@@ -1943,6 +2086,10 @@ export function rivalReport(
       };
     }
     const targetCarIdx = target.idx;
+    const reason = unusable(target.car);
+    if (reason !== null) {
+      return { status: "insufficient_data", reason, targetCarIdx };
+    }
     const intervalS = player.intervalToCarAheadS;
     if (intervalS === null) {
       return { status: "insufficient_data", reason: "no_gap", targetCarIdx };

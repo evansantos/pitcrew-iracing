@@ -145,6 +145,8 @@ function rivalInfoFrom(info: SessionInfoPayload): RivalInfo {
       playerCarIdx: info.player.carIdx,
       cars,
       playerClass: playerClassFrom(info),
+      // "unknown" is read as a race, as before the type was used here.
+      isRace: info.session.type === "race" || info.session.type === "unknown",
     },
     names,
   };
@@ -153,13 +155,21 @@ function rivalInfoFrom(info: SessionInfoPayload): RivalInfo {
 /**
  * The core rival report as the wire's rivals block. Rivals go by label
  * ("#" + car number); a display name is added only where session info
- * says the driver consents. Member ids never reach the server.
+ * says the driver consents. Member ids never reach the server. No out-lap
+ * penalty is passed: none is measured yet, so gains carry
+ * `outLapPenaltyS: 0` and the web says no out-lap loss is included.
  */
-function rivalsBlock(state: SessionStrategy): StrategyPayload["rivals"] {
+function rivalsBlock(
+  state: SessionStrategy,
+  frame: RawSdkFrame,
+): StrategyPayload["rivals"] {
   if (state.rivalInfo === null) {
     return { status: "insufficient_data", reason: "no_session_info" };
   }
-  const report = rivalReport(state.rivals, state.rivalInfo.context);
+  const distance = lapsLeft(state.tracker, frame);
+  const report = rivalReport(state.rivals, state.rivalInfo.context, {
+    lapsRemaining: distance.status === "ok" ? distance.lapsRemaining : null,
+  });
   if (report.status !== "ok") {
     return { status: "insufficient_data", reason: report.reason };
   }
@@ -349,7 +359,7 @@ export class StrategyEngine {
         fuel,
         tires: null,
         pitWindow: null,
-        rivals: rivalsBlock(state),
+        rivals: rivalsBlock(state, frame),
       },
     };
     state.seq += 1;

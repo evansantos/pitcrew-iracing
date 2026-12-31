@@ -188,6 +188,18 @@ describe("strategy rivals block", () => {
     }
   });
 
+  it.each(["not_racing", "caution", "in_pits", "too_few_laps_left"])(
+    "accepts a pit call withheld for %s",
+    (reason) => {
+      const undercut = {
+        status: "insufficient_data",
+        reason,
+        targetCarIdx: 1,
+      };
+      expect(check({ ...okRivals, undercut })).toEqual([true, true]);
+    },
+  );
+
   it("rejects a name without consent", () => {
     const rivals = structuredClone(okRivals);
     rivals.rivals[0] = rival(1, { consent: false, displayName: "Hidden" });

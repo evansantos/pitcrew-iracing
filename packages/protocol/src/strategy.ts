@@ -133,7 +133,9 @@ const standingShape = {
   carIdx,
   carClass: z.string().min(1),
   overallPosition: position,
-  classPosition: position,
+  classPosition: position.describe(
+    "By race distance while a race runs, otherwise by CarIdxPosition.",
+  ),
   lapCountSource: z
     .enum(["sdk", "inferred"])
     .nullable()
@@ -150,7 +152,7 @@ const standingShape = {
     .number()
     .nullable()
     .describe(
-      "Gap to the car directly ahead in class, read like gapToClassLeaderS. Null for the leader.",
+      "Gap to the car directly ahead in class, read like gapToClassLeaderS. Null for the leader, outside a race, and while the two cars' order and marker times disagree (they just swapped places).",
     ),
   lapsToClassLeader: count.nullable(),
   recentPaceS: z
@@ -212,7 +214,10 @@ const maneuverSchema = z.discriminatedUnion("status", [
       ),
     smallestViableLaps: position.nullable(),
     sameLap: z.boolean(),
-    outLapPenaltyS: z.number().nonnegative(),
+    outLapPenaltyS: z
+      .number()
+      .nonnegative()
+      .describe("0 when no out-lap loss is included in gainS."),
     marginS: z.number().nonnegative(),
     assumptions: z.array(
       z.enum([
@@ -234,6 +239,10 @@ const maneuverSchema = z.discriminatedUnion("status", [
       "no_degradation_model",
       "no_pace",
       "stint_unknown",
+      "not_racing",
+      "caution",
+      "in_pits",
+      "too_few_laps_left",
     ]),
     targetCarIdx: carIdx.nullable(),
   }),

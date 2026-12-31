@@ -911,6 +911,51 @@ describe("StrategyEngine rivals (EVA-19)", () => {
     });
   });
 
+  it("ranks a class by the SDK position and makes no pit call in practice", () => {
+    const engine = new StrategyEngine();
+    const info = rivalInfo();
+    engine.accept({
+      ...info,
+      payload: {
+        ...info.payload,
+        session: { ...info.payload.session, type: "practice" },
+      },
+    });
+    // By best lap: car 0, the player, car 1. On the road car 1 is first.
+    const rivals = engine.accept(
+      rivalFrame(0, { CarIdxPosition: [1, 3, 2, 4] }),
+    )?.payload.rivals;
+    expect(rivals).toMatchObject({
+      player: { classPosition: 2 },
+      rivals: [
+        { carIdx: 0, classPosition: 1 },
+        { carIdx: 1, classPosition: 3 },
+        { carIdx: 3, classPosition: 1 },
+      ],
+      undercut: { status: "insufficient_data", reason: "not_racing" },
+      overcut: { status: "insufficient_data", reason: "not_racing" },
+    });
+  });
+
+  it("makes no pit call with too few laps left", () => {
+    const engine = new StrategyEngine();
+    engine.accept(rivalInfo());
+    lastRivals(engine);
+    const undercutWith = (i: number, SessionLapsRemainEx: number) => {
+      const rivals = engine.accept(rivalFrame(i, { SessionLapsRemainEx }))
+        ?.payload.rivals;
+      return rivals?.status === "ok" ? rivals.undercut : null;
+    };
+    expect(undercutWith(120, 2)).toEqual({
+      status: "insufficient_data",
+      reason: "too_few_laps_left",
+      targetCarIdx: 0,
+    });
+    expect(undercutWith(121, 3)).not.toMatchObject({
+      reason: "too_few_laps_left",
+    });
+  });
+
   it("starts the rival state over when the player's car changes", () => {
     const engine = new StrategyEngine();
     engine.accept(rivalInfo());
