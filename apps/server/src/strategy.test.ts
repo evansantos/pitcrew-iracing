@@ -1038,6 +1038,41 @@ describe("StrategyEngine rivals (EVA-19)", () => {
     });
   });
 
+  it("uses no roster of another session, whichever comes first", () => {
+    const engine = new StrategyEngine();
+    const infoFor = (num: number, displayName: string) => {
+      const info = rivalInfo();
+      return {
+        ...info,
+        payload: {
+          ...info.payload,
+          session: { ...info.payload.session, num },
+          drivers: info.payload.drivers.map((driver) =>
+            driver.carIdx === 1 && driver.consent
+              ? { ...driver, displayName }
+              : driver,
+          ),
+        },
+      };
+    };
+    const rivalsAt = (i: number, SessionNum: number) =>
+      engine.accept(rivalFrame(i, { SessionNum }))?.payload.rivals;
+    const none = { status: "insufficient_data", reason: "no_session_info" };
+
+    engine.accept(infoFor(2, "Before"));
+    expect(JSON.stringify(rivalsAt(0, 2))).toContain("Before");
+    // The next session's frames come before its info.
+    expect(rivalsAt(1, 3)).toEqual(none);
+    engine.accept(infoFor(3, "After"));
+    const now = JSON.stringify(rivalsAt(2, 3));
+    expect(now).toContain("After");
+    expect(now).not.toContain("Before");
+    // And the other way round.
+    engine.accept(infoFor(4, "Later"));
+    expect(rivalsAt(3, 3)).toEqual(none);
+    expect(JSON.stringify(rivalsAt(4, 4))).toContain("Later");
+  });
+
   it("makes no pit call while the race's length or the session's type is unknown", () => {
     const undercutIn = (
       type: "race" | "unknown",
