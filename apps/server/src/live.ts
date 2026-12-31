@@ -52,7 +52,7 @@ export interface LiveLimits {
   maxViewersPerSession: number;
   /** Spectators across all of one owner's share links. */
   maxSpectatorsPerOwner: number;
-  /** Above this, a viewer skips latest-wins updates until it drains. */
+  /** Above this, a viewer skips snapshots and strategy until it drains. */
   softBufferedBytes: number;
   /** Above this, a viewer is too slow to keep and is closed. */
   hardBufferedBytes: number;
@@ -128,8 +128,8 @@ interface Viewer {
   /** The share link a spectator joined through, or null for the owner. */
   shareLinkId: string | null;
   seq: number;
-  /** Source stream and seq of the last latest-wins message sent, per type. */
-  delivered: Map<LatestType, string>;
+  /** The last latest-wins message sent, per type, so none is sent twice. */
+  delivered: Map<LatestType, LiveMessage>;
 }
 
 interface SessionState {
@@ -174,6 +174,11 @@ export class LiveHub {
   private readonly links = new Map<string, LinkState>();
   /** Recording session id to the relay session id that streams into it. */
   private readonly feeds = new Map<string, string>();
+  /**
+   * Whether a relay is streaming this session now. Its session is kept while
+   * it is, because the relay sends session info only when it changes.
+   */
+  isRelayConnected: (relaySessionId: string) => boolean = () => false;
   private prunedAt: number;
   private readonly counts: Omit<LiveMetrics, "sessions" | "viewers"> = {
     published: 0,
@@ -253,6 +258,14 @@ export class LiveHub {
     return previous;
   }
 
+  /**
+   * Says that a new relay connection streams this session. Its streams may
+   * start again at seq 0, which must not read as repeats of the last ones.
+   */
+  relayAttached(relaySessionId: string): void {
+    this.sessions.get(relaySessionId)?.sourceSeq.clear();
+  }
+
   /** The session a relay session records into now. Itself when it has not moved. */
   recordingFor(relaySessionId: string): string {
     for (const [recordingId, relay] of this.feeds) {
@@ -313,6 +326,9 @@ export class LiveHub {
     }
 
     state.latest.set(message.type, message);
+    if (message.type === "session.info") {
+      redactWithdrawnNames(state, message);
+    }
     if (THROTTLED_TYPES.has(message.type)) {
       this.schedule(state, message.type, now);
     } else {
@@ -608,16 +624,19 @@ export class LiveHub {
       return;
     }
     if (latestType !== null) {
-      const source = `${message.streamId}\u0000${message.seq}`;
-      if (viewer.delivered.get(latestType) === source) {
+      if (viewer.delivered.get(latestType) === message) {
         return;
       }
-      if (socket.bufferedAmount > this.limits.softBufferedBytes) {
-        // A newer one will follow. Events are never skipped.
+      if (
+        THROTTLED_TYPES.has(latestType) &&
+        socket.bufferedAmount > this.limits.softBufferedBytes
+      ) {
+        // A newer one will follow. Events and session info, which may not
+        // change again, are never skipped.
         this.counts.skippedSlow += 1;
         return;
       }
-      viewer.delivered.set(latestType, source);
+      viewer.delivered.set(latestType, message);
     }
     const stamped = {
       ...message,
@@ -636,6 +655,11 @@ export class LiveHub {
     }
     this.prunedAt = now;
     for (const [sessionId, state] of this.sessions) {
+      if (this.isRelayConnected(sessionId)) {
+        // The idle time counts from when the relay leaves.
+        state.touchedAt = now;
+        continue;
+      }
       if (
         state.viewers.size === 0 &&
         state.timers.size === 0 &&
@@ -649,6 +673,44 @@ export class LiveHub {
         this.feeds.delete(recordingId);
       }
     }
+  }
+}
+
+/**
+ * Takes the names of drivers who no longer consent out of the cached strategy
+ * message. It would otherwise reach a viewer who joins before the next frame.
+ */
+function redactWithdrawnNames(
+  state: SessionState,
+  info: SessionInfoMessage,
+): void {
+  const strategy = state.latest.get("strategy.recommendation");
+  if (
+    strategy?.type !== "strategy.recommendation" ||
+    strategy.payload.rivals?.status !== "ok"
+  ) {
+    return;
+  }
+  const allowed = new Map<number, string>();
+  for (const driver of info.payload.drivers) {
+    if (driver.consent) {
+      allowed.set(driver.carIdx, driver.displayName);
+    }
+  }
+  const { rivals } = strategy.payload;
+  let withdrawn = false;
+  const cars = rivals.rivals.map((rival) => {
+    if (!rival.consent || allowed.get(rival.carIdx) === rival.displayName) {
+      return rival;
+    }
+    withdrawn = true;
+    return { ...rival, consent: false as const, displayName: null };
+  });
+  if (withdrawn) {
+    state.latest.set("strategy.recommendation", {
+      ...strategy,
+      payload: { ...strategy.payload, rivals: { ...rivals, rivals: cars } },
+    });
   }
 }
 

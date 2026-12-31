@@ -200,6 +200,11 @@ export async function buildServer(
     recorder.release(connection.ownerUserId, connection.sessionId);
   });
   const hub = options.liveHub ?? new LiveHub();
+  // A relay may reuse its streamId from seq 0 after a restart.
+  gateway.onAttached((connection) => {
+    hub.relayAttached(connection.sessionId);
+  });
+  hub.isRelayConnected = (sessionId) => gateway.hasSession(sessionId);
   const liveTickets = options.liveTickets ?? new LiveTicketStore();
   // The relay streams under one session id while each event records into its
   // own row, so viewers and share links follow the recording.

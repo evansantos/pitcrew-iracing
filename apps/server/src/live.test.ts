@@ -271,6 +271,17 @@ describe("LiveHub", () => {
     expect(socket.types()).toEqual(["event.pit", "domain.snapshot"]);
   });
 
+  it("sends a backed-up viewer session info, which may not change again", () => {
+    const live = hub();
+    const socket = viewer(live, "session-a");
+    socket.bufferedAmount = DEFAULT_LIVE_LIMITS.softBufferedBytes + 1;
+
+    live.publish(message("sessionInfo", "session-a", 0));
+
+    expect(socket.types()).toEqual(["session.info"]);
+    expect(live.metrics().skippedSlow).toBe(0);
+  });
+
   it("closes a viewer that is far too slow", () => {
     const live = hub();
     const socket = viewer(live, "session-a");
@@ -335,6 +346,143 @@ describe("LiveHub", () => {
     expect(live.metrics().sessions).toBe(2);
     expect(viewer(live, "session-a").sent).toHaveLength(0);
     expect(watcher.closedWith).toBeNull();
+  });
+
+  it("keeps session info while a relay is connected, however long it is quiet", () => {
+    const live = hub({ idleSessionMs: 60_000 });
+    let connected = true;
+    live.isRelayConnected = (sessionId) =>
+      sessionId === "session-a" && connected;
+    live.publish(message("sessionInfo", "session-a", 0));
+
+    vi.advanceTimersByTime(16 * 60_000);
+    live.publish(message("pitEvent", "session-b", 0));
+    const late = viewer(live, "session-a");
+    expect(late.types()).toEqual(["session.info"]);
+    late.close();
+
+    connected = false;
+    vi.advanceTimersByTime(120_000);
+    live.publish(message("pitEvent", "session-b", 1));
+    expect(viewer(live, "session-a").sent).toHaveLength(0);
+  });
+
+  describe("withdrawn consent", () => {
+    const pit = {
+      stops: 0,
+      lastStopLap: null,
+      inPitLane: false,
+      lastPitLaneTimeS: null,
+      stintLaps: null,
+    };
+
+    function rival(carIdx: number, displayName: string) {
+      return {
+        carIdx,
+        carClass: "GT3",
+        carNumber: String(carIdx),
+        label: `#${carIdx}`,
+        overallPosition: carIdx,
+        classPosition: carIdx,
+        lapCountSource: null,
+        gapToClassLeaderS: null,
+        intervalToCarAheadS: null,
+        lapsToClassLeader: null,
+        recentPaceS: null,
+        pit,
+        gapToPlayerS: null,
+        lapsAheadOfPlayer: null,
+        lapsBehindPlayer: null,
+        gapTrend: null,
+        consent: true,
+        displayName,
+      };
+    }
+
+    function strategyWith(names: Record<number, string>) {
+      const base = message("strategy", "session-a", 0, "engine");
+      const none = {
+        status: "insufficient_data",
+        reason: "no_gap",
+        targetCarIdx: null,
+      };
+      return {
+        ...base,
+        payload: {
+          ...base.payload,
+          rivals: {
+            status: "ok",
+            playerClass: "GT3",
+            player: null,
+            rivals: Object.entries(names).map(([idx, name]) =>
+              rival(Number(idx), name),
+            ),
+            pitLoss: null,
+            degradation: null,
+            undercut: none,
+            overcut: none,
+          },
+        },
+      } as unknown as LiveMessage;
+    }
+
+    function infoWith(seq: number, names: Record<number, string | null>) {
+      const base = message("sessionInfo", "session-a", seq);
+      return {
+        ...base,
+        payload: {
+          ...base.payload,
+          drivers: Object.entries(names).map(([idx, displayName]) => ({
+            carIdx: Number(idx),
+            carNumber: idx,
+            carClass: "GT3",
+            carScreenName: "Test GT3",
+            consent: displayName !== null,
+            displayName,
+          })),
+        },
+      } as unknown as LiveMessage;
+    }
+
+    it("takes the name out of the cached strategy for a viewer who joins later", () => {
+      const live = hub();
+      live.publish(infoWith(0, { 4: "Alice Consented", 5: "Bob Consented" }));
+      live.publish(strategyWith({ 4: "Alice Consented", 5: "Bob Consented" }));
+
+      live.publish(infoWith(1, { 4: null, 5: "Bob Consented" }));
+
+      const { sent } = viewer(live, "session-a");
+      expect(sent.map((each) => each.type)).toEqual([
+        "session.info",
+        "strategy.recommendation",
+      ]);
+      expect(JSON.stringify(sent)).not.toContain("Alice");
+      expect(sent[1]).toMatchObject({
+        payload: {
+          rivals: {
+            rivals: [
+              { carIdx: 4, label: "#4", consent: false, displayName: null },
+              { carIdx: 5, consent: true, displayName: "Bob Consented" },
+            ],
+          },
+        },
+      });
+    });
+
+    it("takes it out when the driver leaves or another takes the car", () => {
+      const lists: Array<Record<number, string>> = [
+        {},
+        { 4: "Carol Consented" },
+      ];
+      for (const after of lists) {
+        const live = hub();
+        live.publish(strategyWith({ 4: "Alice Consented" }));
+        live.publish(infoWith(1, after));
+        expect(JSON.stringify(viewer(live, "session-a").sent)).not.toContain(
+          "Alice",
+        );
+      }
+    });
   });
 
   describe("spectators", () => {
