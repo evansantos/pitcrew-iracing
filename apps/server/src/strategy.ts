@@ -8,6 +8,7 @@ import {
   initialRivalState,
   initialTrackerState,
   knownFuelPerLap,
+  type LapsLeft,
   type LapsLeftUnknownReason,
   type LapTrackerState,
   lapsLeft,
@@ -143,6 +144,8 @@ type RivalSlotEntry = Pick<
 
 interface RivalInfo {
   context: RivalContext;
+  /** `session.num`: the `SessionNum` that `context.isRace` is about. */
+  sessionNum: number;
   /**
    * The car last seen in each slot, kept after it leaves session info, so
    * whoever takes the slot next is told apart from it.
@@ -182,6 +185,26 @@ function sameEntry(a: RivalSlotEntry, b: RivalSlotEntry): boolean {
   );
 }
 
+/**
+ * The entry to remember for a slot. A blank keeps what was known about the
+ * same car, so it can't hide the next one. Another car's entry starts over.
+ */
+function rememberedEntry(
+  before: RivalSlotEntry | undefined,
+  now: RivalSlotEntry,
+): RivalSlotEntry {
+  if (before === undefined || !sameEntry(before, now)) {
+    return now;
+  }
+  const keep = (key: keyof RivalSlotEntry) =>
+    now[key].trim() === "" ? before[key] : now[key];
+  return {
+    carNumber: keep("carNumber"),
+    carClass: keep("carClass"),
+    carScreenName: keep("carScreenName"),
+  };
+}
+
 /** Slots that hold another entry than they last did. */
 function retakenSlots(
   before: RivalInfo | null,
@@ -207,7 +230,10 @@ function rivalInfoFrom(
       carNumber: orBlank(driver.carNumber),
       carClass: orBlank(driver.carClass),
     });
-    entries.set(driver.carIdx, driver);
+    entries.set(
+      driver.carIdx,
+      rememberedEntry(before?.entries.get(driver.carIdx), driver),
+    );
     if (driver.consent) {
       names.set(driver.carIdx, driver.displayName);
     }
@@ -220,9 +246,25 @@ function rivalInfoFrom(
       // "unknown" is read as a race, as before the type was used here.
       isRace: info.session.type === "race" || info.session.type === "unknown",
     },
+    sessionNum: info.session.num,
     entries,
     names,
   };
+}
+
+/**
+ * `lapsLeft`, told whether this is a race. Session info for another
+ * `SessionNum` says nothing about this frame's session, so that is read as a
+ * race: after practice, the race's first frames can arrive before its info.
+ */
+function sessionLapsLeft(state: SessionStrategy, frame: RawSdkFrame): LapsLeft {
+  const info = state.rivalInfo;
+  return lapsLeft(state.tracker, frame, {
+    isRace:
+      info === null ||
+      info.sessionNum !== frame.SessionNum ||
+      info.context.isRace,
+  });
 }
 
 /**
@@ -239,7 +281,7 @@ function rivalsBlock(
   if (state.rivalInfo === null) {
     return { status: "insufficient_data", reason: "no_session_info" };
   }
-  const distance = lapsLeft(state.tracker, frame);
+  const distance = sessionLapsLeft(state, frame);
   const report = rivalReport(state.rivals, state.rivalInfo.context, {
     lapsRemaining: distance.status === "ok" ? distance.lapsRemaining : null,
   });
@@ -515,7 +557,7 @@ const WIRE_REASON: Record<
  */
 function fuelBlock(state: SessionStrategy, frame: RawSdkFrame): FuelBlock {
   const lapTimeS = playerLapTimeS(state.tracker);
-  const distance = lapsLeft(state.tracker, frame);
+  const distance = sessionLapsLeft(state, frame);
   const fuelPerLap = plannedFuelPerLap(state.tracker);
   let result: FuelStrategyResult | null = null;
   if (state.tankLiters !== null && distance.status === "ok") {
@@ -595,6 +637,7 @@ function fuelBlock(state: SessionStrategy, frame: RawSdkFrame): FuelBlock {
     litersToAdd: result.fuelToAddLiters,
     lapsUntilEmpty: result.lapsOfFuel,
     canFinish: result.stops.length === 0,
+    reachesFlag: result.dryOnLap === null,
     reserveLiters: result.reserveLiters,
     dryBeforeNextPit: result.dryBeforeNextPit,
     assumptions: [...assumptions],

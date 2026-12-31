@@ -40,6 +40,26 @@ export const domainSnapshotPayloadSchema = z.strictObject({
   sessionTimeSeconds: z.number().nonnegative(),
   lap: z.number().int().nonnegative(),
   lapDistPct: z.number().min(0).max(1),
+  session: z
+    .strictObject({
+      timeRemainSeconds: z
+        .number()
+        .nonnegative()
+        .nullable()
+        .describe(
+          "SessionTimeRemain. Null before the clock starts and without a time limit.",
+        ),
+      lapsRemaining: z
+        .number()
+        .int()
+        .nonnegative()
+        .nullable()
+        .describe(
+          "SessionLapsRemainEx as the sim counts it. Null when the session is not lap-limited.",
+        ),
+    })
+    .optional()
+    .describe("What the sim says is left of the session."),
   player: z.strictObject({
     speedMps: z.number().nonnegative(),
     rpm: z.number().nonnegative(),

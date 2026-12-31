@@ -2071,10 +2071,11 @@ export type LapsLeftUnknownReason =
  *   including the current one: 1, or 0 once they crossed under the flag.
  * - `timed`: the same, worked out here from the leader's clock and the
  *   player's lap time.
- * - `laps`: `SessionLapsRemainEx`, plus one while the leader has started a
- *   lap the player has not (`nextOwedLap`). It is iRacing's count for the
- *   session, read as following the leader, not the player, and it is not
- *   confirmed on a capture whether it counts the lap in progress (EVA-63).
+ * - `laps`: `SessionLapsRemainEx`, plus one in a race while the leader has
+ *   started a lap the player has not (`nextOwedLap`). It is iRacing's
+ *   count for the session, read as following the leader, not the player,
+ *   and it is not confirmed on a capture whether it counts the lap in
+ *   progress (EVA-63).
  *   `planFuel` reads it as counting the lap in progress (lap 10 of 40 is
  *   31). If it does not, the plan is short by one lap. If it follows the
  *   player instead, the added lap is one too many. Not changed here:
@@ -2136,6 +2137,15 @@ export type LapsLeft =
     }
   | { status: "unknown"; reasons: LapsLeftUnknownReason[] };
 
+export interface LapsLeftOptions {
+  /**
+   * False in practice, qualifying and warmup, where position 1 is the best
+   * lap and not the car furthest ahead, so no lap is owed to it. Taken as a
+   * race when left out.
+   */
+  isRace?: boolean | undefined;
+}
+
 /**
  * Laps left to complete, including the current one. Once the leader has
  * taken the checkered flag, that is the lap in progress, or none once the
@@ -2151,7 +2161,7 @@ export type LapsLeft =
  * through either. A RemainEx above 0 still passes through during the
  * drop, which cannot shorten a race that still has laps left.
  * Otherwise lap-limited sessions use `SessionLapsRemainEx`, and one more
- * lap from the leader's crossing until the player's. Timed sessions
+ * lap in a race from the leader's crossing until the player's. Timed sessions
  * (32767) follow the overall leader's clock: the race ends at the leader's
  * first crossing at or after zero. The leader is the car with
  * `CarIdxPosition` 1; when its data is not in the frame the result is
@@ -2169,6 +2179,7 @@ export type LapsLeft =
 export function lapsLeft(
   state: LapTrackerState,
   frame: TrackerFrame,
+  options: LapsLeftOptions = {},
 ): LapsLeft {
   // A dropped flag bit clears `checkered` for that frame. The hold lasts
   // for any number of dropped samples. When iRacing also reports RemainEx
@@ -2217,7 +2228,7 @@ export function lapsLeft(
         distance: { kind: "laps", lapsRemaining: 1 },
       };
     }
-    if (state.owedLap !== null) {
+    if (state.owedLap !== null && options.isRace !== false) {
       return {
         status: "ok",
         kind: "laps",

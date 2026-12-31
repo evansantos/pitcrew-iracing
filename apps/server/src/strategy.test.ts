@@ -589,6 +589,7 @@ describe("StrategyEngine: the numbers on the card", () => {
       litersToAdd: expect.closeTo(33.75, 6),
       lapsUntilEmpty: expect.closeTo(9.5, 6),
       canFinish: false,
+      reachesFlag: false,
       reserveLiters: expect.closeTo(1.25, 6),
       dryBeforeNextPit: false,
       assumptions: expect.arrayContaining([
@@ -605,6 +606,20 @@ describe("StrategyEngine: the numbers on the card", () => {
       lapsUntilEmpty: expect.closeTo(23.5, 6),
       canFinish: true,
     });
+  });
+
+  it("says when the flag is reached though part of the reserve is missing", () => {
+    const flags = (fuelAtOne: number) => {
+      const fuel = cardAt({ perLap: 2.5, fuelAtOne, until: 7.5 });
+      return fuel.status === "estimated"
+        ? [fuel.canFinish, fuel.reachesFlag]
+        : null;
+    };
+    // At 7.5, 16.25 L are gone and the flag takes 56.25 L more: 72.5 L at
+    // 1.0. The reserve is 1.25 L on top.
+    expect(flags(75)).toEqual([true, true]);
+    expect(flags(73.125)).toEqual([false, true]);
+    expect(flags(72.4)).toEqual([false, false]);
   });
 
   it("a car that reaches the flag only on its reserve needs a stop", () => {
@@ -713,6 +728,73 @@ describe("StrategyEngine: the numbers on the card", () => {
       litersRemaining: expect.closeTo(22.75, 6),
       litersToAdd: expect.closeTo(33.75, 6),
       assumptions: expect.arrayContaining(["player_still_on_leaders_last_lap"]),
+    });
+  });
+
+  describe("the leader's crossing by session type", () => {
+    /**
+     * Car 0 is position 1 and 0.4 lap ahead on the road; the sim counts
+     * `count` laps. Liters to add with the player at 7.5 (car 0 at 7.9)
+     * and at 7.7 (car 0 at 8.1).
+     */
+    function toAdd(info: SessionInfoMessage | null, sessionNum = 2) {
+      const engine = new StrategyEngine();
+      engine.accept(sessionInfo(1));
+      const seen: number[] = [];
+      for (let i = 0; i <= 168; i += 1) {
+        const progress = 0.98 + i * STEP;
+        if (i === 100 && info !== null) {
+          engine.accept(info);
+        }
+        const fuel = engine.accept(
+          frame({
+            i,
+            progress,
+            fuel: 40 - 2.5 * (progress - 1),
+            onPit: false,
+            extra: {
+              SessionNum: sessionNum,
+              SessionLapsRemainEx: RACE_LAPS - Math.floor(progress),
+              CarIdxLapDistPct: [(progress + 0.4) % 1, progress % 1],
+              CarIdxPosition: [1, 2],
+            },
+          }),
+        )?.payload.fuel;
+        if ((i === 163 || i === 168) && fuel?.status === "estimated") {
+          seen.push(fuel.litersToAdd);
+        }
+      }
+      return seen;
+    }
+    const typed = (type: SessionInfoMessage["payload"]["session"]["type"]) => {
+      const info = sessionInfo(1);
+      return {
+        ...info,
+        payload: {
+          ...info.payload,
+          session: { ...info.payload.session, type },
+        },
+      };
+    };
+    // The count is 30 - 7 = 23, so the flag takes 23 laps of 2.5 L from the
+    // start of lap 7, where 40 - 15 = 25 L are on board, plus 1.25 L:
+    // 57.5 + 1.25 - 25 = 33.75 L, and an owed lap is 2.5 L more.
+    const same = [33.75, 33.75].map((liters) => expect.closeTo(liters, 6));
+    const owed = [33.75, 36.25].map((liters) => expect.closeTo(liters, 6));
+
+    it.each(["practice", "qualify", "warmup", "testing"] as const)(
+      "adds no lap in %s, where position 1 is the best lap",
+      (type) => {
+        expect(toAdd(typed(type))).toEqual(same);
+      },
+    );
+
+    it.each(["race", "unknown"] as const)("adds it in %s", (type) => {
+      expect(toAdd(typed(type))).toEqual(owed);
+    });
+
+    it("adds it when session info is still about another session", () => {
+      expect(toAdd(typed("practice"), 3)).toEqual(owed);
     });
   });
 
@@ -1260,6 +1342,42 @@ describe("StrategyEngine rivals (EVA-19)", () => {
       expect(stopsAfter(swapped)).toEqual([kept, kept]);
       expect(stopsAfter(rivalInfo())).toEqual([kept, kept]);
       expect(stopsAfter(withCar0({ carNumber: "" }))).toEqual([kept, kept]);
+    });
+
+    it("tells the next car after a blank entry for the one before", () => {
+      const blank = withCar0({
+        carNumber: "",
+        carClass: " ",
+        carScreenName: "",
+      });
+      const next = withCar0({ carNumber: "777" });
+      expect(stopsAfter(blank, next)).toEqual([dropped, kept]);
+      expect(stopsAfter(blank, blank, next)).toEqual([dropped, kept]);
+      expect(stopsAfter(blank, withCar0({ carClass: "GT4" }))).toEqual([
+        dropped,
+        kept,
+      ]);
+      expect(stopsAfter(blank, rivalInfo())).toEqual([kept, kept]);
+    });
+
+    it("remembers nothing of the car before for a blank in the next one's entry", () => {
+      // #777 comes without a car name, stops once, then its name arrives.
+      const engine = new StrategyEngine();
+      engine.accept(rivalInfo());
+      engine.accept(rivalFrame(0));
+      engine.accept(withCar0({ carNumber: "777", carScreenName: "" }));
+      for (let i = 1; i < 120; i += 1) {
+        const pit = i >= 70 && i < 78;
+        engine.accept(
+          rivalFrame(i, { CarIdxOnPitRoad: [pit, false, false, false] }),
+        );
+      }
+      engine.accept(withCar0({ carNumber: "777", carScreenName: "Other GT3" }));
+      const rivals = engine.accept(rivalFrame(120))?.payload.rivals;
+      expect(
+        rivals?.status === "ok" &&
+          rivals.rivals.find((r) => r.carIdx === 0)?.pit.stops,
+      ).toBe(1);
     });
 
     it("tells the next car in a slot that was empty for a while", () => {

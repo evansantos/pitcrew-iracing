@@ -43,6 +43,7 @@ describe("domainSnapshot", () => {
       sessionTimeSeconds: 120.5,
       lap: 3,
       lapDistPct: 0.42,
+      session: { timeRemainSeconds: 1800, lapsRemaining: 12 },
       player: {
         speedMps: 62.4,
         rpm: 6400,
@@ -99,6 +100,22 @@ describe("domainSnapshot", () => {
       bestLapSeconds: null,
     });
     expect(early.opponents[0]?.position).toBeNull();
+  });
+
+  it("gives the sim's own time and laps left, and null where it has none", () => {
+    const left = (SessionTimeRemain: number, SessionLapsRemainEx: number) => {
+      const { session } = snapshot({ SessionTimeRemain, SessionLapsRemainEx });
+      return [session.timeRemainSeconds, session.lapsRemaining];
+    };
+    expect(left(180.5, 17)).toEqual([180.5, 17]);
+    expect(left(0, 0)).toEqual([0, 0]);
+    // Clock not started, and no lap limit.
+    expect(left(-1, 32767)).toEqual([null, null]);
+    expect(left(60, -1)).toEqual([60, null]);
+    // 48 hours and up is no time limit: iRacing's 604800 s counts down.
+    expect(left(172799, 5)).toEqual([172799, 5]);
+    expect(left(172800, 5)).toEqual([null, 5]);
+    expect(left(604700, 5)).toEqual([null, 5]);
   });
 
   it("lists only occupied slots that session info names, and never the player", () => {

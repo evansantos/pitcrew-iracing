@@ -4,6 +4,7 @@ import {
   initialTrackerState,
   knownFuelPerLap,
   type LapsLeft,
+  type LapsLeftOptions,
   type LapTrackerState,
   lapsLeft,
   noteDriverChange,
@@ -62,6 +63,7 @@ function drive(
   to: number,
   sampleAt: (t: number) => Sample | null,
   start: LapTrackerState = initialTrackerState({ playerCarIdx: 0 }),
+  options?: LapsLeftOptions,
 ): { state: LapTrackerState; at: (t: number) => LapsLeft } {
   let state = start;
   const results = new Map<number, LapsLeft>();
@@ -73,7 +75,7 @@ function drive(
     }
     const frame = frameOf(sample);
     state = stepTracker(state, frame).state;
-    results.set(t, lapsLeft(state, frame));
+    results.set(t, lapsLeft(state, frame, options));
   }
   return {
     state,
@@ -125,6 +127,20 @@ describe("a lap-limited race with the leader ahead", () => {
     // Both across: laps 7 to 20 are 14.
     expect(at(610)).toMatchObject({ lapsRemaining: 14 });
     expect(at(610)).not.toHaveProperty("assumptions");
+  });
+
+  it("adds no lap outside a race, where position 1 is only the best lap", () => {
+    // Car 1 is at 6.05 and the player at 5.95: the count of 14 stands.
+    const countAt605 = (options?: LapsLeftOptions) =>
+      drive(300, 620, follow(0.1), undefined, options).at(605);
+    expect(countAt605({ isRace: false })).toEqual({
+      status: "ok",
+      kind: "laps",
+      lapsRemaining: 14,
+      distance: { kind: "laps", lapsRemaining: 14 },
+    });
+    expect(laps(countAt605({ isRace: true }))).toBe(15);
+    expect(laps(countAt605({}))).toBe(15);
   });
 
   it("holds from the first frame, before any crossing was seen", () => {
