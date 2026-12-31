@@ -17,6 +17,7 @@ A friend opens `/<locale>/view#CODE` on a phone and follows a driver's fuel with
 ## Gotchas
 
 - The plan aims to finish with half a lap of fuel in the tank, so fuel to add is that much more than the race needs. It is shown rounded up, and the reserve rounded down. A car that reaches the flag without the full reserve reads "Yes, short of the reserve", not "Needs a stop".
+- On the last lap no stop is asked for only to have the reserve. When more than a fifth of it is missing, the fuel card says to save fuel.
 - When the lap count rests on the cars ahead, the fuel card says so: a later stop or slower laps by them can mean one more lap for the driver. A yes then reads "Estimated yes".
 - When nothing new has come for 10 seconds, or the view has ended, a notice at the top gives the age. Speed, gear, RPM and pedals go blank, and the rest is dimmed.
 - The plan needs two clean laps, and the lap a stream starts or a stop ends on doesn't count.

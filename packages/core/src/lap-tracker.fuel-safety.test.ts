@@ -368,8 +368,11 @@ describe("fuel per lap to plan on", () => {
     { liters: 1 },
   ];
 
-  it("uses the last three green laps when they burn more than the stint", () => {
-    // Median of 2 2 2 2 2 2.5 2.5 2.5 is 2; of the last three, 2.5.
+  it("uses the last five green laps when they burn more than the stint", () => {
+    // Median of 2 2 2 2 2 2.5 2.5 2.5 is 2; of the last five, 2.5. One hard
+    // lap fewer and it is still 2.
+    const two = lapsOf(green(2, 2, 2, 2, 2, 2.5, 2.5));
+    expect(plannedFuelPerLap(two)?.liters).toBeCloseTo(2, 9);
     const state = lapsOf(green(2, 2, 2, 2, 2, 2.5, 2.5, 2.5));
     expect(stintFuelPerLap(state)?.liters).toBeCloseTo(2, 9);
     expect(plannedFuelPerLap(state)?.liters).toBeCloseTo(2.5, 9);
@@ -377,10 +380,10 @@ describe("fuel per lap to plan on", () => {
     expect(plannedFuelPerLap(state)?.laps).toBe(8);
   });
 
-  it("never goes below the stint median, and one odd lap does not move it", () => {
+  it("never goes below the stint median, and two odd laps do not move it", () => {
     const saving = lapsOf(green(2.5, 2.5, 2.5, 2.5, 2, 2, 2));
     expect(plannedFuelPerLap(saving)).toEqual(stintFuelPerLap(saving));
-    const odd = lapsOf(green(2.5, 2.5, 2.5, 2.5, 4));
+    const odd = lapsOf(green(2.5, 2.5, 2.5, 2.5, 4, 4));
     expect(plannedFuelPerLap(odd)?.liters).toBeCloseTo(2.5, 9);
   });
 

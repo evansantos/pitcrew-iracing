@@ -111,11 +111,17 @@ export interface FuelPlan {
   /** Reserve this plan keeps. Zero on a last lap the fuel on board covers. */
   reserveLiters: number;
   /**
-   * How much of that reserve the fuel on board would leave out at the flag.
-   * Above zero without a stop when it is within `RESERVE_TOLERANCE`: no stop
-   * and a full reserve are different facts.
+   * How much of the reserve asked for the fuel on board would leave out at the
+   * flag, also on a last lap that does not keep it. Above zero without a stop
+   * when it is within `RESERVE_TOLERANCE`: no stop and a full reserve are
+   * different facts.
    */
   reserveShortLiters: number;
+  /**
+   * True on a last lap that reaches the flag, but with more of the reserve
+   * missing than `RESERVE_TOLERANCE`. No stop is worth it. Saving fuel is.
+   */
+  lastLapShortOfReserve: boolean;
   /** Fuel to add across all stops. Zero when no stop is needed. */
   fuelToAddLiters: number;
   /** Laps the fuel on board lasts, down to an empty tank. */
@@ -354,6 +360,14 @@ export function planFuel(input: FuelStrategyInput): FuelStrategyResult {
     }
   }
 
+  const reserveShortLiters =
+    distanceLaps === 0
+      ? 0
+      : Math.min(
+          askedReserve,
+          Math.max(0, distanceLaps * perLap + askedReserve - input.fuelLiters),
+        );
+
   return {
     status: "ok",
     fuelPerLapLiters: perLap,
@@ -361,10 +375,10 @@ export function planFuel(input: FuelStrategyInput): FuelStrategyResult {
     lapsRemaining,
     fuelToFinishLiters: fuelToFinish,
     reserveLiters: reserve,
-    reserveShortLiters: Math.min(
-      reserve,
-      Math.max(0, fuelToFinish - input.fuelLiters),
-    ),
+    reserveShortLiters,
+    lastLapShortOfReserve:
+      reserve < askedReserve &&
+      reserveShortLiters > askedReserve * RESERVE_TOLERANCE + EPSILON,
     fuelToAddLiters:
       stops.length === 0 ? 0 : Math.max(0, fuelToFinish - input.fuelLiters),
     lapsOfFuel,
