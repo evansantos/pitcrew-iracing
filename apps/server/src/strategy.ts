@@ -117,16 +117,24 @@ interface RivalInfo {
  * drivers can confidently pick the wrong class (Parker and MCP, #74).
  */
 export function playerClassFrom(info: SessionInfoPayload): string | null {
-  return info.player.carClass ?? null;
+  const { carClass } = info.player;
+  return carClass === undefined ? null : orBlank(carClass);
 }
+
+/**
+ * iRacing can leave a class or number blank. Blank classes compare equal, so
+ * a session where nobody has one is still one class.
+ */
+const BLANK_LABEL = "-";
+const orBlank = (value: string) => (value.trim() === "" ? BLANK_LABEL : value);
 
 function rivalInfoFrom(info: SessionInfoPayload): RivalInfo {
   const cars = new Map<number, RivalCarInfo>();
   const names = new Map<number, string>();
   for (const driver of info.drivers) {
     cars.set(driver.carIdx, {
-      carNumber: driver.carNumber,
-      carClass: driver.carClass,
+      carNumber: orBlank(driver.carNumber),
+      carClass: orBlank(driver.carClass),
     });
     if (driver.consent) {
       names.set(driver.carIdx, driver.displayName);

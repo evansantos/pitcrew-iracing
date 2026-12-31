@@ -21,6 +21,43 @@ const fuelUseRateSchema = z
   })
   .optional();
 
+/** Why there is no fuel plan. The first five come from the race distance. */
+export const FUEL_PLAN_REASONS = [
+  "clock_not_started",
+  "unlimited_time",
+  "leader_unknown",
+  "no_race_distance",
+  "unknown_lap_time",
+  "no_fuel_per_lap",
+  "too_few_sample_laps",
+  "stale_fuel_per_lap",
+  "tank_below_one_lap",
+  "no_tank_size",
+  "invalid_input",
+] as const;
+
+/** What a plan takes for granted, from the core planner. */
+export const FUEL_PLAN_ASSUMPTIONS = [
+  "fuel_per_lap_is_stint_median",
+  "fuel_per_lap_is_recent_laps",
+  "reserve_kept",
+  "timed_race_ends_at_leader_first_crossing_after_zero",
+  "player_laps_follow_leader_finish",
+  "player_still_on_leaders_last_lap",
+  "stops_as_late_as_possible",
+  "pit_time_unknown_until_measured",
+] as const;
+
+/**
+ * Fuel use known without a full plan: after a stop, from the last stint, or
+ * when the race distance is unknown, as in open practice.
+ */
+const knownFuelUseSchema = z.strictObject({
+  litersPerLap: z.number().positive(),
+  lapsUntilEmpty: z.number().nonnegative(),
+  source: z.enum(["this_stint", "last_stint"]),
+});
+
 /**
  * Before the first green lap there is no per-lap burn, so the message
  * carries no recommendation. After that, the estimate fields are required.
@@ -30,6 +67,8 @@ const fuelSchema = z.discriminatedUnion("status", [
     status: z.literal("insufficient_data"),
     litersRemaining,
     litersPerLap: z.null(),
+    reasons: z.array(z.enum(FUEL_PLAN_REASONS)).optional(),
+    known: knownFuelUseSchema.nullable().optional(),
     fuelUseRate: fuelUseRateSchema,
   }),
   z.strictObject({
@@ -38,7 +77,23 @@ const fuelSchema = z.discriminatedUnion("status", [
     litersPerLap: z.number().positive(),
     litersToAdd: z.number().nonnegative(),
     lapsUntilEmpty: z.number().nonnegative(),
-    canFinish: z.boolean(),
+    canFinish: z
+      .boolean()
+      .describe(
+        "True when the fuel on board reaches the flag with the reserve.",
+      ),
+    reserveLiters: z
+      .number()
+      .nonnegative()
+      .optional()
+      .describe("Kept in the tank at the flag. Included in litersToAdd."),
+    dryBeforeNextPit: z
+      .boolean()
+      .optional()
+      .describe(
+        "True when the tank runs dry before the car can reach the pits.",
+      ),
+    assumptions: z.array(z.enum(FUEL_PLAN_ASSUMPTIONS)).optional(),
     fuelUseRate: fuelUseRateSchema,
   }),
 ]);

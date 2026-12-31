@@ -16,7 +16,8 @@ export function SessionInfo({ units }: { units: UnitSystem }) {
   const track =
     info === null
       ? none
-      : info.track.configName === info.track.name
+      : info.track.configName === info.track.name ||
+          info.track.configName === ""
         ? info.track.name
         : `${info.track.name} · ${info.track.configName}`;
 

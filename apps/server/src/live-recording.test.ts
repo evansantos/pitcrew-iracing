@@ -152,6 +152,7 @@ describe("live view, share links and deletion follow the recording", () => {
       return {
         socket,
         closed,
+        send,
         info(num: number, type: string) {
           send("session.info", {
             ...canonical.sessionInfo.payload,
@@ -366,6 +367,32 @@ describe("live view, share links and deletion follow the recording", () => {
     await test.app.close();
     expect(mine()).toEqual([]);
   }, 20_000);
+
+  it("records a session whose track layout and car class are blank", async () => {
+    const test = await rig();
+    const relaySession = await test.relaySession("race");
+    const relay = await test.relay(relaySession);
+    const payload = structuredClone(canonical.sessionInfo.payload) as {
+      track: { configName: string };
+      player: { carClass?: string };
+    };
+    payload.track.configName = "";
+    payload.player.carClass = "";
+    relay.send("session.info", payload);
+    relay.frame(2, 1, 5);
+    relay.frame(2, 1, 6);
+    await waitFor(async () => {
+      const laps = await test.api("GET", `/api/sessions/${relaySession}`);
+      return laps.json().hasRecording ? true : null;
+    });
+    relay.socket.close();
+    await relay.closed;
+    await test.app.close();
+    const chunks = [...test.store.objects.keys()].filter((key) =>
+      key.includes(`${relaySession}/chunks/`),
+    );
+    expect(chunks).toHaveLength(1);
+  });
 
   it("lets the web app send deletes and revokes from a browser", async () => {
     const test = await rig();
