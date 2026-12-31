@@ -237,6 +237,9 @@
     "lapsUntilEmpty": "Laps of fuel",
     "canFinish": "Can finish",
     "yes": "Yes",
+    "yesEstimated": "Estimated yes",
+    "yesShort": "Yes, short of the reserve",
+    "yesShortEstimated": "Estimated yes, short of the reserve",
     "no": "Needs a stop",
     "insufficient": "Not enough laps yet for a fuel plan.",
     "none": "No fuel plan on this stream yet.",
@@ -245,7 +248,24 @@
       "minute": "Last update {count, plural, one {# minute} other {# minutes}} ago.",
       "hour": "Last update {count, plural, one {# hour} other {# hours}} ago."
     },
-    "outOfDate": "The fuel numbers may be out of date."
+    "outOfDate": "The fuel numbers may be out of date.",
+    "dryBeforeNextPit": "The tank runs dry before the car can reach the pits.",
+    "shortOfReserve": "The fuel reaches the flag but is {amount} short of the reserve.",
+    "reserveTarget": "The plan aims to finish with {amount} in the tank.",
+    "lapsCanGrow": "The lap count assumes steady lap times and no more stops by the cars ahead. If that changes, you may need fuel for one more lap.",
+    "known": {
+      "this_stint": "Fuel use is from this stint.",
+      "last_stint": "Fuel use is from the last stint."
+    },
+    "reason": {
+      "clock": "The session clock hasn't started yet, so there is no fuel plan.",
+      "distance": "This session has no known race distance, so there is no fuel plan to the finish.",
+      "lapTime": "Waiting for lap times to work out how many laps are left.",
+      "stale": "No clean lap lately, so the fuel use is too old for a plan.",
+      "tank": "The tank holds less than one lap of fuel, so there is no fuel plan.",
+      "tankSize": "The car's tank size isn't known yet, so there is no fuel plan.",
+      "invalid": "The car sent fuel data that doesn't add up, so there is no fuel plan."
+    }
   },
   "relay": {
     "metaTitle": "Relay · PitCrew",
