@@ -731,6 +731,73 @@ describe("StrategyEngine: the numbers on the card", () => {
     });
   });
 
+  describe("the leader's crossing by session type", () => {
+    /**
+     * Car 0 is position 1 and 0.4 lap ahead on the road; the sim counts
+     * `count` laps. Liters to add with the player at 7.5 (car 0 at 7.9)
+     * and at 7.7 (car 0 at 8.1).
+     */
+    function toAdd(info: SessionInfoMessage | null, sessionNum = 2) {
+      const engine = new StrategyEngine();
+      engine.accept(sessionInfo(1));
+      const seen: number[] = [];
+      for (let i = 0; i <= 168; i += 1) {
+        const progress = 0.98 + i * STEP;
+        if (i === 100 && info !== null) {
+          engine.accept(info);
+        }
+        const fuel = engine.accept(
+          frame({
+            i,
+            progress,
+            fuel: 40 - 2.5 * (progress - 1),
+            onPit: false,
+            extra: {
+              SessionNum: sessionNum,
+              SessionLapsRemainEx: RACE_LAPS - Math.floor(progress),
+              CarIdxLapDistPct: [(progress + 0.4) % 1, progress % 1],
+              CarIdxPosition: [1, 2],
+            },
+          }),
+        )?.payload.fuel;
+        if ((i === 163 || i === 168) && fuel?.status === "estimated") {
+          seen.push(fuel.litersToAdd);
+        }
+      }
+      return seen;
+    }
+    const typed = (type: SessionInfoMessage["payload"]["session"]["type"]) => {
+      const info = sessionInfo(1);
+      return {
+        ...info,
+        payload: {
+          ...info.payload,
+          session: { ...info.payload.session, type },
+        },
+      };
+    };
+    // The count is 30 - 7 = 23, so the flag takes 23 laps of 2.5 L from the
+    // start of lap 7, where 40 - 15 = 25 L are on board, plus 1.25 L:
+    // 57.5 + 1.25 - 25 = 33.75 L, and an owed lap is 2.5 L more.
+    const same = [33.75, 33.75].map((liters) => expect.closeTo(liters, 6));
+    const owed = [33.75, 36.25].map((liters) => expect.closeTo(liters, 6));
+
+    it.each(["practice", "qualify", "warmup", "testing"] as const)(
+      "adds no lap in %s, where position 1 is the best lap",
+      (type) => {
+        expect(toAdd(typed(type))).toEqual(same);
+      },
+    );
+
+    it.each(["race", "unknown"] as const)("adds it in %s", (type) => {
+      expect(toAdd(typed(type))).toEqual(owed);
+    });
+
+    it("adds it when session info is still about another session", () => {
+      expect(toAdd(typed("practice"), 3)).toEqual(owed);
+    });
+  });
+
   describe("after session info", () => {
     const onTrack = (
       track: Partial<SessionInfoMessage["payload"]["track"]>,

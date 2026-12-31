@@ -71,6 +71,7 @@ export type {
   LapCompletedEvent,
   LapExclusionReason,
   LapsLeft,
+  LapsLeftOptions,
   LapsLeftUnknownReason,
   LapTrackerOptions,
   LapTrackerState,
