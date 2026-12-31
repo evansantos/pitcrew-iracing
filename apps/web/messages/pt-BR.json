@@ -118,7 +118,8 @@
     "status": {
       "connecting": "Conectando à sua sessão…",
       "reconnecting": "Conexão perdida. Reconectando…",
-      "waiting": "Conectado. Aguardando dados do relay…"
+      "waiting": "Conectado. Aguardando dados do relay…",
+      "full": "Há gente demais assistindo agora. Esta página entra quando houver vaga…"
     },
     "ended": {
       "session_ended": "Esta sessão terminou.",
@@ -128,7 +129,8 @@
       "unauthorized": "Você não tem acesso a esta sessão.",
       "upgrade_required": "Esta página está desatualizada. Recarregue para continuar acompanhando.",
       "unavailable": "O endereço do servidor PitCrew não está definido, então os dados ao vivo não carregam."
-    }
+    },
+    "fuelOnly": "Este fluxo só envia combustível e adversários por enquanto. Velocidade, marcha, voltas, posições, danos e o mapa ficam em branco até esses dados chegarem."
   },
   "opponents": {
     "title": "Adversários",
@@ -179,7 +181,8 @@
     "waiting": "Ainda não há posições na pista neste fluxo.",
     "you": "Você",
     "others": "Adversários",
-    "schematic": "Oval esquemático, não o traçado real do circuito."
+    "schematic": "Oval esquemático, não o traçado real do circuito.",
+    "cars": "{count, plural, one {# carro} other {# carros}}"
   },
   "glance": {
     "metaTitle": "Relance · PitCrew",
@@ -191,7 +194,9 @@
     "others": "Outros pilotos",
     "noOthers": "Nenhum outro piloto neste instante.",
     "readOnly": "Somente leitura. Você está assistindo por um link.",
-    "driver": "Piloto {carIdx}"
+    "driver": "Piloto {carIdx}",
+    "fuelOnly": "Este fluxo só envia combustível por enquanto. Velocidade, marcha, volta e posição ficam em branco até esses dados chegarem.",
+    "othersUnknown": "Ainda não há dados de outros pilotos neste fluxo."
   },
   "spectator": {
     "metaTitle": "Assistir · PitCrew",

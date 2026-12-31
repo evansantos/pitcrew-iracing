@@ -16,7 +16,7 @@ export function Panel({
     <section
       aria-labelledby={id}
       className={cn(
-        "flex flex-col gap-4 rounded-xl border bg-card p-4 text-card-foreground",
+        "flex min-w-0 flex-col gap-4 rounded-xl border bg-card p-4 text-card-foreground",
         className,
       )}
     >

@@ -35,6 +35,8 @@ export type LiveEvent =
 export interface LiveState {
   status: LiveStatus;
   endReason: LiveEndReason | null;
+  /** The server turned this view away because too many are watching. */
+  full: boolean;
   /**
    * The session this view shows. Owners know it up front. Spectators only
    * hold a share code, so the first message pins it.
@@ -74,6 +76,8 @@ export type LiveAction =
   | { type: "connecting"; reconnect: boolean }
   /** A socket opened. The server restarts `seq` at 0 on every connection. */
   | { type: "opened" }
+  /** The server has no room for this viewer. The connection keeps trying. */
+  | { type: "full" }
   /**
    * The server's clock said `serverTime` at some moment between `askedAt`, on
    * this viewer's clock, and now. Both in milliseconds since the epoch.
@@ -89,6 +93,7 @@ export function initialLiveState(sessionId: string | null = null): LiveState {
   return {
     status: "idle",
     endReason: null,
+    full: false,
     sessionId,
     pinnedSessionId: sessionId,
     sessionInfo: null,
@@ -141,7 +146,15 @@ export function reduceLive(
         sessionId: state.pinnedSessionId,
         lastSeq: -1,
         strategyIsLive: false,
+        full: false,
+        // The server counts spectators on a new connection only if there are
+        // some, so a count from before the drop would never go to zero.
+        viewers: state.viewers === null ? null : { spectators: 0, links: [] },
       };
+    case "full":
+      return state.status === "ended" || state.full
+        ? state
+        : { ...state, full: true };
     case "server_time":
       return {
         ...state,

@@ -118,7 +118,8 @@
     "status": {
       "connecting": "Connecting to your session…",
       "reconnecting": "Connection lost. Reconnecting…",
-      "waiting": "Connected. Waiting for data from the relay…"
+      "waiting": "Connected. Waiting for data from the relay…",
+      "full": "Too many people are watching right now. This page joins when there is room…"
     },
     "ended": {
       "session_ended": "This session has ended.",
@@ -128,7 +129,8 @@
       "unauthorized": "You don't have access to this session.",
       "upgrade_required": "This page is out of date. Reload to keep watching.",
       "unavailable": "The PitCrew server address isn't set, so live data can't load."
-    }
+    },
+    "fuelOnly": "This stream sends only fuel and opponents so far. Speed, gear, laps, positions, damage and the map stay blank until that data arrives."
   },
   "opponents": {
     "title": "Opponents",
@@ -179,7 +181,8 @@
     "waiting": "No track positions on this stream yet.",
     "you": "You",
     "others": "Opponents",
-    "schematic": "Schematic oval, not the real circuit."
+    "schematic": "Schematic oval, not the real circuit.",
+    "cars": "{count, plural, one {# car} other {# cars}}"
   },
   "glance": {
     "metaTitle": "Glance · PitCrew",
@@ -191,7 +194,9 @@
     "others": "Other drivers",
     "noOthers": "No other drivers in this snapshot.",
     "readOnly": "Read-only. You're watching through a share link.",
-    "driver": "Driver {carIdx}"
+    "driver": "Driver {carIdx}",
+    "fuelOnly": "This stream sends only fuel so far. Speed, gear, lap and position stay blank until that data arrives.",
+    "othersUnknown": "No data about other drivers on this stream yet."
   },
   "spectator": {
     "metaTitle": "Watch · PitCrew",

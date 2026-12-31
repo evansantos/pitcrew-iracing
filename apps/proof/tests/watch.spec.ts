@@ -36,7 +36,7 @@ async function expectPlan(
 /** Whether the fuel numbers have the gray of their labels. */
 async function isDimmed(page: Page): Promise<boolean> {
   const [label, number] = (await page.evaluate(
-    "['dl dt', 'dl dd'].map((part) => getComputedStyle(document.querySelector(part)).color)",
+    "['section section dl dt', 'section section dl dd'].map((part) => getComputedStyle(document.querySelector(part)).color)",
   )) as string[];
   return label === number;
 }

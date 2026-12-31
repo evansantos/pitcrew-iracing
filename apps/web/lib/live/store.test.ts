@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   selectFuelLiters,
   selectGear,
+  selectLinkViewers,
   selectRpm,
   selectSpectatorCount,
   selectSpeedMps,
@@ -128,6 +129,18 @@ describe("reduceLive", () => {
       message: live("session.viewers", 0),
     });
     expect(selectSpectatorCount(state)).toBe(3);
+  });
+
+  it("drops an old viewer count when the owner reconnects", () => {
+    // Everybody may have left meanwhile, and the server doesn't send a zero.
+    const counted = reduceLive(opened(), {
+      type: "message",
+      message: live("session.viewers", 0),
+    });
+    const state = reduceLive(counted, { type: "opened" });
+    expect(selectSpectatorCount(state)).toBe(0);
+    expect(selectLinkViewers(state)).toEqual([]);
+    expect(selectLinkViewers(opened())).toBeNull();
   });
 
   it("ignores raw relay frames", () => {
