@@ -537,7 +537,16 @@ export class SessionRecorder {
     }
     const buffer = await this.bufferFor(message.ownerUserId, recordingId);
     if (isLapRestart(buffer.laps.highestLap, message.message.payload.Lap)) {
+      const leftId = recordingId;
       recordingId = await this.beginCleanRecording(message, recordingId);
+      // The split can return a winner that another socket then splits.
+      // Follow this socket's mapping before the restart append, and do not
+      // wait on the split this handler just finished (EVA-124).
+      recordingId = await this.followRestartMapping(
+        message,
+        leftId,
+        recordingId,
+      );
     }
     const line = JSON.stringify(message.message);
     await this.append(message.ownerUserId, recordingId, line);
@@ -1704,6 +1713,49 @@ export class SessionRecorder {
       } finally {
         this.releaseRecordingEpoch(watchedId);
       }
+    }
+  }
+
+  /**
+   * The recording a finished lap-restart split should append to. Another
+   * socket can split the returned winner before this handler resumes, so
+   * the restart follows the current mapping. The split this handler just
+   * finished is ignored, including while its marker is still set.
+   */
+  private async followRestartMapping(
+    message: IngestedMessage,
+    leftId: string,
+    returnedId: string,
+  ): Promise<string> {
+    const socket = socketKey(message);
+    for (;;) {
+      const mapped = this.socketRecording.get(socket);
+      const splitFrom = this.splitBySocket.get(socket);
+      const pendingFrom =
+        splitFrom !== undefined && splitFrom !== leftId ? splitFrom : undefined;
+      const watch =
+        mapped !== undefined && mapped !== leftId
+          ? mapped
+          : (pendingFrom ?? mapped);
+      if (watch !== undefined && watch !== leftId) {
+        const inflight = this.splits.get(watch);
+        if (inflight !== undefined) {
+          await inflight.catch(() => undefined);
+          continue;
+        }
+      }
+      if (pendingFrom !== undefined) {
+        const inflight = this.splits.get(pendingFrom);
+        if (inflight !== undefined) {
+          await inflight.catch(() => undefined);
+          continue;
+        }
+      }
+      const current = this.socketRecording.get(socket);
+      if (current !== undefined) {
+        return current;
+      }
+      return returnedId;
     }
   }
 

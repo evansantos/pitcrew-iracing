@@ -6267,6 +6267,195 @@ describe("session recordings", () => {
     }
   }, 15_000);
 
+  it("follows the current mapping when the split winner splits before the restart append", async () => {
+    const { owner, device, session } = await recordingFor(
+      "clerk_split_winner_resplit",
+    );
+    const store = new MemoryObjectStore();
+    const errors: string[] = [];
+    const log = {
+      error(_payload: unknown, message?: string) {
+        errors.push(message ?? "error");
+      },
+      info() {},
+      warn() {},
+    } as unknown as FastifyBaseLogger;
+    const recorder = new SessionRecorder(database.db, store, log, 1024 * 1024);
+    const spa = infoMessage(session.id, 0, 1);
+    await recorder.accept(ingested(owner.id, device.id, spa));
+    for (const [seq, lap, time] of [
+      [1, 1, -1],
+      [2, 2, 92],
+      [3, 3, 93],
+      [4, 4, 94],
+      [5, 5, 95],
+    ] as const) {
+      await recorder.accept(
+        ingested(owner.id, device.id, rawFrame(session.id, seq, lap, time)),
+      );
+    }
+    await recorder.settled();
+
+    const other = await createSession(database.db, {
+      ownerUserId: owner.id,
+      relayDeviceId: device.id,
+      trackName: "unknown",
+      carName: "unknown",
+      sessionType: "unknown",
+      startedAt: new Date("2026-06-01T13:00:00.000Z"),
+      recordingObjectKey: null,
+    });
+    const drainHeld = latch();
+    const drainGate = latch();
+    let holdDrain = false;
+    const drainTarget = recorder as unknown as {
+      drain: (
+        ownerUserId: string,
+        sessionId: string,
+        keep: () => boolean,
+      ) => Promise<void>;
+    };
+    const originalDrain = drainTarget.drain.bind(recorder);
+    drainTarget.drain = async (ownerUserId, sessionId, keep) => {
+      if (holdDrain && sessionId === session.id) {
+        holdDrain = false;
+        drainHeld.open();
+        await drainGate.wait;
+      }
+      return originalDrain(ownerUserId, sessionId, keep);
+    };
+    const appendHeld = latch();
+    const appendGate = latch();
+    let holdAppend = false;
+    const appendTarget = recorder as unknown as {
+      append: (
+        ownerUserId: string,
+        sessionId: string,
+        line: string,
+      ) => Promise<void>;
+    };
+    const originalAppend = appendTarget.append.bind(recorder);
+    appendTarget.append = async (ownerUserId, sessionId, line) => {
+      await originalAppend(ownerUserId, sessionId, line);
+      if (
+        holdAppend &&
+        sessionId === other.id &&
+        line.includes('"type":"session.info"')
+      ) {
+        holdAppend = false;
+        appendHeld.open();
+        await appendGate.wait;
+      }
+    };
+    try {
+      holdDrain = true;
+      recorder.accept(
+        ingested(owner.id, device.id, rawFrame(session.id, 6, 1, -1)),
+      );
+      await drainHeld.wait;
+      recorder.accept(
+        ingested(owner.id, device.id, infoMessage(other.id, 0, 1)),
+      );
+      for (let step = 0; step < 1000; step += 1) {
+        const rows = await listSessionsForOwner(database.db, owner.id);
+        if (
+          rows.find((row) => row.id === other.id)?.iracingSessionKey ===
+          iracingSessionKey(sessionPayload(spa))
+        ) {
+          break;
+        }
+        await new Promise((resolve) => {
+          setImmediate(resolve);
+        });
+        if (step === 999) {
+          throw new Error("claiming connection did not attach the key");
+        }
+      }
+      for (const [seq, lap, time] of [
+        [1, 1, -1],
+        [2, 2, 92],
+        [3, 3, 93],
+        [4, 4, 94],
+        [5, 5, 95],
+      ] as const) {
+        recorder.accept(
+          ingested(owner.id, device.id, rawFrame(other.id, seq, lap, time)),
+        );
+      }
+      const tails = recorder as unknown as {
+        tail: Map<string, Promise<void>>;
+      };
+      await tails.tail.get(other.id);
+      holdAppend = true;
+      drainGate.open();
+      await appendHeld.wait;
+      recorder.accept(
+        ingested(owner.id, device.id, rawFrame(other.id, 6, 1, -1)),
+      );
+      let nextId = "";
+      for (let step = 0; step < 1000; step += 1) {
+        const rows = await listSessionsForOwner(database.db, owner.id);
+        const ended = rows.find((row) => row.id === other.id)?.endedAt !== null;
+        const open = rows.find(
+          (row) =>
+            row.endedAt === null &&
+            row.id !== session.id &&
+            row.id !== other.id &&
+            row.iracingSessionKey === iracingSessionKey(sessionPayload(spa)),
+        );
+        if (ended && open !== undefined) {
+          nextId = open.id;
+          break;
+        }
+        await new Promise((resolve) => {
+          setImmediate(resolve);
+        });
+        if (step === 999) {
+          throw new Error("winner recording did not split");
+        }
+      }
+      appendGate.open();
+      await recorder.settled();
+      await recorder.flushAll();
+
+      expect(errors).toEqual([]);
+      const rows = await listSessionsForOwner(database.db, owner.id);
+      expect(rows.find((row) => row.id === session.id)?.endedAt).not.toBeNull();
+      expect(rows.find((row) => row.id === other.id)?.endedAt).not.toBeNull();
+      expect(rows.find((row) => row.id === nextId)?.endedAt).toBeNull();
+
+      const endedLines = await linesOf(
+        store,
+        recordingPrefix(owner.id, session.id),
+      );
+      const winnerLines = await linesOf(
+        store,
+        recordingPrefix(owner.id, other.id),
+      );
+      const currentLines = await linesOf(
+        store,
+        recordingPrefix(owner.id, nextId),
+      );
+      const restartOn = (
+        lines: Array<{ type: string; sessionId: string; seq: number }>,
+      ) =>
+        lines.filter(
+          (line) =>
+            line.type === "relay.raw_frame" &&
+            line.sessionId === session.id &&
+            line.seq === 6,
+        );
+      expect(restartOn(endedLines)).toHaveLength(0);
+      expect(restartOn(winnerLines)).toHaveLength(0);
+      expect(restartOn(currentLines)).toHaveLength(1);
+    } finally {
+      drainGate.open();
+      appendGate.open();
+      drainTarget.drain = originalDrain;
+      appendTarget.append = originalAppend;
+    }
+  }, 15_000);
+
   it("joins the winning recording when two unkeyed connections attach the same key", async () => {
     const owner = await createUser(database.db, "clerk_attach_race");
     const device = await createRelayDevice(database.db, owner.id, "rig");
