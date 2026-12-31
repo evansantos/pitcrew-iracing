@@ -42,9 +42,23 @@ export interface S3ObjectStorageConfig {
   secretAccessKey: string;
 }
 
+/**
+ * How long one storage request may take, body included. Node's own limit is
+ * about five minutes, and a recording's queue waits for its upload, so one
+ * unanswered request would stall that recording and a shutdown flush.
+ */
+export const OBJECT_STORE_TIMEOUT_MS = 10_000;
+
+interface FetchInit {
+  method: string;
+  headers: Record<string, string>;
+  body?: Uint8Array;
+  signal?: AbortSignal;
+}
+
 type FetchImpl = (
   url: string,
-  init: { method: string; headers: Record<string, string>; body?: Uint8Array },
+  init: FetchInit,
 ) => Promise<{ status: number; body: Uint8Array }>;
 
 /**
@@ -56,6 +70,7 @@ export class S3ObjectStore implements ObjectStore {
     private readonly config: S3ObjectStorageConfig,
     private readonly fetchImpl: FetchImpl = defaultFetch,
     private readonly now: () => Date = () => new Date(),
+    private readonly timeoutMs = OBJECT_STORE_TIMEOUT_MS,
   ) {}
 
   async put(key: string, body: Uint8Array, contentType: string): Promise<void> {
@@ -124,6 +139,7 @@ export class S3ObjectStore implements ObjectStore {
       method,
       headers: signed.headers,
       body: method === "GET" || method === "DELETE" ? undefined : body,
+      signal: AbortSignal.timeout(this.timeoutMs),
     });
   }
 }
@@ -285,12 +301,13 @@ function decodeXml(value: string): string {
 
 async function defaultFetch(
   url: string,
-  init: { method: string; headers: Record<string, string>; body?: Uint8Array },
+  init: FetchInit,
 ): Promise<{ status: number; body: Uint8Array }> {
   const response = await fetch(url, {
     method: init.method,
     headers: init.headers,
     body: init.body === undefined ? undefined : Buffer.from(init.body),
+    signal: init.signal,
   });
   return {
     status: response.status,

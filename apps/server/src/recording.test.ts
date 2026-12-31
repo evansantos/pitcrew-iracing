@@ -583,6 +583,55 @@ describe("frame pages that split near the lap's edges", () => {
   });
 });
 
+describe("frame pages with a damaged chunk", () => {
+  const frames = [
+    ...lapFrames(1, 10, 0),
+    ...lapFrames(2, 30, 10),
+    ...lapFrames(3, 10, 40),
+  ];
+
+  async function damaged(chunk: number, damage: (body: Uint8Array) => Buffer) {
+    const { store, prefix } = await chunkedRecording(frames, 10, true);
+    const key = `${prefix}chunks/${String(chunk).padStart(6, "0")}.ndjson.gz`;
+    const body = await store.get(key);
+    await store.put(key, damage(body ?? new Uint8Array()), "application/gzip");
+    const warnings: unknown[] = [];
+    const log = {
+      warn: (fields: unknown) => warnings.push(fields),
+    } as unknown as FastifyBaseLogger;
+    const page = await pageFrames(
+      store,
+      prefix,
+      { fromLap: 2, toLap: 2, every: 1, limit: 100, cursor: null },
+      log,
+    );
+    return { page, warnings, key, store, prefix };
+  }
+
+  it("skips a chunk it cannot decompress and logs its key", async () => {
+    // Lap 2 is chunks 1 to 3. Chunk 2 holds times 20 to 29.
+    const { page, warnings, key, store, prefix } = await damaged(2, (body) =>
+      Buffer.from(body.slice(0, body.length / 2)),
+    );
+    expect(times(page.frames, 2)).toEqual([
+      10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 30, 31, 32, 33, 34, 35, 36, 37,
+      38, 39,
+    ]);
+    expect(page.nextCursor).toBeNull();
+    expect(warnings).toMatchObject([{ key }]);
+    expect(await readRecordingLines(store, prefix)).toHaveLength(40);
+  });
+
+  it("skips a torn line and keeps the rest of its chunk", async () => {
+    const { page, warnings, key } = await damaged(2, (body) =>
+      gzipSync(gunzipSync(body).subarray(0, -20)),
+    );
+    expect(times(page.frames, 2)).toHaveLength(29);
+    expect(times(page.frames, 2)).not.toContain(29);
+    expect(warnings).toMatchObject([{ key }]);
+  });
+});
+
 describe("chunk lap index", () => {
   const recording = [
     ...lapFrames(1, 100, 0),
@@ -3028,7 +3077,9 @@ describe("session recordings", () => {
         setImmediate(resolve);
       }),
   ): Promise<void> {
-    for (let step = 0; step < 1000; step += 1) {
+    // Turns alone run out before a database answer on a busy machine.
+    const deadline = Date.now() + 5000;
+    for (let step = 0; step < 1000 || Date.now() < deadline; step += 1) {
       if (ready()) {
         return;
       }
@@ -6178,18 +6229,24 @@ describe("session recordings", () => {
       recorder.accept(
         ingested(owner.id, device.id, infoMessage(other.id, 0, 1)),
       );
-      for (let step = 0; step < 1000; step += 1) {
+      // A time limit, not a poll count: a busy database outlasts 1,000 polls.
+      const claimBy = Date.now() + 10_000;
+      for (;;) {
         const rows = await listSessionsForOwner(database.db, owner.id);
+        // The key comes first and the claim's own mark after it. Arming between
+        // the two would hold that one and block this connection for good.
+        const claimed = rows.find((row) => row.id === other.id);
         if (
-          rows.find((row) => row.id === other.id)?.iracingSessionKey ===
-          iracingSessionKey(sessionPayload(spa))
+          claimed?.iracingSessionKey ===
+            iracingSessionKey(sessionPayload(spa)) &&
+          claimed.recordingObjectKey !== null
         ) {
           break;
         }
         await new Promise((resolve) => {
           setImmediate(resolve);
         });
-        if (step === 999) {
+        if (Date.now() > claimBy) {
           throw new Error("claiming connection did not attach the key");
         }
       }
@@ -6199,7 +6256,8 @@ describe("session recordings", () => {
       recorder.accept(
         ingested(owner.id, device.id, infoMessage(other.id, 1, 2)),
       );
-      for (let step = 0; step < 1000; step += 1) {
+      const endBy = Date.now() + 10_000;
+      for (;;) {
         const rows = await listSessionsForOwner(database.db, owner.id);
         if (rows.find((row) => row.id === other.id)?.endedAt !== null) {
           break;
@@ -6207,7 +6265,7 @@ describe("session recordings", () => {
         await new Promise((resolve) => {
           setImmediate(resolve);
         });
-        if (step === 999) {
+        if (Date.now() > endBy) {
           throw new Error("winner recording did not end");
         }
       }
@@ -6265,7 +6323,7 @@ describe("session recordings", () => {
       heldMark.release();
       drainTarget.drain = originalDrain;
     }
-  }, 15_000);
+  }, 30_000);
 
   it("follows the current mapping when the split winner splits before the restart append", async () => {
     const { owner, device, session } = await recordingFor(

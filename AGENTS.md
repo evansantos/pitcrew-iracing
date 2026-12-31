@@ -185,6 +185,11 @@ extra-lap paths until then.
   `recorder.accept`).
 - On read, `apps/web/lib/api.ts` re-parses each raw frame with
   `relayRawFrameMessageSchema`. Do not skip that parse.
+- Lap row N is written only when `LapLastLapTime` differs from its value
+  before `Lap` turned N. An unchanged value is used only when the lap
+  measured by `SessionTime` agrees within 0.25 s, checked 5 s after the
+  line or at the next line. How far the value trails `Lap` still needs a
+  capture (EVA-63).
 
 ### Session transitions
 
@@ -248,6 +253,24 @@ reconnect that continues the lap count still reuses the open recording. A
 shorter restart, or a later event whose first `Lap` is already past the
 earlier count, is not detected. Stable session identity is still required
 for those (EVA-10).
+
+A message the recorder could not handle (database or store error) stays
+first in a per-socket queue (`held` in `recording.ts`) and is retried with
+a growing wait. Later messages of that socket wait behind it, so frames
+after a failed `session.info` never reach the previous recording. A
+`session.info` with the key the socket already records is appended without
+the database. One the database refuses for good (SQLSTATE class 22 or 23,
+except the unique-key race) is logged and skipped, and the frames behind it
+wait for a corrected one. Held messages outlive the relay by ten minutes.
+`SessionRecorder.sweep()` runs every 30 seconds, retries them, and writes
+recordings that have no socket left.
+
+What waits is bounded when a message comes in (`admit` in `recording.ts`),
+per socket and over all relays, so slow storage cannot fill the memory. A
+full queue drops frames, and a `session.info` replaces the one before it only
+when both have the same key and no frame lies between them. Past
+`OVERFLOW_INFO_MAX` other events, recording stops, the known recording ends,
+and later frames wait for the next `session.info`.
 
 ## Hot spots
 
