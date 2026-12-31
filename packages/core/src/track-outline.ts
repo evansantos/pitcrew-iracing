@@ -79,6 +79,11 @@ const MAX_PCT_BACK = 0.005;
 const MAX_OFF_TRACK_S = 2;
 /** The driven line and iRacing's rounded length differ by a few percent. */
 const LENGTH_TOLERANCE = 0.05;
+/**
+ * A lap this far inside or outside the measured line, all the way around, is
+ * `2 * PI` times that shorter or longer. On a short oval that is over 5%.
+ */
+const MAX_ASIDE_M = 8;
 /** How far from its start a lap may end, as a share of the track's length. */
 const MAX_CLOSURE_MISS = 0.01;
 
@@ -214,7 +219,10 @@ function closeLap(
   if (
     end === undefined ||
     offTrackS > MAX_OFF_TRACK_S ||
-    !(Math.abs(lengthM / trackM - 1) <= LENGTH_TOLERANCE) ||
+    !(
+      Math.abs(lengthM - trackM) <=
+      Math.max(trackM * LENGTH_TOLERANCE, 2 * Math.PI * MAX_ASIDE_M)
+    ) ||
     !(Math.hypot(end.x, end.y) <= trackM * MAX_CLOSURE_MISS)
   ) {
     return null;

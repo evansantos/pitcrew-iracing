@@ -48,6 +48,11 @@ interface SessionOutline {
    * event. Only then can a blank name be the layout that was known before.
    */
   sameVisit: boolean;
+  /**
+   * Whether the layout's name came after the outline, and no frame since has
+   * shown that it is the same visit. The name can be the next event's.
+   */
+  nameUnproven: boolean;
   last: { atMs: number; sessionNum: number; timeS: number } | null;
   /** The lap being driven. Null once the outline is known. */
   lap: OutlineState | null;
@@ -72,8 +77,8 @@ export interface OutlineEngineOptions extends StrategyEngineOptions {
  * iRacing leaves many layouts' names blank. A blank name says nothing about
  * which layout it is, so an outline without one is not saved and not loaded.
  * It is shown for that visit, and taken back when the visit may have ended. A
- * name that comes later in the same visit is the name of the lap already
- * driven.
+ * name that comes later is the name of the lap already driven, once the next
+ * frame shows that the visit goes on.
  *
  * A database that fails costs only the saving: the outline is still built and
  * sent. State outlives a relay reconnect like `StrategyEngine`'s.
@@ -159,6 +164,7 @@ export class OutlineEngine {
         track: null,
         nameIsBlank: true,
         sameVisit: true,
+        nameUnproven: false,
         last: null,
         lap: null,
         points: null,
@@ -180,28 +186,37 @@ export class OutlineEngine {
 
   /**
    * Notes when this frame may be from another event than the last one. While
-   * the layout's name is blank, nothing else would tell them apart.
+   * the layout's name is blank, or came just now, nothing else tells them
+   * apart.
    */
   private followVisit(
     sessionId: string,
     state: SessionOutline,
     { SessionNum: sessionNum, SessionTime: timeS }: RawSdkFrame,
   ): void {
-    const { last } = state;
+    const { last, track, points, nameIsBlank, nameUnproven } = state;
     const atMs = this.now().getTime();
     state.last = { atMs, sessionNum, timeS };
     // Practice, qualifying and the race count up. Each has its own clock.
-    if (
+    const goesOn =
       last === null ||
       (atMs - last.atMs <= VISIT_GAP_MS &&
         (sessionNum > last.sessionNum ||
-          (sessionNum === last.sessionNum && timeS >= last.timeS)))
-    ) {
+          (sessionNum === last.sessionNum && timeS >= last.timeS)));
+    if (!goesOn) {
+      state.sameVisit = false;
+      if (track !== null && (nameIsBlank || nameUnproven)) {
+        this.startOver(sessionId, state, {
+          ...track,
+          configName: nameIsBlank ? "" : track.configName,
+        });
+      }
       return;
     }
-    state.sameVisit = false;
-    if (state.track !== null && state.nameIsBlank) {
-      this.startOver(sessionId, state, { ...state.track, configName: "" });
+    if (nameUnproven && track !== null && points !== null) {
+      state.nameUnproven = false;
+      this.know(sessionId, state, track, points);
+      void this.save(state.ownerUserId, track, points);
     }
   }
 
@@ -227,16 +242,18 @@ export class OutlineEngine {
       this.startOver(sessionId, state, next);
       return;
     }
-    if (configName === "" || track.configName === configName) {
+    if (configName === "") {
       return;
     }
-    // The name of the layout this visit has been on all along.
-    state.track = next;
+    if (track.configName === "") {
+      // The name of the layout this visit has been on all along, unless the
+      // next frame shows another visit.
+      state.track = next;
+      state.nameUnproven = state.points !== null;
+    }
     if (state.points === null) {
-      void this.load(sessionId, state, next);
-    } else {
-      this.know(sessionId, state, next, state.points);
-      void this.save(state.ownerUserId, next, state.points);
+      // Also looks again after a failure, or for a lap from another relay.
+      void this.load(sessionId, state, state.track ?? next);
     }
   }
 
@@ -249,6 +266,7 @@ export class OutlineEngine {
     state.track = track;
     state.lap = initialOutlineState();
     state.points = null;
+    state.nameUnproven = false;
     // Viewers may hold an older outline, even one from before this state.
     this.publish(sessionId, state, track, null);
     void this.load(sessionId, state, track);

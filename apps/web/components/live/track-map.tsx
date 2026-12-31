@@ -40,8 +40,10 @@ const CIRCLE_RADIUS = SIZE * 0.31;
 const CIRCLE_WIDTH = 40;
 /** Narrow, so parts of the track that run close together stay apart. */
 const OUTLINE_WIDTH = 12;
-/** Room around a real outline for the cars' labels. */
-const OUTLINE_MARGIN = 52;
+/** Room around a real outline for the longest label beside a car. */
+const OUTLINE_MARGIN = 60;
+/** The legend's words, in the bottom left corner. */
+const LEGEND = { x: 48, y: SIZE - 26, halfWidth: 38, halfHeight: 16 };
 /** With more cars than this, only the player is labelled. */
 const MAX_LABELLED_CARS = 20;
 const LABEL_LENGTH = 9;
@@ -316,7 +318,7 @@ function carLabels(
       halfWidth,
       halfHeight,
     };
-    const overlaps = [line, ...placed].some(
+    const overlaps = [line, LEGEND, ...placed].some(
       (other) =>
         Math.abs(other.x - label.x) < other.halfWidth + halfWidth &&
         Math.abs(other.y - label.y) < other.halfHeight + halfHeight,

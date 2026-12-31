@@ -98,8 +98,9 @@ There is no sim reader in this tree. A paired relay (outside the repo) opens
    A blank layout name is not a layout: an outline without a name is never
    saved or loaded, and lasts only while the visit provably goes on (frames
    without a 10 s silence, and the sim's clock not starting over). Null
-   `points` take an outline back. A name that comes later in the same visit
-   names the lap already driven.
+   `points` take an outline back. A name that comes later names the lap
+   already driven, but only once the next frame shows that the visit goes on:
+   session info for the next event can come before its frames.
    The axes are assumed: if `YawNorth` turns the other way, every outline is
    mirrored and no test here can tell (EVA-63). Raise `TRACK_OUTLINE_VERSION`
    with any change to them, so saved outlines are rebuilt. Do not ship

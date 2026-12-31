@@ -285,8 +285,22 @@ describe("OutlineEngine", () => {
     function visit(options: Partial<OutlineEngineOptions> = {}) {
       let atMs = Date.UTC(2026, 5, 1);
       const test = engine({ now: () => new Date(atMs), ...options });
+      let simS = 0;
       return {
         ...test,
+        /** The sim's clock at the last frame. */
+        sim: () => simS,
+        frame(me: string, timeS: number, sessionNum = 0) {
+          simS = timeS;
+          test.engine.accept(me, {
+            ...canonical.relayRawFrame,
+            payload: {
+              ...canonical.relayRawFrame.payload,
+              SessionNum: sessionNum,
+              SessionTime: timeS,
+            },
+          });
+        },
         away(ms: number) {
           atMs += ms;
         },
@@ -296,6 +310,7 @@ describe("OutlineEngine", () => {
           for (const frame of lap(startS)) {
             atMs += 50;
             timeS = frame.payload.SessionTime;
+            simS = timeS;
             test.engine.accept(me, {
               ...frame,
               payload: { ...frame.payload, SessionNum: sessionNum },
@@ -348,7 +363,11 @@ describe("OutlineEngine", () => {
       const test = visit();
       test.engine.accept(me, info({ configName: "" }));
       test.drive(me);
+      const timeS = test.sim();
       test.engine.accept(me, info());
+      // Only the next frame shows that the visit goes on.
+      expect(test.sent).toHaveLength(1);
+      test.frame(me, timeS + 0.05);
       expect(shown(test.all)?.configName).toBe("Grand Prix");
       expect(test.sent[1]?.payload.points).toEqual(
         test.sent[0]?.payload.points,
@@ -372,18 +391,33 @@ describe("OutlineEngine", () => {
 
         test.away(awayMs);
         test.engine.accept(me, info({ ...NATIONAL, configName: "" }));
-        test.engine.accept(me, {
-          ...canonical.relayRawFrame,
-          payload: {
-            ...canonical.relayRawFrame.payload,
-            SessionNum: 0,
-            SessionTime: startS,
-          },
-        });
+        test.frame(me, startS);
         expect(shown(test.all)).toBeNull();
         test.engine.accept(me, info(NATIONAL));
         expect(shown(test.all)).toBeNull();
         // The first visit's lap was saved for neither.
+        await wait(LOOKUP_MS);
+        expect(await findTrackOutline(db, key(me, "National"))).toBeNull();
+        test.drive(me, 1000);
+        expect(shown(test.all)?.configName).toBe("National");
+      },
+    );
+
+    it.each<[string, number, number]>([
+      ["after a silence", 3_600_000, 500],
+      ["when the sim's clock starts again at once", 0, 3],
+    ])(
+      "does not get the name of another visit that comes before its frames, %s",
+      async (_when, awayMs, startS) => {
+        const me = await owner();
+        const test = visit();
+        test.engine.accept(me, info({ configName: "" }));
+        test.drive(me);
+        test.away(awayMs);
+        test.engine.accept(me, info(NATIONAL));
+        test.frame(me, startS);
+        expect(shown(test.all)).toBeNull();
+        expect(test.sent).toHaveLength(1);
         await wait(LOOKUP_MS);
         expect(await findTrackOutline(db, key(me, "National"))).toBeNull();
         test.drive(me, 1000);
@@ -423,6 +457,110 @@ describe("OutlineEngine", () => {
       expect(shown(test.all)).toBeNull();
     });
   });
+
+  it("looks again on the next session info, after a failure or another's lap", async () => {
+    const me = await owner();
+    let down = true;
+    const flaky = new Proxy(db, {
+      get(target, property) {
+        if (down) {
+          throw new Error("no database");
+        }
+        const value = Reflect.get(target, property);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const test = engine({ db: flaky });
+    test.engine.accept(me, info());
+    await wait(LOOKUP_MS);
+    down = false;
+
+    // The same driver's other rig drives the lap and saves it.
+    const other = engine();
+    other.engine.accept(me, info());
+    driveLap(other.engine, me);
+    await waitFor(() => findTrackOutline(db, key(me)));
+    expect(test.sent).toEqual([]);
+    test.engine.accept(me, info());
+    await waitFor(() => test.sent[0] ?? null);
+    expect(test.sent[0]?.payload.points).toEqual(other.sent[0]?.payload.points);
+  });
+
+  /**
+   * Visits to two layouts that only their shape tells apart: one turns left,
+   * the other right. Names come late, go away, or arrive before the visit's
+   * first frame, and the relay may be silent in between or not.
+   */
+  it.each([1, 2, 3, 4])(
+    "never shows or saves one layout's shape for the other, seed %i",
+    async (seed) => {
+      let state = seed;
+      const random = () => {
+        state = (state * 48271) % 2147483647;
+        return state / 2147483647;
+      };
+      const me = await owner();
+      let atMs = Date.UTC(2026, 5, 1);
+      const test = engine({ now: () => new Date(atMs) });
+      const turnsLeft = (points: [number, number][]) =>
+        (points[OUTLINE_POINTS / 2]?.[0] ?? 0) < 0;
+      let checked = 0;
+      let known = 0;
+      for (let visit = 0; visit < 60; visit += 1) {
+        const left = random() < 0.5;
+        const name = left ? "Left" : "Right";
+        const tell = (named: boolean) =>
+          test.engine.accept(me, info({ configName: named ? name : "" }));
+        atMs += random() < 0.5 ? 30_000 : 100;
+        const alwaysBlank = random() < 0.3;
+        const named = () => !alwaysBlank && random() < 0.6;
+        tell(named());
+        if (random() < 0.3) {
+          tell(named());
+        }
+        const drives = random() < 0.7;
+        let i = 0;
+        for (const frame of lap(0)) {
+          i += 1;
+          if (!drives && i > 30) {
+            break;
+          }
+          if (i % 200 === 0) {
+            // Lets the database answer, in the middle of a lap.
+            await wait(2);
+          }
+          atMs += 50;
+          test.engine.accept(me, {
+            ...frame,
+            payload: {
+              ...frame.payload,
+              YawNorth: (frame.payload.YawNorth ?? 0) * (left ? 1 : -1),
+            },
+          });
+          if (random() < 0.01) {
+            tell(named());
+          }
+          const last = shown(test.all);
+          if (last?.points) {
+            known += 1;
+            if (turnsLeft(last.points) !== left) {
+              throw new Error(`visit ${visit}, frame ${i}: ${name} is wrong`);
+            }
+          }
+          checked += 1;
+        }
+        await wait(5);
+      }
+      expect(known).toBeGreaterThan(checked / 5);
+      await wait(LOOKUP_MS);
+      for (const name of ["Left", "Right"]) {
+        const row = await findTrackOutline(db, key(me, name));
+        expect(turnsLeft(row?.points ?? []), name).toBe(name === "Left");
+      }
+      expect(await findTrackOutline(db, key(me, ""))).toBeNull();
+    },
+    30_000,
+  );
 
   it("starts over when the same layout comes with another length", async () => {
     const me = await owner();

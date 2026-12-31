@@ -176,6 +176,23 @@ describe("stepOutline", () => {
     expect(outlines(frames, track.lengthM * 0.9)).toEqual([]);
   });
 
+  it.each([-7, 7])("takes a short oval driven %i m off its middle", (aside) => {
+    // Half a mile. A lap that far in or out is 44 m, or 5.5%, off the length.
+    const lengthM = 800;
+    const radius = lengthM / (2 * Math.PI) + aside;
+    const frames = Array.from({ length: 900 }, (_, i): OutlineFrame => {
+      const progress = 0.95 + i / 800;
+      return {
+        SessionTime: i / 20,
+        LapDistPct: progress % 1,
+        YawNorth: 2 * Math.PI * progress,
+        VelocityX: (2 * Math.PI * radius) / 40,
+        VelocityY: 0,
+      };
+    });
+    expect(outlines(frames, lengthM)).toHaveLength(1);
+  });
+
   it("closes the outline when the heading drifts a little", () => {
     const track = circuit("road");
     const frames = driveLaps(track).map((frame, i) => ({
