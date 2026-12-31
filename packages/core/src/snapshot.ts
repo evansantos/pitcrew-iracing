@@ -42,6 +42,8 @@ export interface SnapshotFrame {
   PlayerCarClassPosition: number;
   PlayerCarMyIncidentCount: number;
   PlayerCarInPitStall: boolean;
+  /** Missing until the relay sends it. */
+  OnPitRoad?: boolean | undefined;
   CarIdxLapDistPct: readonly number[];
   CarIdxPosition: readonly number[];
   LFtempCL: number;
@@ -135,6 +137,7 @@ export interface DomainSnapshot {
   /** The sim's own counts, not the planner's. Null when it gives none. */
   session: { timeRemainSeconds: number | null; lapsRemaining: number | null };
   flags: SessionFlag[];
+  onPitRoad: boolean;
   player: {
     speedMps: number;
     rpm: number;
@@ -261,6 +264,7 @@ export function domainSnapshot(
       ),
     },
     flags: shownFlags(frame.SessionFlags),
+    onPitRoad: frame.OnPitRoad === true || frame.PlayerCarInPitStall,
     player: {
       speedMps: frame.Speed,
       rpm: frame.RPM,

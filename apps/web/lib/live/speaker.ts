@@ -1,6 +1,9 @@
 /** What the browser's own speech says about this language. */
 export type VoiceState = "ready" | "no_speech" | "no_voice";
 
+/** Why calls are not heard. After "failed" the next call is still tried. */
+export type SpeechProblem = "no_voice" | "refused" | "failed";
+
 /** Longer than any call. Some browsers never say that a word is done. */
 const STUCK_MS = 15_000;
 
@@ -18,8 +21,8 @@ export class Speaker {
     private readonly locale: string,
     /** The last call is over, and another may follow. */
     private readonly onIdle: () => void,
-    /** The browser refused to speak at all. */
-    private readonly onRefused: () => void,
+    /** Something is wrong, or, with null, a call was heard after all. */
+    private readonly onProblem: (problem: SpeechProblem | null) => void,
   ) {}
 
   get state(): "nothing" | "ordinary" | "urgent" {
@@ -28,33 +31,61 @@ export class Speaker {
 
   /** Cuts off what is being spoken. */
   say(text: string, urgent: boolean): void {
+    this.start(text, urgent, urgent);
+  }
+
+  private start(text: string, urgent: boolean, retry: boolean): void {
     const speech = window.speechSynthesis;
     this.stop();
+    // Voices can load late, so look again for every call.
+    const voices = speech.getVoices();
+    const voice = voiceFor(voices, this.locale);
+    if (voice === null && voices.length > 0) {
+      // Another language's voice would make a mess of the words and numbers.
+      this.onProblem("no_voice");
+      return;
+    }
     const utterance = new SpeechSynthesisUtterance(text);
     utterance.lang = this.locale;
-    // Voices can load late, so look again for every call.
-    utterance.voice = voiceFor(speech.getVoices(), this.locale);
-    const done = () => {
-      // A call that was cut off ends too, after the next one has begun.
-      if (this.current === utterance) {
+    utterance.voice = voice;
+    /** False for a call that was cut off, which ends after the next began. */
+    const end = () => {
+      const isCurrent = this.current === utterance;
+      if (isCurrent) {
         this.clear();
+      }
+      return isCurrent;
+    };
+    utterance.onend = () => {
+      if (end()) {
+        this.onProblem(null);
         this.onIdle();
       }
     };
-    utterance.onend = done;
-    utterance.onerror = (event) => {
-      if (this.current === utterance && event.error === "not-allowed") {
-        this.clear();
-        this.onRefused();
+    utterance.onerror = ({ error }) => {
+      if (!end()) {
         return;
       }
-      done();
+      if (error === "not-allowed") {
+        this.onProblem("refused");
+        return;
+      }
+      if (error !== "interrupted" && error !== "canceled") {
+        if (retry) {
+          this.start(text, urgent, false);
+          return;
+        }
+        this.onProblem("failed");
+      }
+      this.onIdle();
     };
     this.current = utterance;
     this.speaking = urgent ? "urgent" : "ordinary";
     this.stuck = setTimeout(() => {
-      speech.cancel();
-      done();
+      if (end()) {
+        speech.cancel();
+        this.onIdle();
+      }
     }, STUCK_MS);
     speech.speak(utterance);
   }
@@ -74,8 +105,8 @@ export class Speaker {
 }
 
 /**
- * The voice for a locale: the same region first, and one on this device before
- * one that sends the text to a server.
+ * The voice for a locale: one on this device before one that sends the text to
+ * a server, then the same region, then the one the device would choose.
  */
 export function voiceFor(
   voices: readonly SpeechSynthesisVoice[],
@@ -88,7 +119,10 @@ export function voiceFor(
     const lang = voice.lang.toLowerCase().replace("_", "-");
     return lang.split("-")[0] !== language
       ? 0
-      : 1 + (lang === wanted ? 1 : 0) + (voice.localService ? 2 : 0);
+      : 1 +
+          (voice.localService ? 4 : 0) +
+          (lang === wanted ? 2 : 0) +
+          (voice.default ? 1 : 0);
   };
   let best: SpeechSynthesisVoice | null = null;
   for (const voice of voices) {

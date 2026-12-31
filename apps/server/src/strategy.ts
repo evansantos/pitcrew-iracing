@@ -649,7 +649,10 @@ function fuelBlock(state: SessionStrategy, frame: RawSdkFrame): FuelBlock {
       ...extra,
     };
   }
-  const [stop] = result.stops;
+  // A stop planned at the finish line only fills the reserve. It is not one.
+  const stop = result.stops.find(
+    ({ inLap }) => inLap + 1 < frame.Lap + result.lapsRemaining,
+  );
   const assumptions = new Set(result.assumptions);
   if (distance.status === "ok" && "assumptions" in distance) {
     for (const assumption of distance.assumptions ?? []) {

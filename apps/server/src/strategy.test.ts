@@ -617,6 +617,23 @@ describe("StrategyEngine: the numbers on the card", () => {
     });
   });
 
+  it("plans no stop at the finish line for a car short on its last lap", () => {
+    const last = { SessionLapsRemainEx: 1 };
+    // 0.5 laps to go with 1 L, which lasts 0.4.
+    const fuel = cardAt({
+      perLap: 2.5,
+      fuelAtOne: 17.25,
+      until: 7.5,
+      extra: last,
+    });
+    expect(fuel).toMatchObject({
+      canFinish: false,
+      reachesFlag: false,
+      dryBeforeNextPit: true,
+      nextStop: null,
+    });
+  });
+
   it("says when the flag is reached though part of the reserve is missing", () => {
     const flags = (fuelAtOne: number) => {
       const fuel = cardAt({ perLap: 2.5, fuelAtOne, until: 7.5 });

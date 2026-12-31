@@ -34,6 +34,8 @@ function gap(seconds: number, closing = true, carIdx = 5) {
 const QUIET: CalloutFacts = {
   live: true,
   lap: 5,
+  lapDistPct: 0.1,
+  onPitRoad: false,
   flags: [],
   fuel: null,
   ahead: null,
@@ -53,7 +55,8 @@ function race(every: ReportEvery = null) {
       picker.see(facts, nowMs);
       const said: Callout[] = [];
       for (;;) {
-        const next = picker.next(facts, nowMs, "nothing");
+        // A report waits half a second for the new lap's strategy.
+        const next = picker.next(facts, nowMs + 500, "nothing");
         if (next === null) {
           return said;
         }
@@ -132,6 +135,63 @@ describe("CalloutPicker", () => {
       expect(at({ fuel: short })).toEqual([]);
     });
 
+    it("is called again on the next lap for a car that stayed out", () => {
+      const { at } = race();
+      expect(kinds(at({ lap: 14, fuel: stopIn(0, 14) }))).toEqual(["stop"]);
+      // The plan finds one more lap, and takes it back.
+      at({ lap: 14, fuel: stopIn(1, 15) });
+      expect(at({ lap: 14, fuel: stopIn(0, 14) })).toEqual([]);
+      expect(at({ lap: 15, fuel: stopIn(0, 15) })).toEqual([
+        { kind: "stop", inLap: 15, lapsFromNow: 0, addLiters: 20 },
+      ]);
+      expect(at({ lap: 15, fuel: stopIn(0, 15) }, 30)).toEqual([]);
+    });
+
+    it("is not repeated when the plan does without it for a moment", () => {
+      const { at } = race();
+      expect(kinds(at({ fuel: stopIn(1) }))).toEqual(["stop"]);
+      const reaches = fuel({ canFinish: true, nextStop: null });
+      for (let i = 0; i < 4; i += 1) {
+        expect(at({ fuel: reaches }, 5)).toEqual([]);
+        expect(at({ fuel: stopIn(1) }, 5)).toEqual([]);
+      }
+    });
+
+    it("is taken back once, when the plan keeps doing without it", () => {
+      const { at } = race();
+      at({ fuel: stopIn(1) });
+      const reaches = fuel({ canFinish: true, nextStop: null });
+      expect(at({ fuel: reaches })).toEqual([]);
+      expect(kinds(at({ fuel: reaches }, 20))).toEqual(["stop_off"]);
+      expect(at({ fuel: reaches }, 60)).toEqual([]);
+      // A stop nobody was told about needs no taking back.
+      const other = race();
+      other.at({ fuel: stopIn(8) });
+      other.at({ fuel: reaches });
+      expect(other.at({ fuel: reaches }, 60)).toEqual([]);
+    });
+
+    it("is not called when it is too late in the lap to turn in", () => {
+      const { at } = race();
+      expect(at({ fuel: stopIn(0), lapDistPct: 0.95 })).toEqual([]);
+      expect(kinds(at({ fuel: stopIn(1), lapDistPct: 0.95 }))).toEqual([
+        "stop",
+      ]);
+    });
+
+    it("and a dry tank are not called on pit road, where the car already is", () => {
+      const { at } = race();
+      const dry = { ...stopIn(0), dryBeforeNextPit: true };
+      expect(at({ fuel: dry, onPitRoad: true })).toEqual([]);
+      expect(at({ fuel: stopIn(0), onPitRoad: true })).toEqual([]);
+    });
+
+    it("gives way to the warning when the car can't get there", () => {
+      const { at } = race();
+      const dry = { ...stopIn(0), dryBeforeNextPit: true };
+      expect(kinds(at({ fuel: dry }))).toEqual(["runs_dry"]);
+    });
+
     it("warns when the tank won't last to the pits, once a minute", () => {
       const { at } = race();
       const dry = { ...fuel(), dryBeforeNextPit: true };
@@ -194,6 +254,57 @@ describe("CalloutPicker", () => {
       expect(at({ lap: 3, fuel: fuel() })).toEqual([]);
       expect(kinds(at({ lap: 4, fuel: fuel() }))).toEqual(["report"]);
     });
+  });
+
+  it("speaks the stop before the report, however long it had to wait", () => {
+    const { picker } = race(1);
+    picker.see({ ...QUIET, lap: 5, fuel: stopIn(4) }, 0);
+    // The new lap's snapshot comes first, then its strategy.
+    picker.see({ ...QUIET, lap: 6, fuel: stopIn(4) }, 1000);
+    expect(
+      picker.next({ ...QUIET, lap: 6, fuel: stopIn(4) }, 1000, "nothing"),
+    ).toBeNull();
+    const facts = { ...QUIET, lap: 6, fuel: stopIn(3) };
+    picker.see(facts, 1050);
+    expect(picker.next(facts, 1050, "nothing")?.callout.kind).toBe("stop");
+    expect(picker.next(facts, 5000, "nothing")?.callout.kind).toBe("report");
+
+    const late = race();
+    late.picker.see(facts, 0);
+    expect(late.picker.next(facts, 30_000, "nothing")?.callout.kind).toBe(
+      "stop",
+    );
+  });
+
+  it("speaks a stop before a report that has waited longer", () => {
+    const { picker } = race(1);
+    picker.see({ ...QUIET, lap: 5, fuel: stopIn(4) }, 0);
+    picker.see({ ...QUIET, lap: 6, fuel: stopIn(4) }, 1000);
+    const facts = { ...QUIET, lap: 6, fuel: stopIn(3) };
+    // Something else was being spoken all the while.
+    picker.see(facts, 3000);
+    expect(picker.next(facts, 4000, "nothing")?.callout.kind).toBe("stop");
+  });
+
+  it("does not speak a stop that waited until the car was on pit road", () => {
+    const { picker } = race();
+    picker.see({ ...QUIET, fuel: stopIn(1) }, 0);
+    const pitting = { ...QUIET, fuel: stopIn(1), onPitRoad: true };
+    expect(picker.next(pitting, 1000, "nothing")).toBeNull();
+  });
+
+  it("goes quiet once the player has taken the checkered flag", () => {
+    const { at } = race(1);
+    at({ lap: 19, fuel: fuel() });
+    const flags = ["checkered"] as const;
+    expect(kinds(at({ lap: 19, fuel: fuel(), flags }))).toEqual(["checkered"]);
+    // Behind the leader, there is still a lap to finish.
+    expect(kinds(at({ lap: 19, fuel: stopIn(0), flags }))).toEqual(["stop"]);
+    const after = { fuel: stopIn(0, 21), flags, behind: gap(1) };
+    expect(at({ lap: 20, ...after })).toEqual([]);
+    expect(at({ lap: 21, ...after }, 60)).toEqual([]);
+    at({ lap: 1, fuel: fuel() });
+    expect(kinds(at({ lap: 2, fuel: fuel() }))).toEqual(["report"]);
   });
 
   it("says once that the data stopped, and nothing else after", () => {
@@ -352,6 +463,22 @@ describe("calloutFacts", () => {
     expect(facts.ahead).toMatchObject({ carIdx: 2, seconds: 1.5 });
     expect(facts.behind).toMatchObject({ carIdx: 4, seconds: 0.8 });
     expect(JSON.stringify(facts)).not.toContain("Named");
+  });
+
+  it("gives no gap outside a race, where the order is by best lap", () => {
+    const info = live("session.info", 0).payload;
+    const of = (type: "practice" | "qualify" | "race" | "unknown") =>
+      calloutFacts(
+        {
+          ...stateWith([rival({ classPosition: 2, gapToPlayerS: 1.5 })]),
+          sessionInfo: { ...info, session: { ...info.session, type } },
+        },
+        true,
+      ).ahead;
+    expect(of("practice")).toBeNull();
+    expect(of("qualify")).toBeNull();
+    expect(of("race")).not.toBeNull();
+    expect(of("unknown")).not.toBeNull();
   });
 
   it("gives no gap when the order and the timing disagree", () => {

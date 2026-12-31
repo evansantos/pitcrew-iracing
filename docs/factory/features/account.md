@@ -19,6 +19,6 @@ Sessions, live, glance, replay, relay pairing and sharing. All need a Clerk sign
 
 ## Gotchas
 
-- Race calls use the voices on the visitor's device. A browser speaks only after a click, so they are off after every reload. The page has to stay open, and a phone's screen is kept on for it. The gaps need a relay that sends the player's car class.
+- Race calls use the voices on the visitor's device. A browser speaks only after a click, so they are off after every reload. The page has to stay visible: in a hidden tab the call that the data stopped can come a minute late. A phone's screen is kept on for it. The gaps need a relay that sends the player's car class.
 - `relay-pair-once` calls the server the way the relay does, so it has no screenshot.
 - Without Clerk keys the pages render with a sign-in message. With keys, a signed-out visitor is redirected to `/<locale>/sign-in` instead, and these two proofs need to follow.

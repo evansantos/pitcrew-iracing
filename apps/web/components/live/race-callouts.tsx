@@ -13,7 +13,7 @@ import {
 } from "@/lib/live/callouts";
 import { isNotLive } from "@/lib/live/plan-age";
 import { useLiveStore } from "@/lib/live/provider";
-import { Speaker, voiceState } from "@/lib/live/speaker";
+import { Speaker, type SpeechProblem, voiceState } from "@/lib/live/speaker";
 import { roundedFuel, roundedLapsOfFuel } from "@/lib/units";
 import { Panel } from "./panel";
 
@@ -42,9 +42,9 @@ export function RaceCallouts({ units }: { units: UnitSystem }) {
   const [on, setOn] = useState(false);
   const [choice, setChoice] = useState<ReportChoice>("3");
   const [last, setLast] = useState<string | null>(null);
-  const [problem, setProblem] = useState<
-    "no_speech" | "no_voice" | "refused" | null
-  >(null);
+  const [problem, setProblem] = useState<"no_speech" | SpeechProblem | null>(
+    null,
+  );
   const speaker = useRef<Speaker | null>(null);
   const picker = useRef<CalloutPicker | null>(null);
   const wordsNow = useRef(words);
@@ -52,6 +52,11 @@ export function RaceCallouts({ units }: { units: UnitSystem }) {
   useEffect(() => {
     wordsNow.current = words;
   });
+
+  useEffect(() => {
+    // Chrome lists no voices the first time, and loads them because of it.
+    voiceState(locale);
+  }, [locale]);
 
   useEffect(() => {
     picker.current?.setReportEvery(REPORT_EVERY[choice]);
@@ -100,16 +105,18 @@ export function RaceCallouts({ units }: { units: UnitSystem }) {
     speaker.current = new Speaker(
       locale,
       () => lookNow.current(),
-      () => {
-        setProblem("refused");
-        setOn(false);
+      (found) => {
+        setProblem(found);
+        if (found === "refused" || found === "no_voice") {
+          setOn(false);
+        }
       },
     );
     // Inside the click, which is what lets later calls be heard. It also tells
     // the driver that the sound works.
-    speaker.current.say(t("check"), false);
     setLast(t("check"));
     setOn(true);
+    speaker.current.say(t("check"), false);
   }
 
   const reportId = useId();
@@ -163,11 +170,14 @@ function useCalloutWords(units: UnitSystem): (callout: Callout) => string {
     /[0-9a-z]/i.test(carNumber)
       ? t("car", { position, number: carNumber })
       : t("carWithoutNumber", { position });
-  const seconds = (value: number) =>
-    format.number(value, {
+  // `count` chooses between "segundo" and "segundos".
+  const seconds = (value: number) => ({
+    count: Math.round(value * 10) / 10,
+    seconds: format.number(value, {
       minimumFractionDigits: 1,
       maximumFractionDigits: 1,
-    });
+    }),
+  });
 
   return (callout) => {
     switch (callout.kind) {
@@ -177,30 +187,33 @@ function useCalloutWords(units: UnitSystem): (callout: Callout) => string {
         return t(`flag.${callout.flag}`);
       case "runs_dry":
         return t("runsDry");
-      case "stop":
+      case "stop_off":
+        return t("stopOff");
+      case "stop": {
+        const { value } = roundedFuel(callout.addLiters, units, "up");
         return t(callout.lapsFromNow === 0 ? "stopNow" : "stopBy", {
           lap: callout.inLap,
-          amount: number(
-            roundedFuel(callout.addLiters, units, "up").value,
-            units === "imperial" ? 2 : 1,
-          ),
-          unit: t(`unit.${unit}`),
+          amount: number(value, units === "imperial" ? 2 : 1),
+          unit: t(`unit.${unit}`, { count: value }),
         });
+      }
       case "closing_behind":
       case "closing_ahead":
         return t(callout.kind === "closing_ahead" ? "catching" : "caught", {
           car: car(callout.gap.car),
-          seconds: seconds(callout.gap.seconds),
+          ...seconds(callout.gap.seconds),
         });
       case "report": {
         const { fuel, ahead, behind, lap } = callout;
+        const lapsOfFuel = roundedLapsOfFuel(fuel?.lapsUntilEmpty ?? 0);
         const parts = [t("lap", { lap })];
         if (fuel !== null) {
           parts.push(
             fuel.canFinish || fuel.reachesFlag === true
               ? t(fuel.canFinish ? "fuelGood" : "fuelShort")
               : t("fuelLaps", {
-                  laps: number(roundedLapsOfFuel(fuel.lapsUntilEmpty), 1),
+                  laps: number(lapsOfFuel, 1),
+                  count: lapsOfFuel,
                 }),
           );
         }
@@ -209,9 +222,7 @@ function useCalloutWords(units: UnitSystem): (callout: Callout) => string {
           ["behind", behind],
         ] as const) {
           if (gap !== null) {
-            parts.push(
-              t(key, { car: car(gap.car), seconds: seconds(gap.seconds) }),
-            );
+            parts.push(t(key, { car: car(gap.car), ...seconds(gap.seconds) }));
           }
         }
         return parts.join(" ");

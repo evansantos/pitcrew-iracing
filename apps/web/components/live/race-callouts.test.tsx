@@ -49,6 +49,12 @@ function fakeSpeech(voices: SpeechSynthesisVoice[] = [voice("en-US")]) {
     said,
     speaking: () => current !== null,
     texts: () => said.map(({ text }) => text),
+    fail: (error: string) =>
+      act(() => {
+        const failed = current;
+        current = null;
+        failed?.onerror?.({ error });
+      }),
     finish: () =>
       act(() => {
         const done = current;
@@ -183,10 +189,12 @@ describe("RaceCallouts", () => {
     race.fuel({});
     race.snapshot({ lap: 7 });
     race.snapshot({ lap: 8 });
+    act(() => vi.advanceTimersByTime(1000));
     expect(speech.texts().at(-1)).toBe("Lap 8. 8.1 laps of fuel.");
     speech.finish();
     race.fuel({ canFinish: true });
     race.snapshot({ lap: 9 });
+    act(() => vi.advanceTimersByTime(1000));
     expect(speech.texts().at(-1)).toBe("Lap 9. Fuel looks good to the end.");
   });
 
@@ -238,6 +246,76 @@ describe("RaceCallouts", () => {
     expect(screen.getByRole("alert").textContent).toContain("can't speak");
   });
 
+  it("asks for the voices early, and never speaks with another language's", () => {
+    // Chrome lists none until it has been asked once.
+    const voices: SpeechSynthesisVoice[] = [];
+    const speech = fakeSpeech(voices);
+    const asked = vi.spyOn(window.speechSynthesis, "getVoices");
+    const race = setup("pt-BR");
+    expect(asked).toHaveBeenCalled();
+    press("Ligar os avisos");
+    speech.finish();
+    voices.push(voice("en-US"));
+    race.snapshot({ flags: ["red"] });
+    expect(speech.said).toHaveLength(1);
+    expect(screen.getByRole("alert").textContent).toContain(
+      "não tem voz em português",
+    );
+    expect(
+      screen.getByRole("button", { name: "Ligar os avisos" }),
+    ).toBeTruthy();
+  });
+
+  it("tries an urgent call again when the browser fails, and says so", () => {
+    const speech = fakeSpeech();
+    const race = setup();
+    press("Turn on race calls");
+    speech.finish();
+    race.snapshot({ flags: ["red"] });
+    speech.fail("network");
+    expect(speech.texts().slice(1)).toEqual(["Red flag.", "Red flag."]);
+    expect(screen.queryByRole("alert")).toBeNull();
+    speech.fail("network");
+    expect(speech.said).toHaveLength(3);
+    expect(screen.getByRole("alert").textContent).toContain(
+      "could not be spoken",
+    );
+    // The next one is heard, so nothing is wrong any more.
+    race.snapshot({ flags: ["red", "black"] });
+    expect(speech.texts().at(-1)).toBe("Black flag.");
+    speech.finish();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it.each([
+    ["en", 1.04, 1, "1 lap of fuel", "Add 1 liter."],
+    ["en", 1.5, 1.5, "1.5 laps of fuel", "Add 1.5 liters."],
+    ["pt-BR", 1.04, 1, "para 1 volta.", "Coloque 1 litro."],
+    ["pt-BR", 1.5, 1.5, "para 1,5 volta.", "Coloque 1,5 litro."],
+    ["pt-BR", 2.5, 2, "para 2,5 voltas.", "Coloque 2 litros."],
+  ] as const)(
+    "counts right in %s: %f laps, %f liters",
+    (locale, laps, liters, lapWords, literWords) => {
+      const speech = fakeSpeech([voice("en-US"), voice("pt-BR")]);
+      const race = setup(locale);
+      fireEvent.change(screen.getByRole("combobox"), {
+        target: { value: "1" },
+      });
+      press(locale === "en" ? "Turn on race calls" : "Ligar os avisos");
+      speech.finish();
+      race.snapshot({ lap: 7 });
+      race.fuel({
+        lapsUntilEmpty: laps,
+        nextStop: { inLap: 8, lapsFromNow: 1, addLiters: liters },
+      });
+      expect(speech.texts().at(-1)).toContain(literWords);
+      speech.finish();
+      race.snapshot({ lap: 8 });
+      act(() => vi.advanceTimersByTime(1000));
+      expect(speech.texts().at(-1)).toContain(lapWords);
+    },
+  );
+
   it("turns itself off when the browser blocks the sound", () => {
     const speech = fakeSpeech();
     setup();
@@ -263,6 +341,15 @@ describe("voiceFor", () => {
       locale,
     );
     expect(found?.lang ?? null).toBe(expected);
+  });
+
+  it("takes the device's own choice among equals", () => {
+    const voices = [
+      voice("en-AU"),
+      { ...voice("en-US"), default: true } as SpeechSynthesisVoice,
+      voice("en-GB"),
+    ];
+    expect(voiceFor(voices, "en")?.lang).toBe("en-US");
   });
 
   it("prefers a voice on the device to one on a server", () => {

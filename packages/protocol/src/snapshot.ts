@@ -81,6 +81,10 @@ export const domainSnapshotPayloadSchema = z.strictObject({
     .array(z.enum(SESSION_FLAGS))
     .optional()
     .describe("The flags out now, from SessionFlags."),
+  onPitRoad: z
+    .boolean()
+    .optional()
+    .describe("The player's car is on pit road or in its stall."),
   player: z.strictObject({
     speedMps: z.number().nonnegative(),
     rpm: z.number().nonnegative(),

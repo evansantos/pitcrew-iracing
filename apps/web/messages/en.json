@@ -383,13 +383,14 @@
       "3": "every 3 laps",
       "warnings": "warnings only"
     },
-    "about": "Speaks flags, fuel, your stop and the cars around you. Keep this page open.",
+    "about": "Speaks flags, fuel, your stop and the cars around you. Keep this page on screen.",
     "last": "Last call: {text}",
     "check": "Radio check. Race calls are on.",
     "problem": {
       "no_speech": "This browser can't speak. Try another one.",
       "no_voice": "This device has no English voice. Add one in its settings, then reload the page.",
-      "refused": "The browser blocked the sound. Allow sound for this page and try again."
+      "refused": "The browser blocked the sound. Allow sound for this page and try again.",
+      "failed": "The last call could not be spoken. The next one will be tried."
     },
     "say": {
       "lostData": "I've lost your data. Go by your own dash.",
@@ -410,8 +411,8 @@
       "stopNow": "Box this lap. Add {amount} {unit}.",
       "stopBy": "Box by the end of lap {lap}. Add {amount} {unit}.",
       "unit": {
-        "liters": "liters",
-        "gallons": "gallons"
+        "liters": "{count, plural, one {liter} other {liters}}",
+        "gallons": "{count, plural, one {gallon} other {gallons}}"
       },
       "car": "P{position}, number {number}",
       "carWithoutNumber": "P{position}",
@@ -420,9 +421,10 @@
       "lap": "Lap {lap}.",
       "fuelGood": "Fuel looks good to the end.",
       "fuelShort": "Fuel should reach the flag, but save some.",
-      "fuelLaps": "{laps} laps of fuel.",
+      "fuelLaps": "{count, plural, one {{laps} lap} other {{laps} laps}} of fuel.",
       "ahead": "Ahead, {car}, {seconds} seconds.",
-      "behind": "Behind, {car}, {seconds} seconds."
+      "behind": "Behind, {car}, {seconds} seconds.",
+      "stopOff": "Fuel should now reach the flag without that stop."
     }
   }
 }

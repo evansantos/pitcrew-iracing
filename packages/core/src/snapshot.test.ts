@@ -46,6 +46,7 @@ describe("domainSnapshot", () => {
       lapDistPct: 0.42,
       session: { timeRemainSeconds: 1800, lapsRemaining: 12 },
       flags: [],
+      onPitRoad: false,
       player: {
         speedMps: 62.4,
         rpm: 6400,
@@ -173,6 +174,20 @@ describe("domainSnapshot", () => {
       consent: false,
       displayName: null,
     });
+  });
+});
+
+describe("domainSnapshot on pit road", () => {
+  it.each([
+    [{}, false],
+    [{ OnPitRoad: true }, true],
+    // A relay that does not send OnPitRoad still knows the stall.
+    [{ PlayerCarInPitStall: true }, true],
+  ])("%j: %s", (change, expected) => {
+    const raw = frame(change);
+    const roster = snapshotRoster(INFO);
+    const tires = nextSnapshotTires(null, raw);
+    expect(domainSnapshot(raw, roster, tires).onPitRoad).toBe(expected);
   });
 });
 

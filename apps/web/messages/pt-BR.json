@@ -383,13 +383,14 @@
       "3": "a cada 3 voltas",
       "warnings": "só alertas"
     },
-    "about": "Fala as bandeiras, o combustível, a sua parada e os carros por perto. Deixe esta página aberta.",
+    "about": "Fala as bandeiras, o combustível, a sua parada e os carros por perto. Deixe esta página visível na tela.",
     "last": "Último aviso: {text}",
     "check": "Teste de rádio. Avisos ligados.",
     "problem": {
       "no_speech": "Este navegador não consegue falar. Tente outro.",
       "no_voice": "Este aparelho não tem voz em português. Adicione uma nas configurações e recarregue a página.",
-      "refused": "O navegador bloqueou o som. Permita o som nesta página e tente de novo."
+      "refused": "O navegador bloqueou o som. Permita o som nesta página e tente de novo.",
+      "failed": "O último aviso não pôde ser falado. O próximo será tentado."
     },
     "say": {
       "lostData": "Perdi os seus dados. Siga pelo seu painel.",
@@ -410,19 +411,20 @@
       "stopNow": "Pare nesta volta. Coloque {amount} {unit}.",
       "stopBy": "Pare até o fim da volta {lap}. Coloque {amount} {unit}.",
       "unit": {
-        "liters": "litros",
-        "gallons": "galões"
+        "liters": "{count, plural, one {litro} other {litros}}",
+        "gallons": "{count, plural, one {galão} other {galões}}"
       },
       "car": "P{position}, número {number}",
       "carWithoutNumber": "P{position}",
-      "catching": "Você está alcançando {car}. {seconds} segundos.",
-      "caught": "{car} está chegando atrás. {seconds} segundos.",
+      "catching": "Você está alcançando {car}. {seconds} {count, plural, one {segundo} other {segundos}}.",
+      "caught": "{car} está chegando atrás. {seconds} {count, plural, one {segundo} other {segundos}}.",
       "lap": "Volta {lap}.",
       "fuelGood": "O combustível parece dar até o fim.",
       "fuelShort": "O combustível deve chegar à bandeirada, mas economize.",
-      "fuelLaps": "Combustível para {laps} voltas.",
-      "ahead": "À frente, {car}, {seconds} segundos.",
-      "behind": "Atrás, {car}, {seconds} segundos."
+      "fuelLaps": "Combustível para {count, plural, one {{laps} volta} other {{laps} voltas}}.",
+      "ahead": "À frente, {car}, {seconds} {count, plural, one {segundo} other {segundos}}.",
+      "behind": "Atrás, {car}, {seconds} {count, plural, one {segundo} other {segundos}}.",
+      "stopOff": "O combustível agora deve chegar à bandeirada sem essa parada."
     }
   }
 }

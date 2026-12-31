@@ -119,7 +119,7 @@ const fuelSchema = z.discriminatedUnion("status", [
       .nullable()
       .optional()
       .describe(
-        "The last lap the fuel allows the next stop on, reserve kept. Null when the car can finish.",
+        "The last lap the fuel allows the next stop on, reserve kept. Null when the car can finish, and on the last lap.",
       ),
     assumptions: z.array(z.enum(FUEL_PLAN_ASSUMPTIONS)).optional(),
     fuelUseRate: fuelUseRateSchema,
