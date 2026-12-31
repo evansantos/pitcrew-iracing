@@ -129,10 +129,29 @@ capture confirms them (EVA-63).
   excluded as `invalid_frame`, not as `caution`. Debris, blue, and
   start-light bits are not caution. `YELLOW` (`0x0008`) and
   `YELLOW_WAVING` (`0x0100`) are usually local yellows; whether they should
-  count as caution is open under EVA-63. A frame whose `SessionTime`
-  matches the previous sample does not move per-car timing (`lastDist`,
-  `lastTimeS`, `lastCrossS`, `lapTimes`), but it can latch caution and
-  per-car pit marks on those clocks.
+  count as caution is open under EVA-63. On a frame with no session
+  change, when `SessionState` is missing, or is racing, checkered, or
+  cool-down, `updateCars` takes its same-time keep branch when that car
+  already has a clock, `frame.SessionTime` equals that clock's
+  `lastTimeS`, the session clock did not step back from the previous
+  valid frame, and that car's wrap-aware lap distance step is within
+  `maxDistanceStep`. That branch keeps `lastDist`, `lastTimeS`,
+  `lastCrossS`, and `lapTimes`. The compare is against that car's last
+  accepted timestamp, which can be older than the previous input sample
+  after `-1` slots. A car returning from `-1` can therefore update its
+  clock on a racing frame whose timestamp equals the previous sample.
+  That same-time branch can still latch caution and per-car pit marks
+  on those clocks. A same-time jump past `maxDistanceStep` skips the
+  keep, drops `lastCrossS`, and `nextCheckered` does not use that car's
+  previous crossing. Outside that branch, a missing `CarIdxLapDistPct`
+  array or an invalid car distance also leaves that clock's timing in
+  place, and a later-time sample on those paths latches caution only.
+  A same-time sample whose `SessionState` is below racing skips that
+  keep. On a valid tracker frame with a valid car distance it builds a
+  fresh clock, drops `lastCrossS`, and retains that car's `lapTimes`.
+  It keeps the existing clock when the player frame is invalid, when
+  `CarIdxLapDistPct` is absent, or when that car's distance is invalid,
+  such as `-1`.
 - **Checkered** (`CHECKERED_FLAG` `0x0001`, or `SessionState` checkered /
   cool-down). Working assumption: the flag starts at the leader's finish.
   EVA-63 still has to verify whether the bit can precede the leader
