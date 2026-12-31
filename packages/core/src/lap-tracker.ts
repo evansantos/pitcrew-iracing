@@ -762,9 +762,10 @@ function validLapDist(dist: number): boolean {
 /**
  * Wrap the car clock accepts: 0 for forward progress on the same lap, 1 for
  * a line crossing. Null when the sample is out of range, late, backward, or
- * farther than `maxDistanceStep`. `updateCars` does not call this for a
- * dt 0 sample; it keeps that clock's timing. `carCrossed` still asks, and
- * a dt 0 wrap is not a crossing.
+ * farther than `maxDistanceStep`. `updateCars` keeps a dt 0 clock when
+ * the distance step is within `maxDistanceStep`; a larger dt 0 jump
+ * falls through here and is rejected because `dt <= 0`. `carCrossed`
+ * still asks, and a dt 0 wrap is not a crossing.
  */
 function acceptedWrap(
   previous: CarClock,
@@ -1038,15 +1039,25 @@ function updateCars(
       frame.SessionState < SESSION_STATE.RACING;
     // Same SessionTime as the last accepted sample, and the session clock
     // did not step back. Keep lastDist, lastTimeS, lastCrossS and lapTimes
-    // so the next real frame still sees the crossing. Latch caution and
-    // pit from this sample: those bits can change while SessionTime stays
-    // put. An identical repeat is a no-op. Below racing still falls
-    // through and drops the lap start, matching v2.
+    // so the next real frame still sees the crossing, unless the lap
+    // distance jumped past maxDistanceStep (a teleport or tow). That jump
+    // falls through so lastCrossS cannot survive into a later checkered
+    // frame. Latch caution and pit from this sample: those bits can
+    // change while SessionTime stays put. An identical repeat is a no-op.
+    // Below racing still falls through and drops the lap start, matching
+    // v2. Wrap-aware step: a small move across S/F is not a jump.
     if (
       previous !== null &&
       time === previous.lastTimeS &&
       !timeWentBack &&
-      !belowRacing
+      !belowRacing &&
+      !(
+        previous.lastDist !== null &&
+        validLapDist(dist) &&
+        Math.abs(
+          dist + wrapChange(previous.lastDist, dist) - previous.lastDist,
+        ) > options.maxDistanceStep
+      )
     ) {
       return latchSameTimeClock(previous, onPit, onCaution);
     }

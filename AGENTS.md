@@ -131,7 +131,8 @@ capture confirms them (EVA-63).
   `YELLOW_WAVING` (`0x0100`) are usually local yellows; whether they should
   count as caution is open under EVA-63. A frame whose `SessionTime`
   matches the previous sample does not move per-car timing (`lastDist`,
-  `lastTimeS`, `lastCrossS`, `lapTimes`), but it can latch caution and
+  `lastTimeS`, `lastCrossS`, `lapTimes`) unless that car's lap distance
+  jumped past `maxDistanceStep`, but it can latch caution and
   per-car pit marks on those clocks.
 - **Checkered** (`CHECKERED_FLAG` `0x0001`, or `SessionState` checkered /
   cool-down). Working assumption: the flag starts at the leader's finish.
