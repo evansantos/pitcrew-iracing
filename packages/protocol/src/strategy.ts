@@ -205,7 +205,11 @@ const maneuverSchema = z.discriminatedUnion("status", [
       .describe(
         "intervalS minus gainS. Negative means the player comes out ahead.",
       ),
-    viable: z.boolean().describe("gainS > intervalS + marginS."),
+    viable: z
+      .boolean()
+      .describe(
+        "gainS > intervalS + marginS, by more than the gain's own uncertainty.",
+      ),
     smallestViableLaps: position.nullable(),
     sameLap: z.boolean(),
     outLapPenaltyS: z.number().nonnegative(),

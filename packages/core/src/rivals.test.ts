@@ -116,6 +116,23 @@ describe("fitClassDegradation", () => {
     expect(model?.laps).toBe(6);
   });
 
+  it.each([5, 25])("leaves out a lap %i s off its stint's pace", (lossS) => {
+    // Group a again, longer: stint laps 1 to 5 on 90.0 + 0.1 a lap, with the
+    // loss on lap 5. The other seven laps are exact, so the slope and both
+    // intercepts stay as above. Least squares over all eight would put 5 s at
+    // the end of group a, Sxx = 10 + 2, Sxy = 1 + 0.2 + 2 * 5: slope 0.93.
+    const spun = [
+      ...laps,
+      { group: "a", stintLap: 4, timeS: 90.4 },
+      { group: "a", stintLap: 5, timeS: 90.5 + lossS },
+    ];
+    const model = fitClassDegradation(spun);
+    expect(model?.sPerLap).toBeCloseTo(0.1, 9);
+    expect(model?.intercepts.get("a")).toBeCloseTo(90.0, 9);
+    expect(model?.intercepts.get("b")).toBeCloseTo(91.0, 9);
+    expect(model?.laps).toBe(7);
+  });
+
   it("needs six laps", () => {
     expect(fitClassDegradation(laps.slice(0, 5))).toBeNull();
   });
@@ -1437,5 +1454,74 @@ describe("holes: more than MAX_SAMPLE_GAP_S between frames", () => {
       source: "observed",
       stops: 1,
     });
+  });
+});
+
+describe("pit calls on thin evidence", () => {
+  type Extra = (crossing: number) => number;
+  const twoCars = (player: Extra, ahead: Extra, durationS: number) => {
+    const race = generateRivalRace({
+      hz: 2,
+      durationS,
+      t0: 0,
+      withLapCompleted: true,
+      cars: [0, 1].map((carIdx) => ({
+        carIdx,
+        carNumber: String(carIdx),
+        carClass: "GT3",
+        startPos: 0.02 + 0.01 * carIdx,
+        baseLapS: 60,
+        degSPerLap: 0.2,
+        extraS: carIdx === 0 ? player : ahead,
+      })),
+    });
+    return ok(
+      rivalReport(run(race.frames), {
+        playerCarIdx: 0,
+        playerClass: "GT3",
+        cars: race.info,
+      }),
+    ).undercut;
+  };
+
+  it("withholds a gain smaller than its own uncertainty", () => {
+    // Both cars' laps alternate 0.8 s fast (odd) and slow (even). They do it
+    // together, so the interval stays 0.6 s and 1.1 s is needed; the gain is
+    // about the usual 2.4 s, 1.3 s more. Its error: laps 2 to 12 are timed,
+    // 11 per car, so the scatter is sqrt(22 * 0.8^2 / (22 - 3)) = 0.86 s a
+    // lap; stint laps 1 to 11 spread 110 per car, and the gain carries the
+    // slope over 12 laps:
+    // 2 * (1 + 2 / 19) * 0.86 * sqrt(2 / 11 + 12^2 / 220) = 1.7 s.
+    const both = (s: number) => (n: number) => (n % 2 === 0 ? s : -s);
+    expect(twoCars(both(0.8), both(0.8), 760)).toEqual({
+      status: "insufficient_data",
+      reason: "no_degradation_model",
+      targetCarIdx: 1,
+    });
+    // A tenth of that scatter leaves 0.17 s: the call stands.
+    expect(twoCars(both(0.08), both(0.08), 760)).toMatchObject({
+      status: "ok",
+      viable: true,
+    });
+  });
+
+  it("has no pace for a car without a steady one", () => {
+    // The player's laps are exact and car 1's alternate 1.2 s fast and slow.
+    // Leaving out its five fast ones would make it a slow car, 1.2 s a lap
+    // easier to undercut than it is.
+    const uneven = (n: number) => (n % 2 === 0 ? 1.2 : -1.2);
+    expect(twoCars(() => 0, uneven, 760)).toEqual({
+      status: "insufficient_data",
+      reason: "no_pace",
+      targetCarIdx: 1,
+    });
+  });
+
+  it("needs three laps from each car in its current stint", () => {
+    const zero = () => 0;
+    // At 200 s both are on lap 4: laps 2 and 3 are timed, lap 1 started off
+    // the line. At 260 s laps 2 to 4 are, six between the two cars.
+    expect(twoCars(zero, zero, 200).status).toBe("insufficient_data");
+    expect(twoCars(zero, zero, 260).status).toBe("ok");
   });
 });

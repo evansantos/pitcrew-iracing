@@ -142,6 +142,7 @@ export {
   MAX_SAMPLE_GAP_S,
   MIN_DEGRADATION_LAPS,
   MIN_DEGRADATION_SPREAD,
+  MIN_PACE_LAPS,
   RECENT_PACE_LAPS,
   rivalGapS,
   rivalRacePosition,
