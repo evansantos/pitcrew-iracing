@@ -180,7 +180,7 @@ function FuelBody({
         />
         <FuelStat
           label={t("canFinish")}
-          value={t(fuel.canFinish ? "yes" : shortOfReserve ? "yesShort" : "no")}
+          value={t(finishAnswer(fuel.canFinish, shortOfReserve, lapsCanGrow))}
         />
       </dl>
       {(shortOfReserve || reserve.value > 0 || lapsCanGrow) && (
@@ -198,6 +198,21 @@ function FuelBody({
       )}
     </>
   );
+}
+
+/** A yes that rests on the cars ahead says so itself, not only in the note. */
+function finishAnswer(
+  canFinish: boolean,
+  shortOfReserve: boolean,
+  lapsCanGrow: boolean,
+) {
+  if (canFinish) {
+    return lapsCanGrow ? "yesEstimated" : "yes";
+  }
+  if (shortOfReserve) {
+    return lapsCanGrow ? "yesShortEstimated" : "yesShort";
+  }
+  return "no";
 }
 
 type Format = ReturnType<typeof useFormatter>;

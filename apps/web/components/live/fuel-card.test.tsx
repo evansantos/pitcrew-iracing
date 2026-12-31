@@ -307,6 +307,35 @@ describe("FuelCard amounts", () => {
       }),
     );
     expect(card().getByText(line)).toBeTruthy();
+    // The answer itself says so too, for a driver who only glances.
+    expect(shownFor("Can finish")).toBe("Estimated yes");
+    cleanup();
+
+    feed(
+      setup("metric", "pt-BR"),
+      estimated({
+        canFinish: true,
+        assumptions: ["player_laps_follow_leader_finish"],
+      }),
+    );
+    expect(screen.getByText("Sim, estimado")).toBeTruthy();
+    cleanup();
+
+    feed(
+      setup(),
+      estimated({
+        reachesFlag: true,
+        assumptions: ["player_laps_follow_leader_finish"],
+      }),
+    );
+    expect(shownFor("Can finish")).toBe("Estimated yes, short of the reserve");
+    cleanup();
+
+    feed(
+      setup(),
+      estimated({ assumptions: ["player_laps_follow_leader_finish"] }),
+    );
+    expect(shownFor("Can finish")).toBe("Needs a stop");
     cleanup();
 
     feed(setup(), estimated({ assumptions: ["reserve_kept"] }));
