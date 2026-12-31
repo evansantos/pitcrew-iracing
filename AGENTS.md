@@ -79,9 +79,12 @@ There is no sim reader in this tree. A paired relay (outside the repo) opens
    `packages/core/src/snapshot.ts`. Nothing is sent before `session.info`,
    and a car that `session.info` does not name is left out, because the
    wire cannot identify the pace car. The mapping is not yet checked
-   against a real recording (EVA-9, EVA-16). Its optional `session` block
-   carries the sim's own time and laps left; web shows those and derives no
-   clock. The browser checks live messages with `parseWireMessage`
+   against a real recording (EVA-9, EVA-16). The relay streams under one
+   session id while each event records into its own row. Viewers of either
+   row watch the relay that feeds it (`LiveHub.follow`), and share links
+   move with the recording. Its optional `session` block carries the sim's
+   own time and laps left; web shows those and derives no clock. The
+   browser checks live messages with `parseWireMessage`
    (`apps/web/lib/live/connection.ts`), and dates them on the viewer's
    clock. Use `useNotLive` or `useLiveNow`
    (`apps/web/lib/live/plan-age.ts`) for anything that shows the car, so it
@@ -303,7 +306,16 @@ the database. One the database refuses for good (SQLSTATE class 22 or 23,
 except the unique-key race) is logged and skipped, and the frames behind it
 wait for a corrected one. Held messages outlive the relay by ten minutes.
 `SessionRecorder.sweep()` runs every 30 seconds, retries them, and writes
-recordings that have no socket left.
+recordings that have no socket left. Deleting a session ends its row,
+closes its relay (4002) and discards the open chunk before its objects go.
+A session a live relay connected with, but that no longer records there,
+answers 409: the relay needs that row to reconnect.
+
+A share code moves with one relay session to the next event, and spectators
+who are already watching move with it (`ShareLinkMoves`, one move at a time
+per owner). It stays where it is when another connected relay still records
+there, and when the same event starts over (a Lap-restart split of a reused
+recording).
 
 ## Hot spots
 

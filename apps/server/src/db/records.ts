@@ -5,6 +5,7 @@ import {
   desc,
   eq,
   gt,
+  inArray,
   isNotNull,
   isNull,
   lt,
@@ -479,6 +480,34 @@ async function findActiveShareLink(
     )
     .where(and(match, activeShareLinkWhere(now)));
   return row?.link ?? null;
+}
+
+/**
+ * Points the owner's links on `fromSessionIds` at another of their sessions,
+ * so a code shared in practice still works once the race records into its own
+ * row. Returns the ids of the links that moved.
+ */
+export async function moveShareLinks(
+  db: AppDatabase,
+  ownerUserId: string,
+  fromSessionIds: readonly string[],
+  toSessionId: string,
+): Promise<string[]> {
+  const from = fromSessionIds.filter((id) => id !== toSessionId);
+  if (from.length === 0) {
+    return [];
+  }
+  const moved = await db
+    .update(shareLinks)
+    .set({ sessionId: toSessionId })
+    .where(
+      and(
+        eq(shareLinks.ownerUserId, ownerUserId),
+        inArray(shareLinks.sessionId, from),
+      ),
+    )
+    .returning({ id: shareLinks.id });
+  return moved.map((link) => link.id);
 }
 
 /** Links someone could still join: not revoked, not expired, session running. */

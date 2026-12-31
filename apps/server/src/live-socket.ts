@@ -86,7 +86,9 @@ export async function registerLive(
             deps.db,
             grant.shareLink.id,
           );
-          if (link === null || link.sessionId !== grant.sessionId) {
+          // The link's session is read again here: it moves with the recording
+          // when the event goes from practice to the race.
+          if (link === null) {
             throw httpError(404);
           }
           request.liveGrant = {

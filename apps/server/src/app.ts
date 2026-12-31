@@ -36,6 +36,7 @@ import {
 import { applyRetention, SessionRecorder } from "./recording.js";
 import { DEFAULT_RELAY_PAIR_RATE_LIMIT, registerRelay } from "./relay.js";
 import { DEFAULT_SHARE_JOIN_RATE_LIMIT, registerShare } from "./share.js";
+import { ShareLinkMoves } from "./share-moves.js";
 import { SnapshotEngine } from "./snapshot.js";
 import { StrategyEngine, type StrategyEngineOptions } from "./strategy.js";
 
@@ -157,6 +158,9 @@ export async function buildServer(
   await app.register(cors, {
     credentials: true,
     exposedHeaders: ["x-request-id"],
+    // The plugin's default leaves out DELETE and PATCH, so a browser would
+    // never send a revoke or a delete.
+    methods: ["GET", "HEAD", "POST", "PATCH", "DELETE"],
     origin(origin, callback) {
       if (origin !== undefined && config.corsOrigins.includes(origin)) {
         callback(null, origin);
@@ -210,7 +214,37 @@ export async function buildServer(
     recorder.release(connection.ownerUserId, connection.sessionId);
   });
   const hub = options.liveHub ?? new LiveHub();
+  gateway.onClosed(() => {
+    hub.relayClosed();
+  });
+  // A relay may reuse its streamId from seq 0 after a restart.
+  gateway.onAttached((connection) => {
+    hub.relayAttached(connection.sessionId);
+  });
+  hub.isRelayConnected = (sessionId) => gateway.hasSession(sessionId);
   const liveTickets = options.liveTickets ?? new LiveTicketStore();
+  const shareMoves = new ShareLinkMoves(
+    database,
+    app.log,
+    (links, sessionId) => {
+      hub.followShareLinks(links, sessionId);
+    },
+  );
+  // The relay streams under one session id while each event records into its
+  // own row, so viewers and share links follow the recording.
+  recorder.onMapped = ({ ownerUserId, relaySessionId, recordingId, key }) => {
+    const previous = hub.follow(relaySessionId, recordingId, key);
+    // A code follows one relay session from practice into the race. It stays
+    // behind when another relay still records what it was made for, and when
+    // the same event starts over: that recording may have been an earlier
+    // evening's, reused, and its spectators were not invited to this one.
+    const left = [relaySessionId];
+    if (previous !== null && previous.key !== key) {
+      left.push(previous.recordingId);
+    }
+    const from = left.filter((id) => !hub.recordedByOther(id, relaySessionId));
+    shareMoves.move(ownerUserId, from, recordingId);
+  };
   // A relay that drops and reconnects keeps its tracker for a grace period
   // (EVA-72). A session another relay connection still streams is never
   // released.
@@ -222,6 +256,7 @@ export async function buildServer(
     isConnected: (sessionId) => gateway.hasSession(sessionId),
   });
   app.addHook("onClose", async () => {
+    shareMoves.close();
     strategy.close();
     snapshots.close();
   });
@@ -295,8 +330,23 @@ export async function buildServer(
     onRelayDeviceRevoked: (deviceId) => {
       gateway.disconnectDevice(deviceId);
     },
+    recordingSessionFor: (sessionId) => hub.recordingFor(sessionId),
+    // The relay of a race still streams under the practice session's id. That
+    // row is what lets it reconnect.
+    isSessionInUse: (sessionId) =>
+      gateway.hasSession(sessionId) &&
+      hub.recordingFor(sessionId) !== sessionId,
+    stopRecording: async (ownerUserId, sessionId) => {
+      for (const relaySessionId of recorder.relaySessionsFor(
+        ownerUserId,
+        sessionId,
+      )) {
+        gateway.disconnectSession(ownerUserId, relaySessionId);
+        strategy.release(relaySessionId);
+      }
+      await recorder.discard(ownerUserId, sessionId);
+    },
     onSessionDeleted: (sessionId) => {
-      strategy.release(sessionId);
       hub.endSession(sessionId);
     },
     issueLiveTicket: (grant) => liveTickets.issue(grant),
