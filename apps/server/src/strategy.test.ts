@@ -592,6 +592,7 @@ describe("StrategyEngine: the numbers on the card", () => {
       reachesFlag: false,
       reserveLiters: expect.closeTo(1.25, 6),
       reserveShortLiters: expect.closeTo(1.25, 6),
+      lastLapShortOfReserve: false,
       dryBeforeNextPit: false,
       assumptions: expect.arrayContaining([
         "reserve_kept",

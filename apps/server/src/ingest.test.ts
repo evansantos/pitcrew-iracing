@@ -26,6 +26,7 @@ import {
 } from "./db/records.js";
 import { startTestDatabase } from "./db/test-database.js";
 import {
+  ADMISSION_MAX_BYTES,
   ADMISSION_TIMEOUT_MS,
   ADR_UPSTREAM_SEND_HZ,
   DEFAULT_INGEST_LIMITS,
@@ -724,6 +725,22 @@ describe("refused messages", () => {
       again.deliver(frame(sessionId, 0));
       await settle();
       expect(accepted).toHaveLength(1);
+    });
+
+    it("counts what waits in bytes, the next message included", async () => {
+      const { connect } = setup({ burst: 1000 });
+      const size = 1024 * 1024;
+      // Two bytes a letter, so half as many letters.
+      const text = "é".repeat(size / 2);
+      const full = ADMISSION_MAX_BYTES / size;
+      const relay = connect(pending().confirm);
+      const codes = closes(relay);
+      for (let i = 0; i < full; i += 1) {
+        relay.deliver(text);
+      }
+      expect(codes).toEqual([]);
+      relay.deliver("x");
+      expect(codes).toEqual([INGEST_CLOSE.tryAgainLater]);
     });
 
     it("uses nothing after a revoke, whatever the check says later", async () => {

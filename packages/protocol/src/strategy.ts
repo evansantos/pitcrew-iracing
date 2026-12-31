@@ -100,6 +100,12 @@ const fuelSchema = z.discriminatedUnion("status", [
       .describe(
         "How much of the reserve is missing at the flag with the fuel on board.",
       ),
+    lastLapShortOfReserve: z
+      .boolean()
+      .optional()
+      .describe(
+        "True on the last lap when the fuel reaches the flag, no stop is planned, and more than a fifth of the reserve is missing: save fuel.",
+      ),
     dryBeforeNextPit: z
       .boolean()
       .optional()

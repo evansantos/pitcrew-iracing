@@ -55,7 +55,7 @@ export const ADMISSION_TIMEOUT_MS = 5_000;
  * once is not turned away each time it tries.
  */
 const ADMISSION_MAX_BURSTS = 10;
-const ADMISSION_MAX_BYTES = 8 * 1024 * 1024;
+export const ADMISSION_MAX_BYTES = 8 * 1024 * 1024;
 
 /** `error.detail` allows 500 characters. */
 const MAX_DETAIL_LENGTH = 500;
@@ -321,12 +321,12 @@ export class IngestGateway {
         this.receive(live, data, isBinary, log);
       } else if (
         live.waiting.length < this.limits.burst * ADMISSION_MAX_BURSTS &&
-        live.waitingBytes < ADMISSION_MAX_BYTES
+        live.waitingBytes + byteLengthOf(data) <= ADMISSION_MAX_BYTES
       ) {
         // The rate limits apply once it is used, in the order it came in, so
         // a session.info keeps its own budget and its place.
         live.waiting.push({ data, isBinary });
-        live.waitingBytes += textOf(data).length;
+        live.waitingBytes += byteLengthOf(data);
       } else if (!live.closed) {
         // Dropping some would hide a session.info that starts another event,
         // and what follows would go into the old one. The relay starts over.
@@ -708,6 +708,12 @@ function take(
   }
   bucket.tokens -= 1;
   return true;
+}
+
+function byteLengthOf(data: Buffer | ArrayBuffer | Buffer[]): number {
+  return Array.isArray(data)
+    ? data.reduce((bytes, part) => bytes + part.byteLength, 0)
+    : data.byteLength;
 }
 
 function textOf(data: Buffer | ArrayBuffer | Buffer[]): string {
