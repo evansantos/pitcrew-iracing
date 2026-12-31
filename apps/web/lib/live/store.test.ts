@@ -111,6 +111,56 @@ describe("reduceLive", () => {
     expect(state).toBe(pinned);
   });
 
+  it("drops everything of the last session when a share link moves on", () => {
+    let state = opened(null);
+    for (const message of [
+      live("session.info", 0, { sessionId: "practice" }),
+      live("domain.snapshot", 1, { sessionId: "practice" }),
+      live("strategy.recommendation", 2, { sessionId: "practice" }),
+      live("event.lap", 3, { sessionId: "practice" }),
+    ]) {
+      state = reduceLive(state, { type: "message", message });
+    }
+    state = reduceLive(state, { type: "opened" });
+    // Nothing new yet, so what is known stays.
+    expect(state.snapshot).not.toBeNull();
+
+    state = reduceLive(state, {
+      type: "message",
+      message: live("session.info", 0, { sessionId: "race" }),
+    });
+    expect(state.sessionId).toBe("race");
+    expect(state.sessionInfo).not.toBeNull();
+    expect(state.snapshot).toBeNull();
+    expect(state.snapshotSentAt).toBeNull();
+    expect(state.strategy).toBeNull();
+    expect(state.strategySentAt).toBeNull();
+    expect(state.events).toEqual([]);
+  });
+
+  it("keeps the last snapshot when a share link reconnects to the same session", () => {
+    let state = opened(null);
+    state = reduceLive(state, {
+      type: "message",
+      message: live("domain.snapshot", 0),
+    });
+    state = reduceLive(state, { type: "opened" });
+    state = reduceLive(state, {
+      type: "message",
+      message: live("session.info", 0),
+    });
+    expect(state.snapshot).not.toBeNull();
+  });
+
+  it("dates a snapshot like a plan", () => {
+    const sentAt = new Date(NOW - 60_000).toISOString();
+    const state = reduceLive(opened(), {
+      type: "message",
+      message: { ...live("domain.snapshot", 0), sentAt },
+    });
+    expect(state.snapshotSentAt).toBe(NOW - 60_000);
+  });
+
   it("keeps the newest events, bounded", () => {
     let state = opened();
     for (let seq = 0; seq < MAX_LIVE_EVENTS + 5; seq += 1) {

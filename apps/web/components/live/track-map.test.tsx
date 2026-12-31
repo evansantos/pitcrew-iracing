@@ -38,6 +38,8 @@ function feed(store: LiveStore, message: ReturnType<typeof live>) {
 
 function spyCanvas() {
   const carArcs: Array<{ x: number; y: number; r: number }> = [];
+  const words: Array<{ text: string; color: string; x: number; y: number }> =
+    [];
   const ctx = {
     clearRect: vi.fn(),
     beginPath: vi.fn(),
@@ -51,7 +53,9 @@ function spyCanvas() {
     setLineDash: vi.fn(),
     moveTo: vi.fn(),
     lineTo: vi.fn(),
-    fillText: vi.fn(),
+    fillText: vi.fn((text: string, x: number, y: number) => {
+      words.push({ text, color: ctx.fillStyle, x, y });
+    }),
     strokeStyle: "",
     fillStyle: "",
     lineWidth: 0,
@@ -62,7 +66,7 @@ function spyCanvas() {
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(
     ctx as unknown as CanvasRenderingContext2D,
   );
-  return carArcs;
+  return { carArcs, words };
 }
 
 describe("TrackMap", () => {
@@ -98,7 +102,7 @@ describe("TrackMap", () => {
   });
 
   it("moves cars when a later snapshot changes lap distance", () => {
-    const carArcs = spyCanvas();
+    const { carArcs } = spyCanvas();
     const store = setup();
     feed(store, live("session.info", 0));
     feed(store, live("domain.snapshot", 1));
@@ -156,5 +160,73 @@ describe("TrackMap", () => {
     expect(map.textContent).toContain("P3 #11");
     expect(map.textContent).toContain("Bea");
     expect(map.textContent).not.toContain("Secret");
+  });
+
+  /** `count` opponents, `step` of a lap apart behind the player. */
+  function field(count: number, step: number) {
+    const snapshot = live("domain.snapshot", 1);
+    snapshot.payload = {
+      ...snapshot.payload,
+      lapDistPct: 0.9,
+      opponents: Array.from({ length: count }, (_, i) => ({
+        carIdx: i + 1,
+        carNumber: String(100 + i),
+        position: i + 1,
+        lapDistPct: 0.9 - (i + 1) * step,
+        consent: false,
+        displayName: null,
+      })),
+    };
+    return snapshot;
+  }
+
+  it.each(["rgb(10, 10, 10)", "rgb(250, 250, 250)"])(
+    "writes in the page's own text color, %s",
+    (color) => {
+      const { words } = spyCanvas();
+      vi.spyOn(window, "getComputedStyle").mockReturnValue({
+        color,
+      } as CSSStyleDeclaration);
+      feed(setup(), field(2, 0.3));
+      expect(words.map((word) => word.text).sort()).toEqual([
+        "Opponents",
+        "P1 #100",
+        "P2 #101",
+        "S/F",
+        "You",
+        "You",
+      ]);
+      expect(new Set(words.map((word) => word.color))).toEqual(
+        new Set([color]),
+      );
+    },
+  );
+
+  it("labels only the player in a 60-car field, and draws every car", () => {
+    const { words, carArcs } = spyCanvas();
+    feed(setup(), field(59, 0.012));
+    expect(carArcs).toHaveLength(60);
+    expect(words.map((word) => word.text)).toEqual([
+      "S/F",
+      "You",
+      "You",
+      "Opponents",
+    ]);
+  });
+
+  it("leaves out a label that would cover another", () => {
+    const { words } = spyCanvas();
+    // P1 and P2 are nose to tail, P3 is a third of a lap away.
+    const snapshot = field(3, 0.3);
+    const [first, second] = snapshot.payload.opponents;
+    if (first === undefined || second === undefined) {
+      throw new Error("no opponents");
+    }
+    second.lapDistPct = first.lapDistPct - 0.002;
+    feed(setup(), snapshot);
+    const texts = words.map((word) => word.text);
+    expect(texts).toContain("P1 #100");
+    expect(texts).not.toContain("P2 #101");
+    expect(texts).toContain("P3 #102");
   });
 });

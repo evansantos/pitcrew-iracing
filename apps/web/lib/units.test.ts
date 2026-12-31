@@ -35,6 +35,15 @@ describe("display units", () => {
     }
   });
 
+  it("never shows more fuel than there will be when rounding down", () => {
+    expect(roundedFuel(1.29, "metric", "down").value).toBe(1.2);
+    // 0.3 L * 10 is a hair under 3 in floats.
+    expect(roundedFuel(0.1 + 0.2, "metric", "down").value).toBe(0.3);
+    expect(roundedFuel(0.29999999999999993, "metric", "down").value).toBe(0.3);
+    // 1.25 L is 0.3302 gal.
+    expect(roundedFuel(1.25, "imperial", "down").value).toBe(0.33);
+  });
+
   it("converts imperial only at display", () => {
     expect(displayFuel(3.785411784, "imperial").unit).toBe("gal");
     expect(displayFuel(3.785411784, "imperial").value).toBeCloseTo(1);

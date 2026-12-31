@@ -658,6 +658,20 @@ describe("OpponentsTable when strategy messages stop", () => {
     ).toBeNull();
   });
 
+  it("keeps the table and the pit calls dimmed after the view ends", () => {
+    const store = setup();
+    feed(store, sent(1));
+    act(() => {
+      store.dispatch({ type: "ended", reason: "session_ended" });
+    });
+    expect(table().getByRole("table").className).toContain(
+      "text-muted-foreground",
+    );
+    expect(table().getByText(/Viable/).className).toContain(
+      "text-muted-foreground",
+    );
+  });
+
   it("marks the whole table old: notice above it and dimmed, until a fresh message", () => {
     const store = setup();
     feed(store, sent(1));

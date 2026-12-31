@@ -27,18 +27,21 @@ export function displayFuel(
 /**
  * Fuel cut to the decimals a card shows: 0.1 L or 0.01 gal. "up" is for fuel
  * the car still needs, so the number on screen is never less than the plan.
+ * "down" is for fuel it will have, so that is never more.
  */
 export function roundedFuel(
   liters: number,
   units: UnitSystem,
-  direction: "up" | "nearest",
+  direction: "up" | "down" | "nearest",
 ): DisplayQuantity & { step: number } {
   const { value, unit } = displayFuel(liters, units);
   const perUnit = units === "imperial" ? 100 : 10;
   const steps =
     direction === "up"
       ? Math.max(0, Math.ceil(value * perUnit - FLOAT_NOISE))
-      : Math.round(value * perUnit);
+      : direction === "down"
+        ? Math.floor(value * perUnit + FLOAT_NOISE)
+        : Math.round(value * perUnit);
   return { value: steps / perUnit, unit, step: 1 / perUnit };
 }
 

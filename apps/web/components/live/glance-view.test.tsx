@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { GlanceView } from "@/components/live/glance-view";
 import { LiveStoreProvider } from "@/lib/live/provider";
 import { createLiveStore, type LiveStore } from "@/lib/live/store";
-import { live } from "@/lib/live/test-fixtures";
+import { live, snapshotWith } from "@/lib/live/test-fixtures";
 import en from "@/messages/en.json";
 
 afterEach(() => {
@@ -108,6 +108,20 @@ describe("GlanceView", () => {
     const terms = [...document.querySelectorAll("dt, dd")];
     expect(terms.length).toBeGreaterThan(0);
     expect(terms.filter((term) => term.closest("dl") === null)).toEqual([]);
+  });
+
+  function statOf(label: string) {
+    return screen.getByText(label).nextElementSibling;
+  }
+
+  it.each([
+    [-1, "R"],
+    [0, "N"],
+    [4, "4"],
+  ])("shows gear %i as %s", (gear, shown) => {
+    const store = setup("session-1");
+    feed(store, snapshotWith(0, { gear }));
+    expect(statOf("Gear")?.textContent).toBe(shown);
   });
 
   it("shows a clear error when a share link is refused", () => {

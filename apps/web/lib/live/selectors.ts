@@ -71,6 +71,13 @@ export const selectPlayerOwnName = (s: LiveState) =>
  */
 export const selectStrategySentAt = (s: LiveState) =>
   s.status === "ended" ? null : s.strategySentAt;
+/**
+ * When the newest look at the car was sent, on this viewer's clock. Gauges,
+ * laps, positions and the map come with the snapshot. Without one, the plan
+ * is all there is.
+ */
+export const selectDataSentAt = (s: LiveState) =>
+  s.snapshotSentAt ?? s.strategySentAt;
 export const selectEvents = (s: LiveState) => s.events;
 /** Whether the server refused this view because too many are watching. */
 export const selectFull = (s: LiveState) => s.full;

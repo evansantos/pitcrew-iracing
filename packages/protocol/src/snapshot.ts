@@ -97,6 +97,12 @@ export const domainSnapshotPayloadSchema = z.strictObject({
     .describe(
       "Null when the car does not report corner damage. 0 is none, 1 is destroyed.",
     ),
+  session: z
+    .strictObject({
+      timeRemainSeconds: z.number().nonnegative().nullable(),
+      lapsRemaining: z.number().int().nonnegative().nullable(),
+    })
+    .optional(),
 });
 
 export const domainSnapshotMessageSchema = withEnvelope(

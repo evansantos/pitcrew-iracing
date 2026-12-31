@@ -29,11 +29,14 @@ it("fills the dashboard and the map from one raw frame and session info (EVA-16)
   const frame = live("relay.raw_frame", 0).payload;
   const sent = parseWireMessage({
     ...live("domain.snapshot", 1),
-    payload: domainSnapshot(
-      frame,
-      snapshotRoster(info.payload),
-      nextSnapshotTires(null, frame),
-    ),
+    payload: {
+      ...domainSnapshot(
+        frame,
+        snapshotRoster(info.payload),
+        nextSnapshotTires(null, frame),
+      ),
+      session: { timeRemainSeconds: null, lapsRemaining: 17 },
+    },
   });
   if (!sent.ok) {
     throw new Error("the snapshot does not match the wire contract");

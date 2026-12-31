@@ -1,4 +1,8 @@
-import { type ApiLiveTicket, parseWireMessage } from "@pitcrew/protocol";
+import {
+  type ApiLiveTicket,
+  parseWireMessage,
+  type WireMessage,
+} from "@pitcrew/protocol";
 import { ApiError, ApiUnavailableError } from "../api";
 import type { LiveAction, LiveEndReason } from "./store";
 
@@ -56,6 +60,26 @@ const ADMITTED_AFTER_MS = 1_000;
  */
 const TICKET_LIFETIME_MS = 30_000;
 
+/**
+ * After this many messages of one type in a row that this page can't read, the
+ * server must speak a newer format. That is a second or two of a running
+ * stream, so a few bad frames don't end the view.
+ */
+export const UNREADABLE_LIMIT = 20;
+
+/** What the page shows. It can do without a message of any other type. */
+const SHOWN_TYPES: ReadonlySet<unknown> = new Set<WireMessage["type"]>([
+  "session.info",
+  "domain.snapshot",
+  "strategy.recommendation",
+]);
+
+function typeOf(input: unknown): unknown {
+  return typeof input === "object" && input !== null && "type" in input
+    ? input.type
+    : undefined;
+}
+
 export const LIVE_BACKOFF = {
   baseMs: 500,
   maxMs: 15_000,
@@ -107,6 +131,11 @@ export function startLiveConnection(
   let timer: unknown = null;
   let full = false;
   let admission: unknown = null;
+  /**
+   * Unreadable messages in a row, by type. The types take turns, so a snapshot
+   * that is fine says nothing about the fuel message next to it.
+   */
+  const unreadable = new Map<unknown, number>();
 
   function end(reason: LiveEndReason): void {
     stopped = true;
@@ -206,7 +235,10 @@ export function startLiveConnection(
         return;
       }
       const parsed = parseWireMessage(input);
+      const type = typeOf(input);
+      let tooNew = false;
       if (parsed.ok) {
+        unreadable.delete(type);
         if (full) {
           admit();
         }
@@ -214,7 +246,14 @@ export function startLiveConnection(
         // is closed at once still backs off.
         attempt = 0;
         options.dispatch({ type: "message", message: parsed.message });
-      } else if (parsed.code === "upgrade_required") {
+      } else if (parsed.code !== "invalid_message") {
+        tooNew = true;
+      } else if (SHOWN_TYPES.has(type)) {
+        const count = (unreadable.get(type) ?? 0) + 1;
+        unreadable.set(type, count);
+        tooNew = count >= UNREADABLE_LIMIT;
+      }
+      if (tooNew) {
         // The server speaks a newer protocol than this page was built for.
         current.close(1000, "upgrade_required");
         socket = null;
