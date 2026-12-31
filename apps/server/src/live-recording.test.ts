@@ -306,6 +306,49 @@ describe("live view, share links and deletion follow the recording", () => {
     );
   });
 
+  it("sends the track's outline to a viewer, and to one who joins later", async () => {
+    const test = await rig();
+    const relaySession = await test.relaySession();
+    const relay = await test.relay(relaySession);
+    const outlines = (received: Received[]) =>
+      received.filter((message) => message.type === "track.outline");
+    const viewer = await test.watch(
+      `/api/sessions/${relaySession}/live-ticket`,
+    );
+    relay.send("session.info", {
+      ...canonical.sessionInfo.payload,
+      track: { name: "Ring", configName: "", id: 5, lengthMeters: 400 },
+    });
+    // A 400 m circle at 50 m/s, 25 frames a second.
+    for (let i = 0; i <= 230; i += 1) {
+      const progress = 0.9 + i / 200;
+      relay.send("relay.raw_frame", {
+        ...canonical.relayRawFrame.payload,
+        SessionTime: 10 + i / 25,
+        SessionTick: i,
+        LapDistPct: progress % 1,
+        YawNorth: 2 * Math.PI * progress,
+        VelocityX: 50,
+        VelocityY: 0,
+      });
+      if (i % 5 === 0) {
+        // The gateway takes 40 frames a second and a small burst.
+        await new Promise((resolve) => setTimeout(resolve, 130));
+      }
+    }
+    await waitFor(async () =>
+      outlines(viewer.received).length > 0 ? true : null,
+    );
+    const later = await test.watch(`/api/sessions/${relaySession}/live-ticket`);
+    await waitFor(async () =>
+      outlines(later.received).length > 0 ? true : null,
+    );
+    expect(outlines(later.received)[0]?.payload).toEqual(
+      outlines(viewer.received)[0]?.payload,
+    );
+    expect(outlines(viewer.received)).toHaveLength(1);
+  }, 20_000);
+
   it("keeps a share code working from practice into the race", async () => {
     const test = await rig();
     const relaySession = await test.relaySession();

@@ -8,6 +8,7 @@ import {
   type SessionInfoMessage,
   type SessionViewersMessage,
   type StrategyMessage,
+  type TrackOutlineMessage,
 } from "@pitcrew/protocol";
 import type { FastifyBaseLogger } from "fastify";
 
@@ -16,6 +17,7 @@ export type LiveMessage =
   | SessionInfoMessage
   | DomainSnapshotMessage
   | StrategyMessage
+  | TrackOutlineMessage
   | PitEventMessage
   | IncidentEventMessage
   | LapEventMessage
@@ -23,6 +25,7 @@ export type LiveMessage =
 
 type LatestType =
   | "session.info"
+  | "track.outline"
   | "domain.snapshot"
   | "strategy.recommendation";
 
@@ -32,6 +35,7 @@ type LatestType =
  */
 const LATEST_TYPES: readonly LatestType[] = [
   "session.info",
+  "track.outline",
   "domain.snapshot",
   "strategy.recommendation",
 ];

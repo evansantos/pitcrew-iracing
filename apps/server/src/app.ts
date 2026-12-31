@@ -39,6 +39,7 @@ import { DEFAULT_SHARE_JOIN_RATE_LIMIT, registerShare } from "./share.js";
 import { ShareLinkMoves } from "./share-moves.js";
 import { SnapshotEngine } from "./snapshot.js";
 import { StrategyEngine, type StrategyEngineOptions } from "./strategy.js";
+import { OutlineEngine } from "./track-outline.js";
 
 const REQUEST_ID = /^[A-Za-z0-9._-]{1,200}$/;
 
@@ -255,18 +256,28 @@ export async function buildServer(
   const snapshots = new SnapshotEngine({
     isConnected: (sessionId) => gateway.hasSession(sessionId),
   });
+  const outlines = new OutlineEngine({
+    db: database,
+    log: app.log,
+    publish: (message) => {
+      hub.publish(message);
+    },
+    isConnected: (sessionId) => gateway.hasSession(sessionId),
+  });
   app.addHook("onClose", async () => {
     shareMoves.close();
     strategy.close();
     snapshots.close();
+    outlines.close();
   });
   // Session info goes straight to viewers. Raw frames become domain snapshots
   // (EVA-16), feed the lap tracker and become strategy recommendations
   // (EVA-61).
-  gateway.onAccepted(({ message }) => {
+  gateway.onAccepted(({ ownerUserId, message }) => {
     if (message.type === "session.info") {
       hub.publish(message);
     }
+    outlines.accept(ownerUserId, message);
     const snapshot = snapshots.accept(message);
     if (snapshot !== null) {
       hub.publish(snapshot);
@@ -279,6 +290,7 @@ export async function buildServer(
   gateway.onClosed((connection) => {
     strategy.releaseLater(connection.sessionId);
     snapshots.releaseLater(connection.sessionId);
+    outlines.releaseLater(connection.sessionId);
   });
   // Not inline: `closeTimeout` is a `ws` option @types/ws does not know yet.
   const socketOptions = {
