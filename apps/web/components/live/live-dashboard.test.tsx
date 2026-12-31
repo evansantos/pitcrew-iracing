@@ -13,6 +13,7 @@ import {
 import { live, SESSION, snapshotWith } from "@/lib/live/test-fixtures";
 import en from "@/messages/en.json";
 import { DamageIndicator } from "./damage-indicator";
+import { GlanceView } from "./glance-view";
 import { LapTimes } from "./lap-times";
 import { LiveDashboard, LiveStatusBanner } from "./live-dashboard";
 import { LiveGauges } from "./live-gauges";
@@ -54,8 +55,24 @@ function connect(store: LiveStore) {
     { type: "connecting", reconnect: false },
     { type: "opened" },
     { type: "message", message: live("session.info", 0) },
-    { type: "message", message: live("domain.snapshot", 1) },
+    { type: "message", message: snapshotLeft(1, null, 17) },
   );
+}
+
+/** A snapshot with what the sim says is left of the session. */
+function snapshotLeft(
+  seq: number,
+  timeRemainSeconds: number | null,
+  lapsRemaining: number | null,
+) {
+  const message = live("domain.snapshot", seq);
+  return {
+    ...message,
+    payload: {
+      ...message.payload,
+      session: { timeRemainSeconds, lapsRemaining },
+    },
+  };
 }
 
 function dashboard(units: UnitSystem = "metric") {
@@ -117,6 +134,40 @@ describe("LiveDashboard", () => {
     expect(screen.queryByText(/Connecting|Waiting/)).toBeNull();
   });
 
+  it("says when the session details can't be read, until they can", () => {
+    const { store } = setup(dashboard());
+    const notice = /can't read the latest session details/;
+    connect(store);
+    expect(screen.queryByText(notice)).toBeNull();
+    feed(store, { type: "session_info_unreadable" });
+    expect(screen.getByText(notice)).toBeTruthy();
+    feed(store, { type: "message", message: live("session.info", 2) });
+    expect(screen.queryByText(notice)).toBeNull();
+  });
+
+  it("says why the dials are blank until a snapshot arrives", () => {
+    const { store } = setup(dashboard());
+    const note = /stay blank until that data arrives/;
+    feed(
+      store,
+      { type: "opened" },
+      { type: "message", message: live("session.info", 0) },
+    );
+    expect(screen.queryByText(note)).toBeNull();
+    feed(store, {
+      type: "message",
+      message: live("strategy.recommendation", 1),
+    });
+    expect(screen.getByText(note)).toBeTruthy();
+    feed(store, { type: "message", message: live("domain.snapshot", 2) });
+    expect(screen.queryByText(note)).toBeNull();
+    expect(
+      screen
+        .getByRole("meter", { name: "Speed" })
+        .getAttribute("aria-valuetext"),
+    ).toBe("225 km/h");
+  });
+
   it("converts to imperial units", () => {
     const { store } = setup(dashboard("imperial"));
     connect(store);
@@ -135,6 +186,205 @@ describe("LiveDashboard", () => {
     expect(screen.getByRole("alert").textContent).toContain(
       "The owner stopped sharing this session.",
     );
+  });
+});
+
+describe("what is left of the session", () => {
+  const remaining = () =>
+    within(screen.getByRole("region", { name: "Session" })).getByText(
+      "Remaining",
+    ).nextElementSibling?.textContent;
+
+  it("follows the sim's own count, and shows a dash without one", () => {
+    const { store } = setup(dashboard());
+    connect(store);
+    expect(remaining()).toBe("17 laps");
+    feed(store, { type: "message", message: snapshotLeft(2, 180.4, null) });
+    expect(remaining()).toBe("3:00");
+    // The last lap: the count can say 0 with a lap still to drive.
+    feed(store, { type: "message", message: snapshotLeft(3, null, 0) });
+    expect(remaining()).toBe("—");
+
+    const old = live("domain.snapshot", 4);
+    delete old.payload.session;
+    feed(store, { type: "message", message: old });
+    expect(remaining()).toBe("—");
+  });
+});
+
+describe("when the car's data stops", () => {
+  const NOW = Date.parse("2026-12-28T12:00:00.000Z");
+  const NOT_LIVE = "This page isn't live now. It shows the last data received.";
+
+  beforeEach(() => {
+    vi.useFakeTimers({ now: NOW });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+  });
+
+  function pass(ms: number) {
+    act(() => {
+      vi.advanceTimersByTime(ms);
+    });
+  }
+
+  /** At the redline, with a fuel plan. */
+  function drive(ui: React.ReactNode) {
+    const { store } = setup(ui);
+    connect(store);
+    feed(
+      store,
+      { type: "message", message: snapshotWith(2, { rpm: 9000 }) },
+      { type: "message", message: live("strategy.recommendation", 3) },
+    );
+    return store;
+  }
+
+  const lit = () =>
+    document.querySelector("[data-lit]")?.getAttribute("data-lit");
+  const muted = (element: Element | null | undefined) =>
+    element?.closest(".text-muted-foreground") != null;
+  const meter = (name: string) =>
+    screen.getByRole("meter", { name }).getAttribute("aria-valuetext");
+  const page = () => document.body.textContent;
+
+  function expectLive() {
+    expect(page()).not.toContain(NOT_LIVE);
+    expect(lit()).toBe("12");
+    expect(meter("Speed")).toBe("225 km/h");
+    expect(screen.getByRole("status", { name: "Gear 4" })).toBeTruthy();
+    expect(muted(screen.getByText("P4"))).toBe(false);
+    expect(muted(screen.getByText("32.5 °C"))).toBe(false);
+    expect(document.querySelector("canvas.grayscale")).toBeNull();
+  }
+
+  function expectNotLive() {
+    expect(page()).toContain(NOT_LIVE);
+    expect(lit()).toBe("0");
+    expect(document.querySelector(".motion-safe\\:animate-pulse")).toBeNull();
+    expect(meter("Speed")).toBe("— km/h");
+    expect(meter("RPM")).toBe("— rpm");
+    expect(meter("Throttle")).toBe("—");
+    expect(meter("Brake")).toBe("—");
+    const gear = screen.getByRole("status", { name: "Gear —" });
+    expect(gear.className).toContain("border-border");
+    expect(muted(screen.getByText("P4"))).toBe(true);
+    expect(muted(screen.getByText("1:32.400"))).toBe(true);
+    expect(muted(screen.getByText("32.5 °C"))).toBe(true);
+    expect(muted(screen.getByText("Remaining").nextElementSibling)).toBe(true);
+    expect(document.querySelector("canvas.grayscale")).toBeTruthy();
+  }
+
+  it("says so once on the dashboard, with the age, until the car is back", () => {
+    const store = drive(dashboard());
+    pass(9_999);
+    expectLive();
+    pass(1);
+    expectNotLive();
+    expect(page()).toContain(`Last update 10 seconds ago. ${NOT_LIVE}`);
+    pass(110_000);
+    expect(page()).toContain(`Last update 2 minutes ago. ${NOT_LIVE}`);
+
+    feed(store, { type: "message", message: snapshotWith(4, { rpm: 9000 }) });
+    expectLive();
+    // A running stream stays live, however long it runs.
+    for (let seq = 5; seq < 30; seq += 1) {
+      pass(1_000);
+      feed(store, {
+        type: "message",
+        message: snapshotWith(seq, { rpm: 9000 }),
+      });
+    }
+    expectLive();
+    pass(10_000);
+    expectNotLive();
+  });
+
+  it("does the same at once when the view ends", () => {
+    const store = drive(dashboard());
+    feed(store, { type: "ended", reason: "session_ended" });
+    expectNotLive();
+    expect(page()).toContain("This session has ended.");
+  });
+
+  it("does the same on a viewer's first look at an old replay", () => {
+    const { store } = setup(dashboard());
+    feed(
+      store,
+      { type: "opened" },
+      {
+        type: "message",
+        message: {
+          ...live("domain.snapshot", 0),
+          sentAt: new Date(NOW - 40_000).toISOString(),
+        },
+      },
+    );
+    expect(page()).toContain(`Last update 40 seconds ago. ${NOT_LIVE}`);
+    expect(meter("Speed")).toBe("— km/h");
+  });
+
+  it.each(["stops", "ends"])("dims the glance when the data %s", (how) => {
+    const store = drive(<GlanceView units="metric" />);
+    const stat = (label: string) => screen.getByText(label).nextElementSibling;
+    expect(stat("Speed")?.textContent).toBe("225 km/h");
+    expect(muted(stat("Lap"))).toBe(false);
+    expect(muted(screen.getByText("P5 #12"))).toBe(false);
+
+    if (how === "stops") {
+      pass(10_000);
+    } else {
+      feed(store, { type: "ended", reason: "share_expired" });
+    }
+    expect(page()).toContain(NOT_LIVE);
+    expect(stat("Speed")?.textContent).toBe("—");
+    expect(stat("Gear")?.textContent).toBe("—");
+    expect(stat("Position")?.textContent).toBe("P4");
+    expect(muted(stat("Position"))).toBe(true);
+    expect(muted(stat("Lap"))).toBe(true);
+    expect(muted(screen.getByText("P5 #12"))).toBe(true);
+  });
+
+  it("says nothing of the kind before there is any data", () => {
+    const { store } = setup(dashboard());
+    feed(store, { type: "opened" });
+    pass(60_000);
+    expect(page()).not.toContain(NOT_LIVE);
+    feed(store, { type: "ended", reason: "not_found" });
+    expect(page()).not.toContain(NOT_LIVE);
+  });
+
+  it("calms an old damage warning", () => {
+    const { store } = setup(<DamageIndicator />);
+    const message = live("domain.snapshot", 1);
+    feed(
+      store,
+      { type: "opened" },
+      {
+        type: "message",
+        message: {
+          ...message,
+          payload: {
+            ...message.payload,
+            damage: { lf: 0.8, rf: 0, lr: 0, rr: 0 },
+          },
+        },
+      },
+    );
+    const warning = screen.getByText(/Heavy damage/);
+    expect(warning.className).toContain("text-destructive");
+    pass(10_000);
+    expect(warning.className).not.toContain("text-destructive");
+  });
+
+  it("leaves no timer behind", () => {
+    drive(dashboard());
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
+    cleanup();
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
 
@@ -196,6 +446,30 @@ describe("LiveStatusBanner", () => {
       expect(screen.getByRole("status").textContent).toBe(text);
     }
     feed(store, { type: "ended", reason: "share_revoked" });
+    expect(screen.getByRole("alert").textContent).toBe(
+      "The owner stopped sharing this session.",
+    );
+  });
+});
+
+describe("LiveStatusBanner on a full session", () => {
+  const FULL =
+    "Too many people are watching right now. This page joins when there is room…";
+
+  it("says so on every retry, until the viewer gets in", () => {
+    const { store } = setup(<LiveStatusBanner />);
+    const banner = () => screen.getByRole("status").textContent;
+    feed(store, { type: "opened" }, { type: "full" });
+    expect(banner()).toBe(FULL);
+    feed(store, { type: "connecting", reconnect: true });
+    expect(banner()).toBe(FULL);
+    feed(store, { type: "opened" });
+    expect(banner()).toBe("Connected. Waiting for data from the relay…");
+  });
+
+  it("gives way to the reason the view ended", () => {
+    const { store } = setup(<LiveStatusBanner />);
+    feed(store, { type: "full" }, { type: "ended", reason: "share_revoked" });
     expect(screen.getByRole("alert").textContent).toBe(
       "The owner stopped sharing this session.",
     );

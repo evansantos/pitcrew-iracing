@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   selectFuelLiters,
   selectGear,
+  selectLinkViewers,
   selectRpm,
   selectSpectatorCount,
   selectSpeedMps,
@@ -110,6 +111,56 @@ describe("reduceLive", () => {
     expect(state).toBe(pinned);
   });
 
+  it("drops everything of the last session when a share link moves on", () => {
+    let state = opened(null);
+    for (const message of [
+      live("session.info", 0, { sessionId: "practice" }),
+      live("domain.snapshot", 1, { sessionId: "practice" }),
+      live("strategy.recommendation", 2, { sessionId: "practice" }),
+      live("event.lap", 3, { sessionId: "practice" }),
+    ]) {
+      state = reduceLive(state, { type: "message", message });
+    }
+    state = reduceLive(state, { type: "opened" });
+    // Nothing new yet, so what is known stays.
+    expect(state.snapshot).not.toBeNull();
+
+    state = reduceLive(state, {
+      type: "message",
+      message: live("session.info", 0, { sessionId: "race" }),
+    });
+    expect(state.sessionId).toBe("race");
+    expect(state.sessionInfo).not.toBeNull();
+    expect(state.snapshot).toBeNull();
+    expect(state.snapshotSentAt).toBeNull();
+    expect(state.strategy).toBeNull();
+    expect(state.strategySentAt).toBeNull();
+    expect(state.events).toEqual([]);
+  });
+
+  it("keeps the last snapshot when a share link reconnects to the same session", () => {
+    let state = opened(null);
+    state = reduceLive(state, {
+      type: "message",
+      message: live("domain.snapshot", 0),
+    });
+    state = reduceLive(state, { type: "opened" });
+    state = reduceLive(state, {
+      type: "message",
+      message: live("session.info", 0),
+    });
+    expect(state.snapshot).not.toBeNull();
+  });
+
+  it("dates a snapshot like a plan", () => {
+    const sentAt = new Date(NOW - 60_000).toISOString();
+    const state = reduceLive(opened(), {
+      type: "message",
+      message: { ...live("domain.snapshot", 0), sentAt },
+    });
+    expect(state.snapshotSentAt).toBe(NOW - 60_000);
+  });
+
   it("keeps the newest events, bounded", () => {
     let state = opened();
     for (let seq = 0; seq < MAX_LIVE_EVENTS + 5; seq += 1) {
@@ -128,6 +179,18 @@ describe("reduceLive", () => {
       message: live("session.viewers", 0),
     });
     expect(selectSpectatorCount(state)).toBe(3);
+  });
+
+  it("drops an old viewer count when the owner reconnects", () => {
+    // Everybody may have left meanwhile, and the server doesn't send a zero.
+    const counted = reduceLive(opened(), {
+      type: "message",
+      message: live("session.viewers", 0),
+    });
+    const state = reduceLive(counted, { type: "opened" });
+    expect(selectSpectatorCount(state)).toBe(0);
+    expect(selectLinkViewers(state)).toEqual([]);
+    expect(selectLinkViewers(opened())).toBeNull();
   });
 
   it("ignores raw relay frames", () => {
@@ -254,5 +317,33 @@ describe("createLiveStore", () => {
     for (const selector of gauges) {
       expect(changed.get(selector)).toBe(0);
     }
+  });
+});
+
+describe("unreadable session info on a share link that moved", () => {
+  it("stays until session info of the new session can be read", () => {
+    const inSession = <T extends { sessionId: string }>(
+      message: T,
+      sessionId: string,
+    ) => ({ ...message, sessionId });
+    const store = createLiveStore(null);
+    const receive = (message: Parameters<typeof inSession>[0]) =>
+      store.dispatch({
+        type: "message",
+        message: message as ReturnType<typeof live>,
+      });
+    store.dispatch({ type: "opened" });
+    receive(inSession(live("session.info", 0), "event-a"));
+    // The link moved to the next event, whose session info can't be read.
+    store.dispatch({ type: "opened" });
+    store.dispatch({ type: "session_info_unreadable" });
+    receive(inSession(live("domain.snapshot", 1), "event-b"));
+    expect(store.getState()).toMatchObject({
+      shownSessionId: "event-b",
+      sessionInfo: null,
+      sessionInfoUnreadable: true,
+    });
+    receive(inSession(live("session.info", 2), "event-b"));
+    expect(store.getState().sessionInfoUnreadable).toBe(false);
   });
 });

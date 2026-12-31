@@ -1,4 +1,8 @@
-import { type ApiLiveTicket, parseWireMessage } from "@pitcrew/protocol";
+import {
+  type ApiLiveTicket,
+  parseWireMessage,
+  type WireMessage,
+} from "@pitcrew/protocol";
 import { ApiError, ApiUnavailableError } from "../api";
 import type { LiveAction, LiveEndReason } from "./store";
 
@@ -41,12 +45,40 @@ export const LIVE_CLOSE_REASONS: Readonly<Record<number, LiveEndReason>> = {
 
 /** 1013: too many viewers, or this client fell too far behind. */
 const TRY_AGAIN_LATER = 1013;
+const TOO_MANY_VIEWERS = "too_many_viewers";
+
+/**
+ * A full session's socket opens and is closed at once. After one of those, a
+ * new socket counts as open once a message comes or it has lasted this long,
+ * so the page doesn't say it is connected on every try.
+ */
+const ADMITTED_AFTER_MS = 1_000;
 
 /**
  * How long a ticket lasts (`LIVE_TICKET_TTL_MS` in apps/server). It expires
  * this long after the server made it, which tells the server's clock here.
  */
 const TICKET_LIFETIME_MS = 30_000;
+
+/**
+ * After this many messages of one type in a row that this page can't read, the
+ * server must speak a newer format. That is a second or two of a running
+ * stream, so a few bad frames don't end the view.
+ */
+export const UNREADABLE_LIMIT = 20;
+
+/** What the page shows. It can do without a message of any other type. */
+const SHOWN_TYPES: ReadonlySet<unknown> = new Set<WireMessage["type"]>([
+  "session.info",
+  "domain.snapshot",
+  "strategy.recommendation",
+]);
+
+function typeOf(input: unknown): unknown {
+  return typeof input === "object" && input !== null && "type" in input
+    ? input.type
+    : undefined;
+}
 
 export const LIVE_BACKOFF = {
   baseMs: 500,
@@ -97,10 +129,30 @@ export function startLiveConnection(
   let opened = false;
   let socket: LiveSocket | null = null;
   let timer: unknown = null;
+  let full = false;
+  let admission: unknown = null;
+  /**
+   * Unreadable messages in a row, by type. The types take turns, so a snapshot
+   * that is fine says nothing about the fuel message next to it.
+   */
+  const unreadable = new Map<unknown, number>();
 
   function end(reason: LiveEndReason): void {
     stopped = true;
     options.dispatch({ type: "ended", reason });
+  }
+
+  function cancelAdmission(): void {
+    if (admission !== null) {
+      clearTimer(admission);
+      admission = null;
+    }
+  }
+
+  function admit(): void {
+    cancelAdmission();
+    full = false;
+    options.dispatch({ type: "opened" });
   }
 
   function retry(floorMs = 0): void {
@@ -163,6 +215,13 @@ export function startLiveConnection(
         return;
       }
       opened = true;
+      if (full) {
+        admission = setTimer(() => {
+          admission = null;
+          admit();
+        }, ADMITTED_AFTER_MS);
+        return;
+      }
       options.dispatch({ type: "opened" });
     };
     current.onmessage = (event) => {
@@ -176,12 +235,29 @@ export function startLiveConnection(
         return;
       }
       const parsed = parseWireMessage(input);
+      const type = typeOf(input);
+      let tooNew = false;
       if (parsed.ok) {
+        unreadable.delete(type);
+        if (full) {
+          admit();
+        }
         // Backoff resets only once data flows, so a socket that opens and
         // is closed at once still backs off.
         attempt = 0;
         options.dispatch({ type: "message", message: parsed.message });
-      } else if (parsed.code === "upgrade_required") {
+      } else if (parsed.code !== "invalid_message") {
+        tooNew = true;
+      } else if (SHOWN_TYPES.has(type)) {
+        const count = (unreadable.get(type) ?? 0) + 1;
+        unreadable.set(type, count);
+        tooNew = count >= UNREADABLE_LIMIT;
+        if (type === "session.info") {
+          // It may be the only one for a long time, so say so at once.
+          options.dispatch({ type: "session_info_unreadable" });
+        }
+      }
+      if (tooNew) {
         // The server speaks a newer protocol than this page was built for.
         current.close(1000, "upgrade_required");
         socket = null;
@@ -196,10 +272,15 @@ export function startLiveConnection(
         return;
       }
       socket = null;
+      cancelAdmission();
       const reason = LIVE_CLOSE_REASONS[event.code];
       if (reason !== undefined) {
         end(reason);
         return;
+      }
+      if (event.code === TRY_AGAIN_LATER && event.reason === TOO_MANY_VIEWERS) {
+        full = true;
+        options.dispatch({ type: "full" });
       }
       retry(event.code === TRY_AGAIN_LATER ? LIVE_BACKOFF.tryAgainLaterMs : 0);
     };
@@ -217,6 +298,7 @@ export function startLiveConnection(
         clearTimer(timer);
         timer = null;
       }
+      cancelAdmission();
       const open = socket;
       socket = null;
       open?.close(1000, "client closed");

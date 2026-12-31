@@ -3,20 +3,24 @@
 import type { UnitSystem } from "@pitcrew/core";
 import { useFormatter, useTranslations } from "next-intl";
 import { formatClock, sessionRemaining } from "@/lib/live/dashboard";
-import { useLive } from "@/lib/live/provider";
-import { selectLap, selectSessionInfo } from "@/lib/live/selectors";
+import { useNotLive } from "@/lib/live/plan-age";
+import { useLive, useLiveShallow } from "@/lib/live/provider";
+import { selectSessionInfo } from "@/lib/live/selectors";
 import { displayTemperature } from "@/lib/units";
+import { cn } from "@/lib/utils";
 import { Panel } from "./panel";
 
 /** Track, car, session type, what is left of the session, and temperatures. */
 export function SessionInfo({ units }: { units: UnitSystem }) {
   const t = useTranslations("live");
   const info = useLive(selectSessionInfo);
+  const dimmed = useNotLive();
   const none = t("noValue");
   const track =
     info === null
       ? none
-      : info.track.configName === info.track.name
+      : info.track.configName === info.track.name ||
+          info.track.configName === ""
         ? info.track.name
         : `${info.track.name} · ${info.track.configName}`;
 
@@ -34,15 +38,8 @@ export function SessionInfo({ units }: { units: UnitSystem }) {
             : `${t(`types.${info.session.type}`)} · ${info.session.name}`}
         </dd>
         <dt className="text-muted-foreground">{t("remaining")}</dt>
-        <dd className="tabular-nums">
-          {info === null ? (
-            none
-          ) : (
-            <SessionRemaining
-              laps={info.session.laps}
-              timeSeconds={info.session.timeSeconds}
-            />
-          )}
+        <dd className={cn("tabular-nums", dimmed && "text-muted-foreground")}>
+          <SessionRemaining />
         </dd>
         <Temperature label={t("trackTemp")} units={units} pick="tempCelsius" />
         <Temperature label={t("airTemp")} units={units} pick="airTempCelsius" />
@@ -51,23 +48,16 @@ export function SessionInfo({ units }: { units: UnitSystem }) {
   );
 }
 
-/** Ticks with the session clock, so it lives apart from the rest of the card. */
-function SessionRemaining({
-  laps,
-  timeSeconds,
-}: {
-  laps: number | null;
-  timeSeconds: number | null;
-}) {
+/**
+ * What the sim itself says is left. A dash when it doesn't: a
+ * clock worked out from the session's length would count the time on the grid.
+ */
+function SessionRemaining() {
   const t = useTranslations("live");
-  const lap = useLive(selectLap);
   // Whole seconds only, so the clock re-renders once a second at most.
-  const clock = useLive((state) =>
-    timeSeconds === null || state.snapshot === null
-      ? null
-      : Math.floor(state.snapshot.sessionTimeSeconds),
+  const remaining = useLiveShallow((state) =>
+    sessionRemaining(state.snapshot?.session),
   );
-  const remaining = sessionRemaining({ laps, timeSeconds }, lap, clock);
   if (remaining.kind === "laps") {
     return t("lapsRemaining", { count: remaining.laps });
   }
@@ -94,10 +84,11 @@ function Temperature({
       ? null
       : Math.round(displayTemperature(celsius, units).value * 10) / 10;
   });
+  const dimmed = useNotLive();
   return (
     <>
       <dt className="text-muted-foreground">{label}</dt>
-      <dd className="tabular-nums">
+      <dd className={cn("tabular-nums", dimmed && "text-muted-foreground")}>
         {value === null
           ? t("noValue")
           : `${format.number(value, { maximumFractionDigits: 1 })} ${displayTemperature(0, units).unit}`}

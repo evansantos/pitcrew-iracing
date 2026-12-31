@@ -6,6 +6,7 @@ import {
   LIVE_BACKOFF,
   type LiveSocket,
   startLiveConnection,
+  UNREADABLE_LIMIT,
 } from "./connection";
 import { createLiveStore } from "./store";
 import { live, SESSION } from "./test-fixtures";
@@ -172,6 +173,58 @@ describe("startLiveConnection", () => {
     expect(h.timers[0]?.ms).toBe(LIVE_BACKOFF.tryAgainLaterMs);
   });
 
+  it("keeps saying the session is full while each try is turned away", async () => {
+    const h = harness();
+    await settle();
+    h.latest().open();
+    h.latest().serverClose(1013, "too_many_viewers");
+    expect(h.store.getState().full).toBe(true);
+
+    h.timers[0]?.run();
+    await settle();
+    h.latest().open();
+    // The socket opened, but that doesn't mean there is room.
+    expect(h.store.getState().full).toBe(true);
+    expect(h.store.getState().status).toBe("reconnecting");
+    const admission = h.timers.at(-1);
+    h.latest().serverClose(1013, "too_many_viewers");
+    expect(admission?.cleared).toBe(true);
+    expect(h.store.getState().full).toBe(true);
+    expect(h.timers.at(-1)?.ms).toBeGreaterThanOrEqual(
+      LIVE_BACKOFF.tryAgainLaterMs,
+    );
+  });
+
+  it.each(["a message", "a socket that stays open"])(
+    "stops saying the session is full after %s",
+    async (sign) => {
+      const h = harness();
+      await settle();
+      h.latest().open();
+      h.latest().serverClose(1013, "too_many_viewers");
+      h.timers[0]?.run();
+      await settle();
+      h.latest().open();
+      if (sign === "a message") {
+        h.latest().send(live("domain.snapshot", 0));
+        expect(h.store.getState().snapshot).not.toBeNull();
+        expect(h.timers.at(-1)?.cleared).toBe(true);
+      } else {
+        h.timers.at(-1)?.run();
+      }
+      expect(h.store.getState().full).toBe(false);
+      expect(h.store.getState().status).toBe("open");
+    },
+  );
+
+  it("doesn't call a viewer that fell behind a full session", async () => {
+    const h = harness();
+    await settle();
+    h.latest().open();
+    h.latest().serverClose(1013, "too_slow");
+    expect(h.store.getState().full).toBe(false);
+  });
+
   it.each([
     [4004, "session_ended"],
     [4005, "share_revoked"],
@@ -231,6 +284,73 @@ describe("startLiveConnection", () => {
     h.latest().send({ ...live("domain.snapshot", 0), version: 0 });
     expect(h.store.getState().endReason).toBe("upgrade_required");
     expect(h.latest().closedWith).toBe(1000);
+  });
+
+  it("stops when the server's protocol is newer than this page", async () => {
+    const h = harness();
+    await settle();
+    h.latest().open();
+    h.latest().send({ ...live("domain.snapshot", 0), version: 2 });
+    expect(h.store.getState().endReason).toBe("upgrade_required");
+  });
+
+  /** A fuel message with a field this page has never heard of. */
+  function newerFuel(seq: number) {
+    const message = live("strategy.recommendation", seq);
+    return { ...message, payload: { ...message.payload, fromTheFuture: 1 } };
+  }
+
+  it("asks for a reload when every fuel message is unreadable, though snapshots are fine", async () => {
+    const h = harness();
+    await settle();
+    h.latest().open();
+    for (let i = 0; i < UNREADABLE_LIMIT; i += 1) {
+      expect(h.store.getState().status).toBe("open");
+      h.latest().send(live("domain.snapshot", 2 * i));
+      h.latest().send(newerFuel(2 * i + 1));
+    }
+    expect(h.store.getState().status).toBe("ended");
+    expect(h.store.getState().endReason).toBe("upgrade_required");
+    expect(h.latest().closedWith).toBe(1000);
+  });
+
+  it("says at once that the session details are unreadable, until they are not", async () => {
+    const h = harness();
+    await settle();
+    h.latest().open();
+    const info = live("session.info", 0);
+    h.latest().send({ ...info, payload: { ...info.payload, newField: 1 } });
+    expect(h.store.getState().sessionInfoUnreadable).toBe(true);
+    // Good numbers don't make up for it, and one bad message ends nothing.
+    h.latest().send(live("domain.snapshot", 1));
+    h.latest().send(live("strategy.recommendation", 2));
+    expect(h.store.getState()).toMatchObject({
+      status: "open",
+      sessionInfo: null,
+      sessionInfoUnreadable: true,
+    });
+    h.latest().send(live("session.info", 3));
+    expect(h.store.getState().sessionInfoUnreadable).toBe(false);
+    expect(h.store.getState().sessionInfo).not.toBeNull();
+    // Nor is another kind of message about the session details.
+    h.latest().send(newerFuel(4));
+    expect(h.store.getState().sessionInfoUnreadable).toBe(false);
+  });
+
+  it("puts up with a few bad messages, and with types it doesn't show", async () => {
+    const h = harness();
+    await settle();
+    h.latest().open();
+    for (let round = 0; round < 3; round += 1) {
+      for (let i = 1; i < UNREADABLE_LIMIT; i += 1) {
+        h.latest().send(newerFuel(100 * round + i));
+      }
+      h.latest().send(live("strategy.recommendation", 100 * round + 99));
+    }
+    for (let i = 0; i < 2 * UNREADABLE_LIMIT; i += 1) {
+      h.latest().send({ ...live("event.lap", 400 + i), type: "event.new" });
+    }
+    expect(h.store.getState().status).toBe("open");
   });
 
   it("closes the socket and cancels a pending retry on stop", async () => {
