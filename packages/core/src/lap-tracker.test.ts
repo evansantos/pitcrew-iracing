@@ -5057,6 +5057,279 @@ describe("session changes (EVA-66)", () => {
     });
   });
 
+  const pushTimedRacing = (
+    frames: TrackerFrame[],
+    opts: {
+      startS: number;
+      durationS: number;
+      lapTimeS: number;
+      sessionNum?: number;
+      remainAt: (timeS: number) => number;
+      lastLapS: number;
+      phaseS?: number;
+    },
+  ) => {
+    const samples = Math.round(opts.durationS * HZ);
+    const phaseS = opts.phaseS ?? 0;
+    for (let sample = 0; sample <= samples; sample += 1) {
+      const timeS = opts.startS + sample / HZ;
+      const traveled = (phaseS + sample / HZ) / opts.lapTimeS;
+      const dist = traveled % 1;
+      const next: TrackerFrame = {
+        SessionTime: timeS,
+        Lap: 1 + Math.floor(traveled),
+        LapDistPct: dist,
+        FuelLevel: 50 - frames.length / HZ / 30,
+        SessionState: SDK_STATE_RACING,
+        SessionFlags: GREEN_FLAGS,
+        SessionLapsRemainEx: 32767,
+        SessionTimeRemain: opts.remainAt(timeS),
+        OnPitRoad: false,
+        CarIdxLapDistPct: [dist, dist],
+        CarIdxPosition: [2, 1],
+        CarIdxLastLapTime: [-1, opts.lastLapS],
+        CarIdxOnPitRoad: [false, false],
+      };
+      if (opts.sessionNum !== undefined) {
+        next.SessionNum = opts.sessionNum;
+      }
+      frames.push(next);
+    }
+  };
+
+  it("resets lapsLeft when untagged frames are followed by a tagged clock reset", () => {
+    // EVA-126: about 60 s with no SessionNum and 12 s laps, then SessionNum
+    // 2 with SessionTime reset to 0, 8 s laps and SessionTimeRemain 600.
+    // Without a session_change the 12 s laps carry over: at +3 s timed 51
+    // laps, at +30 s 49 laps. After the reset, +3 s is unknown and +30 s
+    // is 72 laps on the 8 s pace.
+    const frames: TrackerFrame[] = [];
+    pushTimedRacing(frames, {
+      startS: 0,
+      durationS: 60,
+      lapTimeS: 12,
+      remainAt: (timeS) => 3600 - timeS,
+      lastLapS: 12,
+    });
+    const before = trackLaps(frames, { playerCarIdx: PLAYER });
+    expect(before.state.sessionNum).toBeNull();
+    expect(playerLapTimeS(before.state)).toBeCloseTo(12, 9);
+
+    pushTimedRacing(frames, {
+      startS: 0,
+      durationS: 3,
+      lapTimeS: 8,
+      sessionNum: 2,
+      remainAt: (timeS) => 600 - timeS,
+      lastLapS: 8,
+    });
+    const early = trackLaps(frames, { playerCarIdx: PLAYER });
+    const earlyLast = frames[frames.length - 1] as TrackerFrame;
+    expect(early.state.lap.reasons).toContain("session_change");
+    expect(early.state.sessionNum).toBe(2);
+    expect(early.state.cars[1]?.lapTimes).toEqual([]);
+    expect(playerLapTimeS(early.state)).toBeNull();
+    expect(lapsLeft(early.state, earlyLast)).toEqual({
+      status: "unknown",
+      reasons: ["unknown_player_lap_time"],
+    });
+
+    const laterFrames: TrackerFrame[] = [];
+    pushTimedRacing(laterFrames, {
+      startS: 0,
+      durationS: 60,
+      lapTimeS: 12,
+      remainAt: (timeS) => 3600 - timeS,
+      lastLapS: 12,
+    });
+    pushTimedRacing(laterFrames, {
+      startS: 0,
+      durationS: 30,
+      lapTimeS: 8,
+      sessionNum: 2,
+      remainAt: (timeS) => 600 - timeS,
+      lastLapS: 8,
+    });
+    const later = trackLaps(laterFrames, { playerCarIdx: PLAYER });
+    const laterLast = laterFrames[laterFrames.length - 1] as TrackerFrame;
+    expect(playerLapTimeS(later.state)).toBeCloseTo(8, 9);
+    expect(later.state.cars[1]?.lapTimes).toEqual(
+      [8, 8].map((t) => expect.closeTo(t, 9)),
+    );
+    expect(lapsLeft(later.state, laterLast)).toMatchObject({
+      status: "ok",
+      kind: "timed",
+      lapsRemaining: 72,
+      leaderLapTimeS: 8,
+      playerLapTimeS: 8,
+    });
+  });
+
+  it("resets lapsLeft when tagged frames are followed by an untagged clock reset", () => {
+    // Reverse of the mixed-tag clock reset: SessionNum 1, then untagged
+    // frames with SessionTime back at 0. The old 12 s laps must not carry.
+    const frames: TrackerFrame[] = [];
+    pushTimedRacing(frames, {
+      startS: 0,
+      durationS: 60,
+      lapTimeS: 12,
+      sessionNum: 1,
+      remainAt: (timeS) => 3600 - timeS,
+      lastLapS: 12,
+    });
+    const before = trackLaps(frames, { playerCarIdx: PLAYER });
+    expect(before.state.sessionNum).toBe(1);
+    expect(playerLapTimeS(before.state)).toBeCloseTo(12, 9);
+
+    pushTimedRacing(frames, {
+      startS: 0,
+      durationS: 3,
+      lapTimeS: 8,
+      remainAt: (timeS) => 600 - timeS,
+      lastLapS: 8,
+    });
+    const early = trackLaps(frames, { playerCarIdx: PLAYER });
+    const earlyLast = frames[frames.length - 1] as TrackerFrame;
+    expect(early.state.lap.reasons).toContain("session_change");
+    expect(early.state.sessionNum).toBeNull();
+    expect(early.state.cars[1]?.lapTimes).toEqual([]);
+    expect(playerLapTimeS(early.state)).toBeNull();
+    expect(lapsLeft(early.state, earlyLast)).toEqual({
+      status: "unknown",
+      reasons: ["unknown_player_lap_time"],
+    });
+
+    const laterFrames: TrackerFrame[] = [];
+    pushTimedRacing(laterFrames, {
+      startS: 0,
+      durationS: 60,
+      lapTimeS: 12,
+      sessionNum: 1,
+      remainAt: (timeS) => 3600 - timeS,
+      lastLapS: 12,
+    });
+    pushTimedRacing(laterFrames, {
+      startS: 0,
+      durationS: 30,
+      lapTimeS: 8,
+      remainAt: (timeS) => 600 - timeS,
+      lastLapS: 8,
+    });
+    const later = trackLaps(laterFrames, { playerCarIdx: PLAYER });
+    const laterLast = laterFrames[laterFrames.length - 1] as TrackerFrame;
+    expect(playerLapTimeS(later.state)).toBeCloseTo(8, 9);
+    expect(later.state.cars[1]?.lapTimes).toEqual(
+      [8, 8].map((t) => expect.closeTo(t, 9)),
+    );
+    expect(lapsLeft(later.state, laterLast)).toMatchObject({
+      status: "ok",
+      kind: "timed",
+      lapsRemaining: 72,
+      leaderLapTimeS: 8,
+      playerLapTimeS: 8,
+    });
+  });
+
+  it("does not use a pace LastLapTime after an untagged formation clock reset", () => {
+    // MCP on EVA-126: valid session 1 racing, then an untagged formation
+    // frame whose clock reset. session_change must not keep session 1 as
+    // the new session tag. Tagging that formation 1 would drop it when
+    // session 2 racing arrives, and the 150 s pace LastLapTime would be
+    // used. The observation belongs to the unknown new session.
+    const frames: TrackerFrame[] = [];
+    pushFormationFrame(frames, 0, 1, 0.2, 0.2, SDK_STATE_RACING, 96);
+    pushFormationFrame(frames, 0.1, 1, 0.21, 0.21, SDK_STATE_RACING, 96);
+    const racing = trackLaps(frames, { playerCarIdx: PLAYER });
+    expect(racing.state.started).toBe(true);
+    expect(racing.state.sessionNum).toBe(1);
+    expect(racing.state.sawNonRacing).toBe(false);
+
+    pushFormationFrame(frames, 0, undefined, 0.22, 0.22, 3, -1);
+    const formed = trackLaps(frames, { playerCarIdx: PLAYER });
+    expect(formed.state.lap.reasons).toContain("session_change");
+    expect(formed.state.sessionNum).toBeNull();
+    expect(formed.state.sawNonRacing).toBe(true);
+    expect(formed.state.sawNonRacingSessionNum).toBeNull();
+
+    const greenAt = 0.1;
+    pushRacingLaps(frames, greenAt, 2, 150);
+    const raced = trackLaps(frames, { playerCarIdx: PLAYER });
+    const last = frames[frames.length - 1] as TrackerFrame;
+    expect(raced.state.sessionNum).toBe(2);
+    expect(raced.state.sawNonRacing).toBe(true);
+    expect(raced.state.sawNonRacingSessionNum).toBe(2);
+    expect(lapsLeft(raced.state, last)).toEqual({
+      status: "unknown",
+      reasons: ["unknown_leader_lap_time"],
+    });
+  });
+
+  it("does not treat mixed SessionNum tagging as a session change while the clock runs", () => {
+    // A running clock across tagged and untagged frames is one session.
+    // Clearing lap times here would make lapsLeft unknown after the mix.
+    const untaggedThenTagged: TrackerFrame[] = [];
+    pushTimedRacing(untaggedThenTagged, {
+      startS: 0,
+      durationS: 60,
+      lapTimeS: 12,
+      remainAt: (timeS) => 3600 - timeS,
+      lastLapS: 12,
+    });
+    pushTimedRacing(untaggedThenTagged, {
+      startS: 60 + 1 / HZ,
+      durationS: 12,
+      lapTimeS: 12,
+      sessionNum: 2,
+      remainAt: (timeS) => 3600 - timeS,
+      lastLapS: 12,
+      phaseS: 1 / HZ,
+    });
+    const tagged = trackLaps(untaggedThenTagged, { playerCarIdx: PLAYER });
+    const taggedLast = untaggedThenTagged[
+      untaggedThenTagged.length - 1
+    ] as TrackerFrame;
+    expect(tagged.state.lap.reasons).not.toContain("session_change");
+    expect(tagged.state.sessionNum).toBe(2);
+    expect(playerLapTimeS(tagged.state)).toBeCloseTo(12, 9);
+    expect(lapsLeft(tagged.state, taggedLast)).toMatchObject({
+      status: "ok",
+      kind: "timed",
+      leaderLapTimeS: 12,
+      playerLapTimeS: 12,
+    });
+
+    const taggedThenUntagged: TrackerFrame[] = [];
+    pushTimedRacing(taggedThenUntagged, {
+      startS: 0,
+      durationS: 60,
+      lapTimeS: 12,
+      sessionNum: 1,
+      remainAt: (timeS) => 3600 - timeS,
+      lastLapS: 12,
+    });
+    pushTimedRacing(taggedThenUntagged, {
+      startS: 60 + 1 / HZ,
+      durationS: 12,
+      lapTimeS: 12,
+      remainAt: (timeS) => 3600 - timeS,
+      lastLapS: 12,
+      phaseS: 1 / HZ,
+    });
+    const untagged = trackLaps(taggedThenUntagged, { playerCarIdx: PLAYER });
+    const untaggedLast = taggedThenUntagged[
+      taggedThenUntagged.length - 1
+    ] as TrackerFrame;
+    expect(untagged.state.lap.reasons).not.toContain("session_change");
+    expect(untagged.state.sessionNum).toBe(1);
+    expect(playerLapTimeS(untagged.state)).toBeCloseTo(12, 9);
+    expect(lapsLeft(untagged.state, untaggedLast)).toMatchObject({
+      status: "ok",
+      kind: "timed",
+      leaderLapTimeS: 12,
+      playerLapTimeS: 12,
+    });
+  });
+
   it("a race that starts on pit road has no fuel median from practice", () => {
     const { practice, race } = practiceThenRace({
       OnPitRoad: true,

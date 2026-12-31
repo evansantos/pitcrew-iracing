@@ -193,6 +193,11 @@ A `SessionNum` change (practice → qualifying → race) is handled in
 
 - Ends the stint and clears fuel median, lap times, car clocks, checkered
   state, and the retained checkered plan.
+- Direct callers can omit `SessionNum`. A missing tag with a running clock
+  keeps the last known session. If only one side has a tag and
+  `SessionTime` went back, that mixed-tag reset is a session change. An
+  untagged reset leaves `sessionNum` unknown rather than keeping the old
+  tag, so formation on that new session is not tagged with the old one.
 - Invalid frames do not move `sessionNum`. Formation (`SessionState` below
   racing) seen only on invalid frames is kept for that `SessionNum`.
 - `StrategyEngine` also starts a new tracker when `player.carIdx` changes.
