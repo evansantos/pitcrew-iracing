@@ -388,6 +388,16 @@ interface StintLap {
   lap: number;
 }
 
+/**
+ * The leader started a new lap, so the session's lap count dropped, and the
+ * player has not crossed the line since.
+ */
+interface OwedLap {
+  leaderCarIdx: number;
+  /** `SessionLapsRemainEx` when this was last seen to hold. */
+  sessionLaps: number;
+}
+
 /** Set while the checkered flag shows. */
 interface CheckeredState {
   /** True once the player has taken the flag: nothing left to drive. */
@@ -466,6 +476,10 @@ export interface LapTrackerState {
    * v2. Cleared on a session change.
    */
   readonly lastCheckered: CheckeredState | null;
+  /** Lap count of the last valid frame. Null when not lap-limited. */
+  readonly sessionLaps: number | null;
+  /** Null when `SessionLapsRemainEx` covers the player's lap in progress. */
+  readonly owedLap: OwedLap | null;
   /**
    * Last valid tread remaining per channel. A channel missing on a later
    * frame keeps its previous reading. Null until one channel is known, and
@@ -584,6 +598,8 @@ export function initialTrackerState(
     sawNonRacingSessionNum: null,
     checkered: null,
     lastCheckered: null,
+    sessionLaps: null,
+    owedLap: null,
     tireWear: null,
     driverSwapPending: false,
     tireWearOnTrack: null,
@@ -1001,14 +1017,17 @@ function nextCheckered(
   // intended. The returning flag never reuses a saved finish, because
   // other finishes, such as tracking that started under the flag, save
   // the same finished state, and one more lap is the safe plan.
+  // A recent crossing is held to the same rule: a car that crossed just
+  // before the leader took the flag and then inherits P1 still has that lap
+  // to drive.
   const lateLeaderFinish =
     !suppressLateFinish &&
     previous?.leaderTaken !== true &&
-    (playerPastLine || firstSightPastLine);
+    (playerCrossedRecently || playerPastLine || firstSightPastLine);
   const playerCrossed = crossed;
   // After a gap the car clocks are still the ones from before the gap, so
-  // lateLeaderFinish and playerCrossedRecently cannot prove a finish. A
-  // credited gap crossing (`playerCrossed`) still can. Skipping the late
+  // lateLeaderFinish cannot prove a finish. A credited gap crossing
+  // (`playerCrossed`) still can. Skipping the late
   // paths can only add a lap, including a P1 tow that reconnects on track
   // under halfway. A non-leader whose flag is first seen after the gap
   // stays unfinished until the next crossing: order during the gap is
@@ -1017,10 +1036,79 @@ function nextCheckered(
     previous?.finished === true ||
     (leads &&
       leaderTaken &&
-      (playerCrossed ||
-        (!gapReconnect && (playerCrossedRecently || lateLeaderFinish)))) ||
+      (playerCrossed || (!gapReconnect && lateLeaderFinish))) ||
     (previous?.leaderTaken === true && playerCrossed);
   return { finished, leaderTaken };
+}
+
+/** A distance of exactly 1 is the line, the start of the next lap. */
+function lapFraction(dist: number): number {
+  return dist >= 1 ? 0 : dist;
+}
+
+function sessionLapsOf(frame: TrackerFrame): number | null {
+  const raw = frame.SessionLapsRemainEx;
+  return raw !== undefined && Number.isInteger(raw) && raw >= 0
+    ? sessionLapsRemaining(raw)
+    : null;
+}
+
+/**
+ * `SessionLapsRemainEx` is read as following the leader, so it drops when the
+ * leader starts a lap. Until the player crosses too, their lap in progress is
+ * one the count no longer has. The race ends for the player at their first
+ * crossing after the leader's finish, so this is one lap for a lapped player
+ * as well, never one per lap down.
+ *
+ * It shows as a leader who crossed after the player and is less far round
+ * the lap. Both are asked for: a car that has just been passed, or that has
+ * passed a leader whose position has not updated yet, is on the same lap.
+ * Without both crossings, as after a gap, the distances decide. With the
+ * leader's slot empty, the drop itself does.
+ *
+ * When another car, or the player, becomes the leader, the lap stays owed
+ * until the player crosses or the count goes back up: the old leader may
+ * have taken the count with it.
+ */
+function nextOwedLap(
+  previous: OwedLap | null,
+  previousLaps: number | null,
+  frame: TrackerFrame,
+  options: ResolvedOptions,
+  cars: readonly (CarClock | null)[],
+  playerStartedLap: boolean,
+  playerLapStartS: number | null,
+): OwedLap | null {
+  const sessionLaps = sessionLapsOf(frame);
+  if (sessionLaps === null || options.playerCarIdx === null) {
+    return null;
+  }
+  const held =
+    previous === null || playerStartedLap || sessionLaps > previous.sessionLaps
+      ? null
+      : previous;
+  const leaderCarIdx = frame.CarIdxPosition?.indexOf(1) ?? -1;
+  if (leaderCarIdx < 0 || leaderCarIdx === options.playerCarIdx) {
+    return held;
+  }
+  const leaderDist = frame.CarIdxLapDistPct?.[leaderCarIdx];
+  if (leaderDist === undefined || !validLapDist(leaderDist)) {
+    return previousLaps !== null && sessionLaps < previousLaps
+      ? { leaderCarIdx, sessionLaps }
+      : held;
+  }
+  const leaderCrossS = cars[leaderCarIdx]?.lastCrossS ?? null;
+  const leaderCrossedLast =
+    leaderCrossS === null ||
+    playerLapStartS === null ||
+    leaderCrossS > playerLapStartS;
+  if (
+    leaderCrossedLast &&
+    lapFraction(frame.LapDistPct) > lapFraction(leaderDist)
+  ) {
+    return { leaderCarIdx, sessionLaps };
+  }
+  return held?.leaderCarIdx === leaderCarIdx ? null : held;
 }
 
 function stintSample(laps: readonly StintLap[]): FuelPerLapSample | null {
@@ -1693,6 +1781,20 @@ export function stepTracker(
     };
   }
 
+  // 6. The lap the session's count may no longer have.
+  const newSession = breakReason === "session_change";
+  const nextCars = updateCars(cars, frame, options, last?.timeS ?? null);
+  const owedLap = nextOwedLap(
+    newSession ? null : state.owedLap,
+    newSession ? null : state.sessionLaps,
+    frame,
+    options,
+    nextCars,
+    crossed ||
+      (breakReason !== null && last !== null && frame.Lap !== last.lap),
+    lap.startTimeS,
+  );
+
   return {
     state: {
       options,
@@ -1711,11 +1813,13 @@ export function stepTracker(
       fuelLiters: fuel,
       fuelMin,
       refuel,
-      cars: updateCars(cars, frame, options, last?.timeS ?? null),
+      cars: nextCars,
       sawNonRacing,
       sawNonRacingSessionNum,
       checkered,
       lastCheckered,
+      sessionLaps: sessionLapsOf(frame),
+      owedLap,
       tireWear,
       driverSwapPending,
       tireWearOnTrack,
@@ -1890,13 +1994,14 @@ export type LapsLeftUnknownReason =
  *   including the current one: 1, or 0 once they crossed under the flag.
  * - `timed`: the same, worked out here from the leader's clock and the
  *   player's lap time.
- * - `laps`: `SessionLapsRemainEx` passed through unchanged. It is iRacing's
- *   count for the session, which follows the leader, not the player, and it
- *   is not confirmed on a capture whether it counts the lap in progress
- *   (EVA-63). `planFuel` reads it as counting the lap in progress (lap 10 of
- *   40 is 31). If it does not, the plan is short by one lap; a lapped player
- *   gets a plan one lap long per lap down. Not changed here: either guess
- *   is a guess until the capture settles it.
+ * - `laps`: `SessionLapsRemainEx`, plus one while the leader has started a
+ *   lap the player has not (`nextOwedLap`). It is iRacing's count for the
+ *   session, read as following the leader, not the player, and it is not
+ *   confirmed on a capture whether it counts the lap in progress (EVA-63).
+ *   `planFuel` reads it as counting the lap in progress (lap 10 of 40 is
+ *   31). If it does not, the plan is short by one lap. If it follows the
+ *   player instead, the added lap is one too many. Not changed here:
+ *   either guess is a guess until the capture settles it.
  *
  * All three feed `distance` the same way, so `planFuel` sees one meaning.
  */
@@ -1918,12 +2023,15 @@ export type LapsLeft =
       status: "ok";
       kind: "laps";
       /**
-       * `SessionLapsRemainEx` as iRacing sends it: the session's laps left,
-       * which follow the leader. Whether it counts the lap in progress is
-       * open (EVA-63); see `LapsLeft`.
+       * `SessionLapsRemainEx`, the session's laps left, which follow the
+       * leader, plus one while the player is still on the lap the leader
+       * finished. Whether it counts the lap in progress is open (EVA-63);
+       * see `LapsLeft`.
        */
       lapsRemaining: number;
       distance: RaceDistance;
+      /** Set only when a lap was added. */
+      assumptions?: FuelAssumption[];
     }
   | {
       status: "ok";
@@ -1965,7 +2073,8 @@ export type LapsLeft =
  * checkered plan for that RemainEx 0 frame, so the drop cannot pass 0
  * through either. A RemainEx above 0 still passes through during the
  * drop, which cannot shorten a race that still has laps left.
- * Otherwise lap-limited sessions use `SessionLapsRemainEx`. Timed sessions
+ * Otherwise lap-limited sessions use `SessionLapsRemainEx`, and one more
+ * lap from the leader's crossing until the player's. Timed sessions
  * (32767) follow the overall leader's clock: the race ends at the leader's
  * first crossing at or after zero. The leader is the car with
  * `CarIdxPosition` 1; when its data is not in the frame the result is
@@ -2029,6 +2138,15 @@ export function lapsLeft(
         lapsRemaining: 1,
         finished: false,
         distance: { kind: "laps", lapsRemaining: 1 },
+      };
+    }
+    if (state.owedLap !== null) {
+      return {
+        status: "ok",
+        kind: "laps",
+        lapsRemaining: laps + 1,
+        distance: { kind: "laps", lapsRemaining: laps + 1 },
+        assumptions: ["player_still_on_leaders_last_lap"],
       };
     }
     return {

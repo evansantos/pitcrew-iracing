@@ -10,8 +10,8 @@
  *
  * `raceSpecArb` keeps the player behind the leader, so the flag can be out
  * while the player still has to cross. Before the flag, the lap-limited
- * reference follows the leader's count, which leaves the EVA-63 RemainEx
- * question alone. Properties generate from the spec so a failure prints
+ * reference is the leader's count, or the player's own crossings to the
+ * leader's finish when that is more. Properties generate from the spec so a failure prints
  * the spec, not the full frame list. Pit and tow stay off the main walk
  * and feed the chaos no-throw property.
  */
@@ -319,9 +319,14 @@ function remainingFromTruth(args: {
     return 1;
   }
   if (args.lapLimited) {
-    // Follow the leader's count before the flag. A player who is behind
-    // can still owe more laps; that RemainEx question is EVA-63.
-    return Math.max(0, args.raceLaps - args.leaderCompleted);
+    const leaderLaps = Math.max(0, args.raceLaps - args.leaderCompleted);
+    // The leader finishes after this many seconds at their pace. A player
+    // who is behind can cross once more than the leader until then.
+    const endS = (leaderLaps - args.leaderDist) * args.leaderLapS;
+    return Math.max(
+      leaderLaps,
+      independentPlayerLapsToFlag(endS, args.playerLapS, args.playerDist),
+    );
   }
   return independentTimedLapsRemaining({
     secondsRemaining: args.timedSecondsRemaining,
