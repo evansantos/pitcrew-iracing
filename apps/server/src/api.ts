@@ -10,6 +10,7 @@ import {
   createPairingCode,
   createShareLink,
   deleteSessionForOwner,
+  endOwnedSession,
   findOrCreateUserBySubject,
   getSessionForOwner,
   listLapsForOwner,
@@ -51,13 +52,15 @@ export interface ApiDependencies {
   /** Called after a device is revoked, so its live socket can be closed. */
   onRelayDeviceRevoked?: (deviceId: string) => void;
   /**
-   * Called before a session's objects are deleted, so a relay still recording
-   * into it is stopped and nothing is written afterwards.
+   * Whether a live relay depends on this session although it records into
+   * another one. Deleting it then answers 409.
    */
-  beforeSessionDeleted?: (
-    ownerUserId: string,
-    sessionId: string,
-  ) => Promise<void>;
+  isSessionInUse?: (sessionId: string) => boolean;
+  /**
+   * Stops the relays recording into a session that is about to be deleted and
+   * drops what is not written yet, so nothing is written after its objects go.
+   */
+  stopRecording?: (ownerUserId: string, sessionId: string) => Promise<void>;
   /**
    * The session a relay session records into now. A page opened in practice
    * keeps that session's id after the race moves to its own row.
@@ -392,20 +395,29 @@ export async function registerApi(
             ownerUserId,
             request.params.id,
           );
-          if (session !== null) {
-            await deps.beforeSessionDeleted?.(ownerUserId, session.id);
+          if (session === null) {
+            throw httpError(404);
           }
-          if (
-            session?.recordingObjectKey != null &&
-            deps.objectStore !== undefined &&
-            session.recordingObjectKey.startsWith(`${ownerUserId}/`)
-          ) {
-            const keys = await deps.objectStore.list(
-              session.recordingObjectKey,
-            );
+          if (deps.isSessionInUse?.(session.id) === true) {
+            throw httpError(409);
+          }
+          const { objectStore } = deps;
+          const prefix = session.recordingObjectKey;
+          const removable =
+            objectStore !== undefined && prefix?.startsWith(`${ownerUserId}/`)
+              ? { objectStore, prefix }
+              : null;
+          // Fails here, with the relay still recording, when storage is down.
+          await removable?.objectStore.list(removable.prefix);
+          // Ended first, so a relay that reconnects while the objects go
+          // opens a new recording instead of writing to this one.
+          await endOwnedSession(deps.db, ownerUserId, session.id, new Date());
+          await deps.stopRecording?.(ownerUserId, session.id);
+          if (removable !== null) {
+            const keys = await removable.objectStore.list(removable.prefix);
             for (const key of keys) {
               if (key.startsWith(`${ownerUserId}/`)) {
-                await deps.objectStore.delete(key);
+                await removable.objectStore.delete(key);
               }
             }
           }

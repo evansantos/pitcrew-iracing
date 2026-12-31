@@ -287,8 +287,13 @@ A message the recorder could not handle (database or store error) stays
 first in a per-socket queue (`held` in `recording.ts`) and is retried with a
 growing wait. Later messages of that socket wait behind it, so frames after
 a failed `session.info` never reach the previous recording. Deleting a
-session closes its relay (4002) and discards the open chunk before its
-objects are listed.
+session ends its row, closes its relay (4002) and discards the open chunk
+before its objects go. A session a live relay connected with, but that no
+longer records there, answers 409: the relay needs that row to reconnect.
+
+A share code moves with one relay session to the next event. It stays where
+it is when another connected relay still records there, and when the same
+event starts over (a Lap-restart split of a reused recording).
 
 ## Hot spots
 

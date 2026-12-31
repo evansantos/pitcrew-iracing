@@ -211,6 +211,9 @@ export async function buildServer(
     recorder.release(connection.ownerUserId, connection.sessionId);
   });
   const hub = options.liveHub ?? new LiveHub();
+  gateway.onClosed(() => {
+    hub.relayClosed();
+  });
   // A relay may reuse its streamId from seq 0 after a restart.
   gateway.onAttached((connection) => {
     hub.relayAttached(connection.sessionId);
@@ -219,11 +222,18 @@ export async function buildServer(
   const liveTickets = options.liveTickets ?? new LiveTicketStore();
   // The relay streams under one session id while each event records into its
   // own row, so viewers and share links follow the recording.
-  recorder.onMapped = ({ ownerUserId, relaySessionId, recordingId }) => {
-    const previous = hub.follow(relaySessionId, recordingId);
-    const left =
-      previous === null ? [relaySessionId] : [relaySessionId, previous];
-    void moveShareLinks(database, ownerUserId, left, recordingId).catch(
+  recorder.onMapped = ({ ownerUserId, relaySessionId, recordingId, key }) => {
+    const previous = hub.follow(relaySessionId, recordingId, key);
+    // A code follows one relay session from practice into the race. It stays
+    // behind when another relay still records what it was made for, and when
+    // the same event starts over: that recording may have been an earlier
+    // evening's, reused, and its spectators were not invited to this one.
+    const left = [relaySessionId];
+    if (previous !== null && previous.key !== key) {
+      left.push(previous.recordingId);
+    }
+    const from = left.filter((id) => !hub.recordedByOther(id, relaySessionId));
+    void moveShareLinks(database, ownerUserId, from, recordingId).catch(
       (error: unknown) => {
         app.log.error({ err: error, recordingId }, "moving share links failed");
       },
@@ -314,9 +324,12 @@ export async function buildServer(
       gateway.disconnectDevice(deviceId);
     },
     recordingSessionFor: (sessionId) => hub.recordingFor(sessionId),
-    beforeSessionDeleted: async (ownerUserId, sessionId) => {
-      // Stop the relay and forget the unwritten frames first, or the recorder
-      // would keep writing objects that no session row points at.
+    // The relay of a race still streams under the practice session's id. That
+    // row is what lets it reconnect.
+    isSessionInUse: (sessionId) =>
+      gateway.hasSession(sessionId) &&
+      hub.recordingFor(sessionId) !== sessionId,
+    stopRecording: async (ownerUserId, sessionId) => {
       for (const relaySessionId of recorder.relaySessionsFor(
         ownerUserId,
         sessionId,
@@ -327,7 +340,6 @@ export async function buildServer(
       await recorder.discard(ownerUserId, sessionId);
     },
     onSessionDeleted: (sessionId) => {
-      strategy.release(sessionId);
       hub.endSession(sessionId);
     },
     issueLiveTicket: (grant) => liveTickets.issue(grant),

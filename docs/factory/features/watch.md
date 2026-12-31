@@ -12,8 +12,8 @@ A friend opens `/<locale>/view#CODE` on a phone and follows a driver's fuel with
 | `watch-pit-stop`       | See the plan clear after a pit stop and come back after two clean laps         | Proven                                                      |
 | `watch-wrong-code`     | Be told when a share code is wrong                                             | Proven                                                      |
 | `watch-speed-position` | See speed, gear, lap, position and the other cars                              | Proven                                                      |
-| `watch-enter-code`     | Type a share code, or paste the link, on the page                              | Not proven: component tests only                                                 |
-| `watch-full`           | Be told when too many people are watching                                      | Not proven: unit tests only                                                      |
+| `watch-enter-code`     | Type a share code, or paste the link, on the page                              | Not proven: component tests only                            |
+| `watch-full`           | Be told when too many people are watching                                      | Not proven: unit tests only                                 |
 | `watch-revoked`        | Be told when the owner stops sharing                                           | Not proven: revoking needs a signed-in owner, so Clerk keys |
 
 ## Gotchas

@@ -469,6 +469,39 @@ describe("LiveHub", () => {
       });
     });
 
+    it("takes the name out of the cached snapshot too", () => {
+      const live = hub();
+      const base = message("domainSnapshot", "session-a", 0, "snapshots");
+      const car = (carIdx: number, displayName: string) => ({
+        carIdx,
+        carNumber: String(carIdx),
+        position: carIdx,
+        lapDistPct: 0.5,
+        consent: true,
+        displayName,
+      });
+      live.publish({
+        ...base,
+        payload: {
+          ...base.payload,
+          opponents: [car(4, "Alice Consented"), car(5, "Bob Consented")],
+        },
+      } as unknown as LiveMessage);
+      live.publish(infoWith(1, { 4: null, 5: "Bob Consented" }));
+
+      const { sent } = viewer(live, "session-a");
+      expect(JSON.stringify(sent)).not.toContain("Alice");
+      expect(sent[1]).toMatchObject({
+        type: "domain.snapshot",
+        payload: {
+          opponents: [
+            { carIdx: 4, consent: false, displayName: null },
+            { carIdx: 5, consent: true, displayName: "Bob Consented" },
+          ],
+        },
+      });
+    });
+
     it("takes it out when the driver leaves or another takes the car", () => {
       const lists: Array<Record<number, string>> = [
         {},

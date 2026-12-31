@@ -15,6 +15,7 @@ import {
 import { startTestDatabase } from "./db/test-database.js";
 import { INGEST_CLOSE } from "./ingest.js";
 import { MemoryObjectStore } from "./object-store.js";
+import { readRecordingLines } from "./recording.js";
 
 const APP_ORIGIN = "https://app.pitcrew.test";
 
@@ -77,7 +78,7 @@ describe("live view, share links and deletion follow the recording", () => {
 
   let subjects = 0;
 
-  async function rig() {
+  async function rig(store = new MemoryObjectStore()) {
     subjects += 1;
     const subject = `user_follow_${subjects}`;
     const user = await createUser(database, subject);
@@ -86,7 +87,6 @@ describe("live view, share links and deletion follow the recording", () => {
     if (paired === null) {
       throw new Error("pairing failed");
     }
-    const store = new MemoryObjectStore();
     const app = await buildServer(
       loadConfig({
         NODE_ENV: "test",
@@ -125,10 +125,20 @@ describe("live view, share links and deletion follow the recording", () => {
       return session.id;
     }
 
-    async function relay(sessionId: string) {
+    /** Another sim PC of the same owner. */
+    async function pairAnother(): Promise<string> {
+      const next = await createPairingCode(database, user.id);
+      const other = await redeemPairingCode(database, {
+        code: next.code,
+        label: "Second rig",
+      });
+      return other?.token ?? "";
+    }
+
+    async function relay(sessionId: string, token = paired?.token) {
       const socket = await app.injectWS(
         `/relay/ingest?sessionId=${sessionId}`,
-        upgrade({ authorization: `Bearer ${paired?.token}` }),
+        upgrade({ authorization: `Bearer ${token}` }),
       );
       sockets.push(socket);
       const closed = new Promise<number>((resolve) => {
@@ -217,7 +227,16 @@ describe("live view, share links and deletion follow the recording", () => {
       });
     }
 
-    return { app, api, store, relaySession, relay, watch, openSession };
+    return {
+      app,
+      api,
+      store,
+      relaySession,
+      relay,
+      pairAnother,
+      watch,
+      openSession,
+    };
   }
 
   async function waitFor<T>(check: () => Promise<T | null>): Promise<T> {
@@ -229,6 +248,17 @@ describe("live view, share links and deletion follow the recording", () => {
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
     throw new Error("timed out");
+  }
+
+  async function framesIn(
+    store: MemoryObjectStore,
+    sessionId: string,
+  ): Promise<number> {
+    const lines = await readRecordingLines(
+      store,
+      `${[...store.objects.keys()].find((key) => key.includes(sessionId))?.split(sessionId)[0]}${sessionId}/`,
+    );
+    return lines.filter((line) => line.includes('"relay.raw_frame"')).length;
   }
 
   const plans = (received: Received[]) =>
@@ -340,6 +370,229 @@ describe("live view, share links and deletion follow the recording", () => {
     expect(
       new Set(viewer.received.map((message) => message.sessionId)),
     ).toEqual(new Set([race]));
+  });
+
+  it("keeps the race when the finished practice is deleted under it", async () => {
+    const test = await rig();
+    const practice = await test.relaySession();
+    const relay = await test.relay(practice);
+    relay.info(0, "practice");
+    relay.frame(0, 1, 10);
+    await test.openSession("practice");
+    relay.info(2, "race");
+    const race = await test.openSession("race");
+
+    // The relay still streams under this id and needs the row to reconnect.
+    expect(
+      (await test.api("DELETE", `/api/sessions/${practice}`)).statusCode,
+    ).toBe(409);
+    const viewer = await test.watch(`/api/sessions/${race}/live-ticket`);
+    for (let index = 0; index < 10; index += 1) {
+      relay.frame(2, 1, 5 + index / 20);
+    }
+    await waitFor(async () =>
+      plans(viewer.received).length > 0 ? true : null,
+    );
+    relay.socket.close();
+    await relay.closed;
+    const deleted = await waitFor(async () => {
+      const answer = await test.api("DELETE", `/api/sessions/${practice}`);
+      return answer.statusCode === 204 ? answer : null;
+    });
+    expect(deleted.statusCode).toBe(204);
+    await test.app.close();
+    expect(await framesIn(test.store, race)).toBe(10);
+  });
+
+  it("gives viewers back to the first relay when a second one leaves", async () => {
+    const test = await rig();
+    const first = await test.relaySession("race");
+    const one = await test.relay(first);
+    one.info(2, "race");
+    one.frame(2, 1, 5);
+    await test.openSession("race");
+    const early = await test.watch(`/api/sessions/${first}/live-ticket`);
+
+    // A second sim PC in the same race records into the same row.
+    const two = await test.relay(
+      await test.relaySession("practice"),
+      await test.pairAnother(),
+    );
+    two.info(2, "race");
+    two.frame(2, 1, 6);
+    await test.openSession("race");
+    two.socket.close();
+    await two.closed;
+
+    const late = await test.watch(`/api/sessions/${first}/live-ticket`);
+    const seen = [early, late].map((viewer) => plans(viewer.received).length);
+    for (let index = 0; index < 5; index += 1) {
+      one.frame(2, 1, 7 + index);
+      await new Promise((resolve) => setTimeout(resolve, 80));
+    }
+    expect(plans(early.received).length).toBeGreaterThan(seen[0] ?? 0);
+    expect(plans(late.received).length).toBeGreaterThan(seen[1] ?? 0);
+  });
+
+  it("returns to a relay's own session after a restarted one used its recording", async () => {
+    const test = await rig();
+    const first = await test.relaySession("race");
+    const before = await test.relay(first);
+    before.info(2, "race");
+    before.frame(2, 5, 500);
+    await test.openSession("race");
+    before.socket.close();
+    await before.closed;
+    const between = await test.relay(await test.relaySession("practice"));
+    between.info(2, "race");
+    between.frame(2, 5, 510);
+    await test.openSession("race");
+    between.socket.close();
+    await between.closed;
+
+    const after = await test.relay(first);
+    after.info(2, "race");
+    const viewer = await test.watch(`/api/sessions/${first}/live-ticket`);
+    const seen = plans(viewer.received).length;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    after.frame(2, 5, 520);
+    after.frame(2, 5, 521);
+    await waitFor(async () =>
+      plans(viewer.received).length > seen + 1 ? true : null,
+    );
+  });
+
+  it("leaves a code with the race when another relay moves on", async () => {
+    const test = await rig();
+    const first = await test.relaySession("race");
+    const racing = await test.relay(first);
+    racing.info(2, "race");
+    racing.frame(2, 1, 5);
+    await test.openSession("race");
+    const { code } = (
+      await test.api("POST", `/api/sessions/${first}/share-links`)
+    ).json();
+    const other = await test.relay(
+      await test.relaySession("practice"),
+      await test.pairAnother(),
+    );
+    other.info(2, "race");
+    other.frame(2, 1, 6);
+    await test.openSession("race");
+    other.info(3, "practice");
+    other.frame(3, 1, 7);
+    await waitFor(async () => {
+      const list = (await test.api("GET", "/api/sessions")).json().sessions as {
+        endedAt: string | null;
+      }[];
+      return list.filter((session) => session.endedAt === null).length === 2
+        ? true
+        : null;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    const spectator = await test.watch("/share/live-ticket", { code });
+    racing.frame(2, 1, 8);
+    await waitFor(async () =>
+      plans(spectator.received).length > 0 ? true : null,
+    );
+    expect(spectator.received[0]?.payload.session?.type).toBe("race");
+  });
+
+  it("does not open a later evening to an earlier evening's code", async () => {
+    const test = await rig();
+    const first = await test.relaySession("race");
+    const evening = await test.relay(first);
+    evening.info(2, "race");
+    for (const lap of [1, 5, 9]) {
+      evening.frame(2, lap, lap * 90);
+    }
+    await test.openSession("race");
+    const { code } = (
+      await test.api("POST", `/api/sessions/${first}/share-links`)
+    ).json();
+    evening.socket.close();
+    await evening.closed;
+
+    // The same kind of session next day reuses the open row until its laps
+    // start over, and then gets a row of its own.
+    const next = await test.relay(await test.relaySession("race"));
+    next.info(2, "race");
+    next.frame(2, 1, 5);
+    await waitFor(async () => {
+      const session = await test.api("GET", `/api/sessions/${first}`);
+      return session.json().endedAt === null ? null : true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect((await test.watch("/share/live-ticket", { code })).status).toBe(404);
+  });
+
+  it("writes nothing to a session being deleted when its relay comes back", async () => {
+    class SlowDeletes extends MemoryObjectStore {
+      override async delete(key: string): Promise<void> {
+        await new Promise((resolve) => setTimeout(resolve, 800));
+        await super.delete(key);
+      }
+    }
+    const test = await rig(new SlowDeletes());
+    const session = await test.relaySession("race");
+    const relay = await test.relay(session);
+    relay.info(2, "race");
+    // Past one 64 KiB chunk, so there are objects to delete.
+    for (let index = 0; index < 60; index += 1) {
+      relay.frame(2, 1, 5 + index / 20);
+      await new Promise((resolve) => setTimeout(resolve, 26));
+    }
+    const deleting = test.api("DELETE", `/api/sessions/${session}`);
+    await relay.closed;
+    const back = await test.relay(session);
+    back.info(2, "race");
+    for (let index = 0; index < 45; index += 1) {
+      back.frame(2, 1, 9 + index / 20);
+      await new Promise((resolve) => setTimeout(resolve, 26));
+    }
+    expect((await deleting).statusCode).toBe(204);
+    const kept = await test.openSession("race");
+    expect(kept).not.toBe(session);
+    back.socket.close();
+    await back.closed;
+    await test.app.close();
+    expect(
+      [...test.store.objects.keys()].filter((key) => key.includes(session)),
+    ).toEqual([]);
+    expect(await framesIn(test.store, kept)).toBe(45);
+  }, 20_000);
+
+  it("keeps recording when a delete fails on storage", async () => {
+    class DownForLists extends MemoryObjectStore {
+      down = false;
+      override async list(prefix: string): Promise<string[]> {
+        if (this.down) {
+          throw new Error("storage down");
+        }
+        return super.list(prefix);
+      }
+    }
+    const store = new DownForLists();
+    const test = await rig(store);
+    const session = await test.relaySession("race");
+    const relay = await test.relay(session);
+    relay.info(2, "race");
+    relay.frame(2, 1, 5);
+    await waitFor(async () => {
+      const row = await test.api("GET", `/api/sessions/${session}`);
+      return row.json().hasRecording ? true : null;
+    });
+    store.down = true;
+    expect(
+      (await test.api("DELETE", `/api/sessions/${session}`)).statusCode,
+    ).toBe(500);
+    store.down = false;
+    relay.frame(2, 1, 6);
+    relay.socket.close();
+    await relay.closed;
+    await test.app.close();
+    expect(await framesIn(store, session)).toBe(2);
   });
 
   it("stops the relay and leaves no objects when a live session is deleted", async () => {

@@ -161,7 +161,8 @@ const PRUNE_EVERY_MS = 60_000;
  * stream and seq were already published is dropped, so nothing is sent twice.
  *
  * Every message keeps its source `sentAt`, carries the id of the session the
- * viewer opened, and is re-stamped onto the viewer's own `live` stream with its own `seq`.
+ * viewer opened, and is re-stamped onto the viewer's own `live` stream with
+ * its own `seq`.
  *
  * State is in memory, so it covers one server process. Fan-out across
  * instances waits on EVA-7's hosting choice.
@@ -172,8 +173,11 @@ export class LiveHub {
   private readonly now: () => number;
   private readonly sessions = new Map<string, SessionState>();
   private readonly links = new Map<string, LinkState>();
-  /** Recording session id to the relay session id that streams into it. */
-  private readonly feeds = new Map<string, string>();
+  /** What each relay session records into, the newest mapping last. */
+  private readonly recordings = new Map<
+    string,
+    { recordingId: string; key: string }
+  >();
   /**
    * Whether a relay is streaming this session now. Its session is kept while
    * it is, because the relay sends session info only when it changes.
@@ -218,44 +222,40 @@ export class LiveHub {
 
   /**
    * Says that the relay streaming as `relaySessionId` now records into
-   * `recordingId`. Viewers of either id then watch that relay, including any
-   * who opened the recording before the relay reached it. Returns the
-   * recording the relay fed before, or null.
+   * `recordingId`, for the event `key`. Viewers who opened that recording
+   * then watch that relay, including any who were there before it. Returns
+   * what the relay recorded before, or null when that is not known.
    */
-  follow(relaySessionId: string, recordingId: string): string | null {
-    let previous: string | null = null;
-    for (const [fed, relay] of this.feeds) {
-      if (relay === relaySessionId) {
-        previous = fed;
-        this.feeds.delete(fed);
-      }
-    }
-    if (recordingId === relaySessionId) {
-      return previous;
-    }
-    // A relay session that recorded elsewhere must not redirect its own room.
-    this.feeds.delete(relaySessionId);
-    this.feeds.set(recordingId, relaySessionId);
-    const now = this.now();
-    const target = this.stateFor(relaySessionId, now);
-    const waiting = this.sessions.get(recordingId);
-    if (waiting === undefined) {
-      return previous;
-    }
-    for (const timer of waiting.timers.values()) {
-      clearTimeout(timer);
-    }
-    this.sessions.delete(recordingId);
-    for (const viewer of waiting.viewers) {
-      viewer.sessionId = relaySessionId;
-      viewer.delivered.clear();
-      target.viewers.add(viewer);
-      this.replayLatest(target, viewer);
-    }
-    if (waiting.viewers.size > 0) {
-      this.notifyOwners(relaySessionId, target);
-    }
+  follow(
+    relaySessionId: string,
+    recordingId: string,
+    key: string,
+  ): { recordingId: string; key: string } | null {
+    const previous = this.recordings.get(relaySessionId) ?? null;
+    // Deleted first, so the newest mapping is always the last entry.
+    this.recordings.delete(relaySessionId);
+    this.recordings.set(relaySessionId, { recordingId, key });
+    this.stateFor(relaySessionId, this.now());
+    this.reroute();
     return previous;
+  }
+
+  /**
+   * A relay connection closed. Viewers of its recording go to another relay
+   * that still streams into it. Otherwise they stay and keep its last values.
+   */
+  relayClosed(): void {
+    this.reroute();
+  }
+
+  /** Whether a connected relay other than this one records into a session. */
+  recordedByOther(recordingId: string, relaySessionId: string): boolean {
+    return [...this.recordings].some(
+      ([relay, fed]) =>
+        relay !== relaySessionId &&
+        fed.recordingId === recordingId &&
+        this.isRelayConnected(relay),
+    );
   }
 
   /**
@@ -264,21 +264,62 @@ export class LiveHub {
    */
   relayAttached(relaySessionId: string): void {
     this.sessions.get(relaySessionId)?.sourceSeq.clear();
+    this.reroute();
   }
 
   /** The session a relay session records into now. Itself when it has not moved. */
   recordingFor(relaySessionId: string): string {
-    for (const [recordingId, relay] of this.feeds) {
-      if (relay === relaySessionId) {
-        return recordingId;
-      }
-    }
-    return relaySessionId;
+    return this.recordings.get(relaySessionId)?.recordingId ?? relaySessionId;
   }
 
-  /** The room for a session: the relay session that feeds it, or itself. */
+  /**
+   * The relay session a viewer of `sessionId` watches: a connected relay that
+   * records into it, its own one first. Then the session's own relay, for a
+   * page opened in practice whose relay moved on to the race. Then the last
+   * relay that recorded it, for its latest values.
+   */
   private roomFor(sessionId: string): string {
-    return this.feeds.get(sessionId) ?? sessionId;
+    let last: string | null = null;
+    let connected: string | null = null;
+    for (const [relay, fed] of this.recordings) {
+      if (fed.recordingId !== sessionId) {
+        continue;
+      }
+      last = relay;
+      if (connected !== sessionId && this.isRelayConnected(relay)) {
+        connected = relay;
+      }
+    }
+    if (connected !== null) {
+      return connected;
+    }
+    return this.isRelayConnected(sessionId) ? sessionId : (last ?? sessionId);
+  }
+
+  /** Moves viewers whose session is now streamed by another relay. */
+  private reroute(): void {
+    const changed = new Set<string>();
+    for (const [room, state] of [...this.sessions]) {
+      for (const viewer of [...state.viewers]) {
+        const next = this.roomFor(viewer.viewedSessionId);
+        if (next === room) {
+          continue;
+        }
+        state.viewers.delete(viewer);
+        const target = this.stateFor(next, this.now());
+        viewer.sessionId = next;
+        viewer.delivered.clear();
+        target.viewers.add(viewer);
+        this.replayLatest(target, viewer);
+        changed.add(room).add(next);
+      }
+    }
+    for (const room of changed) {
+      const state = this.sessions.get(room);
+      if (state !== undefined) {
+        this.notifyOwners(room, state);
+      }
+    }
   }
 
   private replayLatest(state: SessionState, viewer: Viewer): void {
@@ -408,22 +449,32 @@ export class LiveHub {
     this.closeLink(shareLinkId, LIVE_CLOSE.shareRevoked, "share_revoked");
   }
 
-  /** Closes a session's viewers and forgets it, for example once it is deleted. */
+  /** Closes a deleted session's viewers and forgets it. */
   endSession(sessionId: string): void {
-    const room = this.roomFor(sessionId);
-    this.feeds.delete(sessionId);
-    const state = this.sessions.get(room);
-    if (state === undefined) {
+    for (const state of [...this.sessions.values()]) {
+      for (const viewer of [...state.viewers]) {
+        if (viewer.viewedSessionId === sessionId) {
+          this.drop(viewer);
+          viewer.socket.close(LIVE_CLOSE.sessionEnded, "session_ended");
+        }
+      }
+    }
+    for (const [relay, fed] of this.recordings) {
+      if (fed.recordingId === sessionId) {
+        this.recordings.delete(relay);
+      }
+    }
+    const state = this.sessions.get(sessionId);
+    // Its relay may already stream on into a new recording.
+    if (state === undefined || this.isRelayConnected(sessionId)) {
       return;
     }
-    for (const timer of state.timers.values()) {
-      clearTimeout(timer);
+    if (state.viewers.size === 0) {
+      for (const timer of state.timers.values()) {
+        clearTimeout(timer);
+      }
+      this.sessions.delete(sessionId);
     }
-    for (const viewer of [...state.viewers]) {
-      this.drop(viewer);
-      viewer.socket.close(LIVE_CLOSE.sessionEnded, "session_ended");
-    }
-    this.sessions.delete(room);
   }
 
   /** Closes every viewer and drops all state, for shutdown. */
@@ -440,7 +491,7 @@ export class LiveHub {
       clearTimeout(link.expiry);
     }
     this.links.clear();
-    this.feeds.clear();
+    this.recordings.clear();
     this.sessions.clear();
   }
 
@@ -668,9 +719,9 @@ export class LiveHub {
         this.sessions.delete(sessionId);
       }
     }
-    for (const [recordingId, relaySessionId] of this.feeds) {
+    for (const relaySessionId of [...this.recordings.keys()]) {
       if (!this.sessions.has(relaySessionId)) {
-        this.feeds.delete(recordingId);
+        this.recordings.delete(relaySessionId);
       }
     }
   }
@@ -684,35 +735,48 @@ function redactWithdrawnNames(
   state: SessionState,
   info: SessionInfoMessage,
 ): void {
-  const strategy = state.latest.get("strategy.recommendation");
-  if (
-    strategy?.type !== "strategy.recommendation" ||
-    strategy.payload.rivals?.status !== "ok"
-  ) {
-    return;
-  }
   const allowed = new Map<number, string>();
   for (const driver of info.payload.drivers) {
     if (driver.consent) {
       allowed.set(driver.carIdx, driver.displayName);
     }
   }
-  const { rivals } = strategy.payload;
-  let withdrawn = false;
-  const cars = rivals.rivals.map((rival) => {
-    if (!rival.consent || allowed.get(rival.carIdx) === rival.displayName) {
-      return rival;
+  /** The same car, without its name when that is no longer allowed. */
+  const redact = <Car extends NamedCar>(car: Car) =>
+    !car.consent || allowed.get(car.carIdx) === car.displayName
+      ? car
+      : { ...car, consent: false as const, displayName: null };
+
+  const strategy = state.latest.get("strategy.recommendation");
+  if (
+    strategy?.type === "strategy.recommendation" &&
+    strategy.payload.rivals?.status === "ok"
+  ) {
+    const { rivals } = strategy.payload;
+    const cars = rivals.rivals.map(redact);
+    if (cars.some((car, index) => car !== rivals.rivals[index])) {
+      state.latest.set("strategy.recommendation", {
+        ...strategy,
+        payload: { ...strategy.payload, rivals: { ...rivals, rivals: cars } },
+      });
     }
-    withdrawn = true;
-    return { ...rival, consent: false as const, displayName: null };
-  });
-  if (withdrawn) {
-    state.latest.set("strategy.recommendation", {
-      ...strategy,
-      payload: { ...strategy.payload, rivals: { ...rivals, rivals: cars } },
-    });
+  }
+  const snapshot = state.latest.get("domain.snapshot");
+  if (snapshot?.type === "domain.snapshot") {
+    const cars = snapshot.payload.opponents.map(redact);
+    if (cars.some((car, index) => car !== snapshot.payload.opponents[index])) {
+      state.latest.set("domain.snapshot", {
+        ...snapshot,
+        payload: { ...snapshot.payload, opponents: cars },
+      });
+    }
   }
 }
+
+type NamedCar = { carIdx: number } & (
+  | { consent: true; displayName: string }
+  | { consent: false; displayName: null }
+);
 
 function isLatestType(type: string): type is LatestType {
   return (LATEST_TYPES as readonly string[]).includes(type);

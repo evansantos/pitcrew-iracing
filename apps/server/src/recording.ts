@@ -572,6 +572,8 @@ export interface RecordingMapping {
   /** The session id the relay connected with. Live messages carry it. */
   relaySessionId: string;
   recordingId: string;
+  /** The event's identity, from `iracingSessionKey`. */
+  key: string;
 }
 
 export class SessionRecorder {
@@ -1871,13 +1873,17 @@ export class SessionRecorder {
   /** The relay sessions writing to one of the owner's recordings now. */
   relaySessionsFor(ownerUserId: string, recordingId: string): string[] {
     const prefix = socketKeyOf(ownerUserId, "");
-    const found = new Set([recordingId]);
-    for (const [socket, mapped] of this.socketRecording) {
-      if (mapped === recordingId && socket.startsWith(prefix)) {
-        found.add(socket.slice(prefix.length));
-      }
+    const found = [...this.socketRecording]
+      .filter(
+        ([socket, mapped]) =>
+          mapped === recordingId && socket.startsWith(prefix),
+      )
+      .map(([socket]) => socket.slice(prefix.length));
+    // Not mapped yet: its frames still wait for a session.info.
+    if (!this.socketRecording.has(socketKeyOf(ownerUserId, recordingId))) {
+      found.push(recordingId);
     }
-    return [...found];
+    return [...new Set(found)];
   }
 
   /**
@@ -2406,7 +2412,7 @@ export class SessionRecorder {
     const changed = this.socketRecording.get(socket) !== recordingId;
     this.socketRecording.set(socket, recordingId);
     const info = this.lastSessionInfo.get(socket);
-    if (!changed || info === undefined) {
+    if (!changed || info?.message.type !== "session.info") {
       return;
     }
     try {
@@ -2414,6 +2420,7 @@ export class SessionRecorder {
         ownerUserId: info.ownerUserId,
         relaySessionId: info.sessionId,
         recordingId,
+        key: iracingSessionKey(info.message.payload),
       });
     } catch (error) {
       this.log.error(
