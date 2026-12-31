@@ -76,8 +76,9 @@ There is no sim reader in this tree. A paired relay (outside the repo) opens
    `apps/server/src/live.ts`. `SnapshotEngine`
    (`apps/server/src/snapshot.ts`) turns each new raw frame plus the latest
    `session.info` into `domain.snapshot`, using `domainSnapshot` in
-   `packages/core/src/snapshot.ts`. Nothing is sent before `session.info`,
-   and a car that `session.info` does not name is left out, because the
+   `packages/core/src/snapshot.ts`. Nothing is sent before the
+   `session.info` whose `session.num` is the frame's `SessionNum`, so no name
+   carries over to the next session. A car that it does not name is left out, because the
    wire cannot identify the pace car. The mapping is not yet checked
    against a real recording (EVA-9, EVA-16). Its optional `session` block
    carries the sim's own time and laps left; web shows those and derives no
@@ -126,8 +127,9 @@ Never plan fewer laps than the driver still needs.
 - `planFuel` in `packages/core/src/fuel-strategy.ts` plans from that lap
   count. Missing inputs return `insufficient_data`, never a guessed plan.
   It plans on the higher of the stint median and the median of the last
-  three green laps. `canFinish` means the flag is reached with the reserve,
-  give or take a fifth of it (`RESERVE_TOLERANCE`). On the last lap no
+  three green laps. `canFinish` means that the plan has no stop: the
+  reserve is met, give or take a fifth of it (`RESERVE_TOLERANCE`), and
+  `reserveShortLiters` says how much is missing. On the last lap no
   reserve is asked for when the fuel on board reaches the flag.
 - Cover the extra-lap paths with tests that fail if those paths are
   removed.

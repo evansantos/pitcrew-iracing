@@ -151,9 +151,10 @@ export interface RivalContext {
   paceCarIdx?: number | undefined;
   /**
    * False in practice, qualifying and warmup, where cars rank by best lap.
-   * Taken as a race when left out.
+   * Null when the session's type is unknown: cars rank as in a race, but no
+   * pit call is made. Taken as a race when left out.
    */
-  isRace?: boolean | undefined;
+  isRace?: boolean | null | undefined;
 }
 
 interface Markers {
@@ -1767,7 +1768,9 @@ export type ManeuverReason =
   | "not_racing"
   | "caution"
   | "in_pits"
-  | "too_few_laps_left";
+  | "too_few_laps_left"
+  | "session_type_unknown"
+  | "distance_unknown";
 
 export type ManeuverAssumption =
   | "equal_pit_loss"
@@ -1842,7 +1845,8 @@ export interface RivalReportOptions {
   maxLaps?: number;
   /**
    * Laps the player still has to complete, counting the one in progress.
-   * Null or left out when unknown.
+   * Null when that can't be told, and then no call is made. Left out, it is
+   * not looked at.
    */
   lapsRemaining?: number | null;
   /** Fixes the pit loss instead of estimating it from observed stops. */
@@ -2086,7 +2090,11 @@ export function rivalReport(
           ? "in_pits"
           : maxLaps < 1 || (state.flags & WHITE_FLAG) !== 0
             ? "too_few_laps_left"
-            : null;
+            : context.isRace === null
+              ? "session_type_unknown"
+              : options.lapsRemaining === null
+                ? "distance_unknown"
+                : null;
 
   const evaluate = (kind: "undercut" | "overcut"): ManeuverResult => {
     if (player === null || playerCar === null) {

@@ -182,7 +182,9 @@
       "not_racing": "Pit calls work only while a race is running.",
       "caution": "No pit call under caution.",
       "in_pits": "You or the car ahead is on pit road.",
-      "too_few_laps_left": "Too few laps left to make it work."
+      "too_few_laps_left": "Too few laps left to make it work.",
+      "session_type_unknown": "No pit call: it isn't known whether this is a race.",
+      "distance_unknown": "No pit call: it isn't known how much of the race is left."
     },
     "lastUpdate": {
       "second": "Last update {count, plural, one {# second} other {# seconds}} ago.",
