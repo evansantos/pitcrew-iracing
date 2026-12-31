@@ -156,6 +156,36 @@ describe("planFuel, lap-limited race", () => {
     expect(last(0, 0)).toMatchObject({ stops: [], fuelToAddLiters: 0 });
   });
 
+  it("says on the last lap when more than a fifth of the reserve is missing", () => {
+    const warns = (
+      fuelLiters: number,
+      lapsRemaining = 1,
+      reserveLiters = 1.5,
+    ) => {
+      const { stops, lastLapShortOfReserve } = plan(
+        planFuel(
+          lapRace({
+            fuelLiters,
+            reserveLiters,
+            distance: { kind: "laps", lapsRemaining },
+          }),
+        ),
+      );
+      return [stops.length, lastLapShortOfReserve];
+    };
+    // 3 L to the flag and 1.5 L of reserve. 0.3 L of it may be missing.
+    expect(warns(4.5)).toEqual([0, false]);
+    expect(warns(4.2)).toEqual([0, false]);
+    expect(warns(4.19)).toEqual([0, true]);
+    expect(warns(3)).toEqual([0, true]);
+    // Short of the flag itself, or with laps to go, a stop is planned instead.
+    expect(warns(2.9)).toEqual([1, false]);
+    expect(warns(7, 2)).toEqual([1, false]);
+    // Nothing to save for without a reserve, or once the flag is taken.
+    expect(warns(3, 1, 0)).toEqual([0, false]);
+    expect(warns(0, 0)).toEqual([0, false]);
+  });
+
   it("judges the last lap by the fuel use it plans on, not always the median", () => {
     // 0.2 lap to go with 0.7 L on board.
     const last = (liters: number, basis: "stint" | "recent") =>
@@ -226,9 +256,10 @@ describe("planFuel, lap-limited race", () => {
         facts({ fuelLiters, distance: threeLaps }),
       );
     }
-    // On the last lap no reserve is asked for, so none is missing.
+    // On the last lap the plan keeps no reserve, and still says what of the
+    // 1.5 L is missing.
     const lastLap = { kind: "laps", lapsRemaining: 1 } as const;
-    expect([true, true, 0, 0]).toEqual(
+    expect([true, true, 0, 1.4]).toEqual(
       facts({ fuelLiters: 3.1, distance: lastLap }),
     );
     // A tank of 4 L takes 1 L of reserve at most: 0.2 L may be missing.
