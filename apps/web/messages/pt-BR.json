@@ -118,8 +118,15 @@
     "status": {
       "connecting": "Conectando à sua sessão…",
       "reconnecting": "Conexão perdida. Reconectando…",
-      "waiting": "Conectado. Aguardando dados do relay…"
+      "waiting": "Conectado. Aguardando dados do relay…",
+      "full": "Há gente demais assistindo agora. Esta página entra quando houver vaga…"
     },
+    "lastUpdate": {
+      "second": "Última atualização há {count, plural, one {# segundo} other {# segundos}}.",
+      "minute": "Última atualização há {count, plural, one {# minuto} other {# minutos}}.",
+      "hour": "Última atualização há {count, plural, one {# hora} other {# horas}}."
+    },
+    "notLive": "Esta página não está ao vivo agora. Ela mostra os últimos dados recebidos.",
     "ended": {
       "session_ended": "Esta sessão terminou.",
       "share_revoked": "O dono parou de compartilhar esta sessão.",
@@ -128,7 +135,8 @@
       "unauthorized": "Você não tem acesso a esta sessão.",
       "upgrade_required": "Esta página está desatualizada. Recarregue para continuar acompanhando.",
       "unavailable": "O endereço do servidor PitCrew não está definido, então os dados ao vivo não carregam."
-    }
+    },
+    "fuelOnly": "Este fluxo só envia combustível e adversários por enquanto. Velocidade, marcha, voltas, posições, danos e o mapa ficam em branco até esses dados chegarem."
   },
   "opponents": {
     "title": "Adversários",
@@ -152,6 +160,8 @@
     "inPit": "Box",
     "none": "—",
     "noLap": "--:--.---",
+    "pitCalls": "Chamadas de box",
+    "experimental": "Experimental",
     "undercut": "Undercut",
     "overcut": "Overcut",
     "viable": "Viável",
@@ -159,27 +169,34 @@
     "gain": "Ganho {gain}",
     "undercutPenalty": "Undercut: você para nesta volta. A penalidade da volta de saída é descontada do seu ganho.",
     "overcutPenalty": "Overcut: você permanece na pista. A penalidade da volta de saída é somada à volta de saída do carro à frente.",
+    "undercutNoPenalty": "Undercut: você para nesta volta. Nenhuma perda na volta de saída está incluída, então seu ganho real será menor.",
+    "overcutNoPenalty": "Overcut: você permanece na pista. Nenhuma perda na volta de saída está incluída para o carro à frente.",
     "maneuverReason": {
       "player_not_classified": "Você ainda não está classificado.",
       "no_car_ahead": "Não há carro à frente na classe.",
       "no_gap": "Ainda não há gap para o carro à frente.",
-      "no_degradation_model": "Ainda não há voltas suficientes para modelar o desgaste.",
-      "no_pace": "É preciso o ritmo recente dos dois carros.",
-      "stint_unknown": "O início do stint atual não foi visto."
+      "no_degradation_model": "Ainda não há voltas constantes suficientes para uma chamada confiável.",
+      "no_pace": "São necessárias mais voltas constantes dos dois carros.",
+      "stint_unknown": "O início do stint atual não foi visto.",
+      "not_racing": "As chamadas de box só funcionam durante uma corrida.",
+      "caution": "Sem chamada de box sob bandeira amarela.",
+      "in_pits": "Você ou o carro à frente está no pit lane.",
+      "too_few_laps_left": "Faltam poucas voltas para funcionar."
     },
     "lastUpdate": {
       "second": "Última atualização há {count, plural, one {# segundo} other {# segundos}}.",
       "minute": "Última atualização há {count, plural, one {# minuto} other {# minutos}}.",
       "hour": "Última atualização há {count, plural, one {# hora} other {# horas}}."
     },
-    "outOfDate": "As chamadas de box podem estar desatualizadas."
+    "outOfDate": "Os gaps e as chamadas de box podem estar desatualizados."
   },
   "trackMap": {
     "title": "Mapa da pista",
     "waiting": "Ainda não há posições na pista neste fluxo.",
     "you": "Você",
     "others": "Adversários",
-    "schematic": "Oval esquemático, não o traçado real do circuito."
+    "schematic": "Oval esquemático, não o traçado real do circuito.",
+    "cars": "{count, plural, one {# carro} other {# carros}}"
   },
   "glance": {
     "metaTitle": "Relance · PitCrew",
@@ -191,16 +208,22 @@
     "others": "Outros pilotos",
     "noOthers": "Nenhum outro piloto neste instante.",
     "readOnly": "Somente leitura. Você está assistindo por um link.",
-    "driver": "Piloto {carIdx}"
+    "driver": "Piloto {carIdx}",
+    "fuelOnly": "Este fluxo só envia combustível por enquanto. Velocidade, marcha, volta e posição ficam em branco até esses dados chegarem.",
+    "othersUnknown": "Ainda não há dados de outros pilotos neste fluxo."
   },
   "spectator": {
     "metaTitle": "Assistir · PitCrew",
-    "title": "Sessão compartilhada"
+    "title": "Sessão compartilhada",
+    "code": "Código de compartilhamento",
+    "codeHint": "Digite o código de seis caracteres ou cole o link que o piloto enviou.",
+    "codeInvalid": "Isso não é um código de compartilhamento. Ele tem seis letras e números, como AB23CD.",
+    "watch": "Assistir"
   },
   "share": {
     "label": "Links de compartilhamento",
     "title": "Compartilhar esta sessão",
-    "fuelVisible": "Quem tiver este link vê o combustível e as voltas de combustível.",
+    "whatIsVisible": "Quem tiver este link vê esta sessão ao vivo: o nome do piloto, o carro e a pista, a velocidade, a marcha, a volta, a posição, o combustível, e os outros carros e suas posições.",
     "create": "Criar link",
     "empty": "Nenhum link ainda.",
     "codeOnce": "Passe este código a quem vai assistir. Ele aparece só agora:",
@@ -208,7 +231,13 @@
     "copied": "Copiado",
     "revoke": "Revogar",
     "revoked": "Revogado",
-    "viewers": "{count, plural, one {# espectador} other {# espectadores}}"
+    "viewers": "{count, plural, one {# espectador} other {# espectadores}}",
+    "loadFailed": "Não foi possível carregar seus links. Tente de novo em instantes.",
+    "retry": "Tentar de novo",
+    "createFailed": "Não foi possível criar o link. Tente de novo em instantes.",
+    "createRefused": "Não foi possível criar o link. Esta sessão terminou, ou você tem links ativos demais e precisa revogar um.",
+    "revokeFailed": "Não foi possível revogar o link, então ele ainda pode funcionar. Tente de novo em instantes.",
+    "copyFailed": "Não foi possível copiar o link. Selecione e copie você mesmo:"
   },
   "fuel": {
     "title": "Combustível",
@@ -218,6 +247,9 @@
     "lapsUntilEmpty": "Voltas de combustível",
     "canFinish": "Chega até o fim",
     "yes": "Sim",
+    "yesEstimated": "Sim, estimado",
+    "yesShort": "Sim, sem a reserva completa",
+    "yesShortEstimated": "Sim, estimado, sem a reserva completa",
     "no": "Precisa parar",
     "insufficient": "Ainda não há voltas suficientes para um plano de combustível.",
     "none": "Ainda não há plano de combustível neste fluxo.",
@@ -226,7 +258,24 @@
       "minute": "Última atualização há {count, plural, one {# minuto} other {# minutos}}.",
       "hour": "Última atualização há {count, plural, one {# hora} other {# horas}}."
     },
-    "outOfDate": "Os números de combustível podem estar desatualizados."
+    "outOfDate": "Os números de combustível podem estar desatualizados.",
+    "dryBeforeNextPit": "O tanque seca antes de o carro chegar aos boxes.",
+    "shortOfReserve": "O combustível chega à bandeirada, mas faltam {amount} para a reserva.",
+    "reserveTarget": "O plano busca terminar com {amount} no tanque.",
+    "lapsCanGrow": "A contagem de voltas supõe tempos de volta constantes e nenhuma nova parada dos carros à frente. Se isso mudar, pode ser preciso combustível para mais uma volta.",
+    "known": {
+      "this_stint": "O consumo é deste stint.",
+      "last_stint": "O consumo é do último stint."
+    },
+    "reason": {
+      "clock": "O relógio da sessão ainda não começou, então não há plano de combustível.",
+      "distance": "Esta sessão não tem distância de corrida conhecida, então não há plano de combustível até o fim.",
+      "lapTime": "Aguardando tempos de volta para calcular quantas voltas faltam.",
+      "stale": "Não houve volta limpa recente, então o consumo está antigo demais para um plano.",
+      "tank": "O tanque leva menos de uma volta de combustível, então não há plano de combustível.",
+      "tankSize": "O tamanho do tanque ainda não é conhecido, então não há plano de combustível.",
+      "invalid": "O carro enviou dados de combustível que não batem, então não há plano de combustível."
+    }
   },
   "relay": {
     "metaTitle": "Relay · PitCrew",
@@ -238,7 +287,11 @@
     "codeOnce": "Digite este código no relay. Ele aparece só agora:",
     "empty": "Nenhum relay pareado ainda.",
     "revoke": "Revogar",
-    "revoked": "Revogado"
+    "revoked": "Revogado",
+    "loadFailed": "Não foi possível carregar seus relays. Tente de novo em instantes.",
+    "retry": "Tentar de novo",
+    "pairFailed": "Não foi possível criar um código de pareamento. Tente de novo em instantes.",
+    "revokeFailed": "Não foi possível revogar o relay, então ele ainda pode estar conectado. Tente de novo em instantes."
   },
   "replay": {
     "metaTitle": "Replay · PitCrew",
@@ -261,7 +314,7 @@
     "lapFailed": "Não foi possível carregar esta volta. Tente de novo em instantes.",
     "lapEmpty": "Esta volta não tem quadros gravados.",
     "truncated": "Esta volta é muito longa, então só a primeira parte aparece.",
-    "bridged": "Esta volta tem um trecho curto preenchido a partir dos quadros vizinhos, então ela não é escolhida como melhor volta quando existe uma volta limpa.",
+    "bridged": "Esta volta tem um trecho curto preenchido a partir dos quadros vizinhos.",
     "loadingCompare": "Carregando a volta de comparação…",
     "compareFailed": "Não foi possível carregar a volta de comparação.",
     "player": "Reprodução",
@@ -289,6 +342,7 @@
     "compareBridged": "A volta {lap} tem um trecho curto preenchido a partir dos quadros vizinhos.",
     "deltaChart": "Tempo ganho ou perdido contra a volta de comparação, pela distância na volta",
     "deltaSeries": "Diferença para a volta {lap} (s)",
+    "deltaSign": "Acima de zero, a volta {lap} é mais lenta que a volta {compareLap}. Abaixo de zero, é mais rápida.",
     "comparison": "Comparação de voltas",
     "finalDelta": "Volta {lap} contra a volta {compareLap}:",
     "deltaValue": "{delta} s",
@@ -313,5 +367,10 @@
       "invalid_input": "quadros demais dela estão fora do intervalo",
       "truncated": "ela é longa demais para carregar inteira"
     }
+  },
+  "notFound": {
+    "title": "Página não encontrada",
+    "body": "Esta página não existe ou o link está errado.",
+    "home": "Ir para o início"
   }
 }

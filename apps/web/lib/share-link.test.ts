@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { shareCodeFromHash, shareLinkUrl, spectatorPath } from "./share-link";
+import {
+  shareCodeFromHash,
+  shareCodeFromInput,
+  shareLinkUrl,
+  spectatorPath,
+} from "./share-link";
 
 describe("share links", () => {
   it("keeps the code in the fragment and out of the path", () => {
@@ -11,6 +16,16 @@ describe("share links", () => {
     expect(url.hash).toBe("#AB23CD");
     expect(url.pathname.includes("AB23CD")).toBe(false);
     expect(href.includes("/view/AB23CD")).toBe(false);
+  });
+
+  it("reads a code somebody typed, or the link they pasted", () => {
+    expect(shareCodeFromInput("AB23CD")).toBe("AB23CD");
+    expect(shareCodeFromInput(" ab2 3cd ")).toBe("AB23CD");
+    expect(shareCodeFromInput("https://pit.example/en/view#AB23CD\n")).toBe(
+      "AB23CD",
+    );
+    expect(shareCodeFromInput("")).toBeNull();
+    expect(shareCodeFromInput("https://pit.example/en/view")).toBeNull();
   });
 
   it("reads a code from the fragment and ignores a missing one", () => {

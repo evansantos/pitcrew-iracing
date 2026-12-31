@@ -6,6 +6,7 @@ import {
   type DamageLevel,
   damageLevel,
 } from "@/lib/live/dashboard";
+import { useNotLive } from "@/lib/live/plan-age";
 import { useLiveShallow } from "@/lib/live/provider";
 import { cn } from "@/lib/utils";
 import { Panel } from "./panel";
@@ -40,6 +41,7 @@ export function DamageIndicator() {
       rr: Math.round(corners.rr * 100),
     };
   });
+  const dimmed = useNotLive();
   if (damage === null) {
     return null;
   }
@@ -52,15 +54,27 @@ export function DamageIndicator() {
   return (
     <Panel
       title={t("damage")}
-      className={cn(critical ? "border-destructive" : "border-yellow-500")}
+      className={cn(
+        !dimmed && (critical ? "border-destructive" : "border-yellow-500"),
+      )}
     >
       <p
         role="status"
-        className={cn("text-sm", critical && "font-medium text-destructive")}
+        className={cn(
+          "text-sm",
+          dimmed
+            ? "text-muted-foreground"
+            : critical && "font-medium text-destructive",
+        )}
       >
         {critical ? t("damageCritical") : t("damageWarning")}
       </p>
-      <ul className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+      <ul
+        className={cn(
+          "grid grid-cols-2 gap-3 sm:grid-cols-4",
+          dimmed && "opacity-50",
+        )}
+      >
         {CORNERS.map((corner) => {
           const level = damageLevel(damage[corner] / 100);
           return (

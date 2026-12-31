@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage } from "node:http";
+import { BlockList, isIP } from "node:net";
 import type { Writable } from "node:stream";
 import cors from "@fastify/cors";
 import rateLimit from "@fastify/rate-limit";
@@ -23,6 +24,7 @@ import {
 } from "./auth.js";
 import { ConfigError, type ServerConfig } from "./config.js";
 import { type AppDatabase, openDatabase } from "./db/client.js";
+import { startHeartbeat } from "./heartbeat.js";
 import { IngestGateway, type IngestLimits } from "./ingest.js";
 import { LiveHub, LiveTicketStore } from "./live.js";
 import { registerLive } from "./live-socket.js";
@@ -34,6 +36,8 @@ import {
 import { applyRetention, SessionRecorder } from "./recording.js";
 import { DEFAULT_RELAY_PAIR_RATE_LIMIT, registerRelay } from "./relay.js";
 import { DEFAULT_SHARE_JOIN_RATE_LIMIT, registerShare } from "./share.js";
+import { ShareLinkMoves } from "./share-moves.js";
+import { SnapshotEngine } from "./snapshot.js";
 import { StrategyEngine, type StrategyEngineOptions } from "./strategy.js";
 
 const REQUEST_ID = /^[A-Za-z0-9._-]{1,200}$/;
@@ -45,6 +49,16 @@ export const noInputSchema = {
   params: emptyObject,
   querystring: emptyObject,
 };
+
+/**
+ * How long a peer has to answer a close before its socket is destroyed. `ws`
+ * waits 30 s by default, so one phone that dropped off the network would
+ * outlast SHUTDOWN_DRAIN_MS and a revoked relay could hold its socket open.
+ */
+export const CLOSE_TIMEOUT_MS = 1_500;
+
+/** How often the recorder tries again what an outage left behind. */
+export const RECORDER_SWEEP_MS = 30_000;
 
 const BODYLESS_METHODS = new Set(["GET", "HEAD", "TRACE"]);
 
@@ -73,6 +87,8 @@ export interface BuildServerOptions {
   objectStore?: ObjectStore;
   /** Reconnect grace and timers for the strategy engine, for tests. */
   strategy?: Pick<StrategyEngineOptions, "releaseGraceMs" | "timers">;
+  /** How often sockets are pinged. Defaults to HEARTBEAT_MS. */
+  heartbeatMs?: number;
 }
 
 export async function buildServer(
@@ -85,6 +101,7 @@ export async function buildServer(
     return503OnClosing: true,
     forceCloseConnections: "idle",
     genReqId: requestIdFrom,
+    trustProxy: trustProxyOption(config.trustProxy),
     logger: {
       level: config.logLevel,
       serializers: {
@@ -141,6 +158,9 @@ export async function buildServer(
   await app.register(cors, {
     credentials: true,
     exposedHeaders: ["x-request-id"],
+    // The plugin's default leaves out DELETE and PATCH, so a browser would
+    // never send a revoke or a delete.
+    methods: ["GET", "HEAD", "POST", "PATCH", "DELETE"],
     origin(origin, callback) {
       if (origin !== undefined && config.corsOrigins.includes(origin)) {
         callback(null, origin);
@@ -194,7 +214,37 @@ export async function buildServer(
     recorder.release(connection.ownerUserId, connection.sessionId);
   });
   const hub = options.liveHub ?? new LiveHub();
+  gateway.onClosed(() => {
+    hub.relayClosed();
+  });
+  // A relay may reuse its streamId from seq 0 after a restart.
+  gateway.onAttached((connection) => {
+    hub.relayAttached(connection.sessionId);
+  });
+  hub.isRelayConnected = (sessionId) => gateway.hasSession(sessionId);
   const liveTickets = options.liveTickets ?? new LiveTicketStore();
+  const shareMoves = new ShareLinkMoves(
+    database,
+    app.log,
+    (links, sessionId) => {
+      hub.followShareLinks(links, sessionId);
+    },
+  );
+  // The relay streams under one session id while each event records into its
+  // own row, so viewers and share links follow the recording.
+  recorder.onMapped = ({ ownerUserId, relaySessionId, recordingId, key }) => {
+    const previous = hub.follow(relaySessionId, recordingId, key);
+    // A code follows one relay session from practice into the race. It stays
+    // behind when another relay still records what it was made for, and when
+    // the same event starts over: that recording may have been an earlier
+    // evening's, reused, and its spectators were not invited to this one.
+    const left = [relaySessionId];
+    if (previous !== null && previous.key !== key) {
+      left.push(previous.recordingId);
+    }
+    const from = left.filter((id) => !hub.recordedByOther(id, relaySessionId));
+    shareMoves.move(ownerUserId, from, recordingId);
+  };
   // A relay that drops and reconnects keeps its tracker for a grace period
   // (EVA-72). A session another relay connection still streams is never
   // released.
@@ -202,15 +252,24 @@ export async function buildServer(
     ...options.strategy,
     isConnected: (sessionId) => gateway.hasSession(sessionId),
   });
-  app.addHook("onClose", async () => {
-    strategy.close();
+  const snapshots = new SnapshotEngine({
+    isConnected: (sessionId) => gateway.hasSession(sessionId),
   });
-  // Session info goes straight to viewers. Raw frames feed the lap tracker
-  // and become strategy recommendations (EVA-61); domain snapshots wait for
-  // EVA-16.
+  app.addHook("onClose", async () => {
+    shareMoves.close();
+    strategy.close();
+    snapshots.close();
+  });
+  // Session info goes straight to viewers. Raw frames become domain snapshots
+  // (EVA-16), feed the lap tracker and become strategy recommendations
+  // (EVA-61).
   gateway.onAccepted(({ message }) => {
     if (message.type === "session.info") {
       hub.publish(message);
+    }
+    const snapshot = snapshots.accept(message);
+    if (snapshot !== null) {
+      hub.publish(snapshot);
     }
     const recommendation = strategy.accept(message);
     if (recommendation !== null) {
@@ -219,15 +278,34 @@ export async function buildServer(
   });
   gateway.onClosed((connection) => {
     strategy.releaseLater(connection.sessionId);
+    snapshots.releaseLater(connection.sessionId);
   });
+  // Not inline: `closeTimeout` is a `ws` option @types/ws does not know yet.
+  const socketOptions = {
+    // Counted after decompression too, so a small message cannot unpack into
+    // a large one.
+    maxPayload: gateway.limits.maxMessageBytes,
+    closeTimeout: CLOSE_TIMEOUT_MS,
+    // A strategy message with 60 cars is about 32 KB of JSON, 15 times a
+    // second, and nearly the same each time. Keeping the server's window
+    // between messages (context takeover) sends only what changed. It costs
+    // about 200 KB per viewer. Relays do not get to keep one here.
+    perMessageDeflate: {
+      threshold: 1024,
+      zlibDeflateOptions: { memLevel: 7 },
+      clientNoContextTakeover: true,
+    },
+  };
+  let stopHeartbeat = () => {};
   await app.register(websocket, {
-    options: { maxPayload: gateway.limits.maxMessageBytes },
+    options: socketOptions,
     errorHandler(error, socket, request) {
       // Socket errors are the client's doing, such as an oversized message.
       request.log.info({ err: error }, "websocket error");
       socket.terminate();
     },
     preClose(done) {
+      stopHeartbeat();
       gateway.closeAll();
       hub.closeAll();
       for (const client of this.websocketServer.clients) {
@@ -238,6 +316,12 @@ export async function buildServer(
     },
   });
 
+  stopHeartbeat = startHeartbeat(
+    app.websocketServer,
+    app.log,
+    options.heartbeatMs,
+  );
+
   const apiRateLimit = options.apiRateLimit ?? DEFAULT_API_RATE_LIMIT;
   await registerApi(app, {
     db: database,
@@ -246,8 +330,23 @@ export async function buildServer(
     onRelayDeviceRevoked: (deviceId) => {
       gateway.disconnectDevice(deviceId);
     },
+    recordingSessionFor: (sessionId) => hub.recordingFor(sessionId),
+    // The relay of a race still streams under the practice session's id. That
+    // row is what lets it reconnect.
+    isSessionInUse: (sessionId) =>
+      gateway.hasSession(sessionId) &&
+      hub.recordingFor(sessionId) !== sessionId,
+    stopRecording: async (ownerUserId, sessionId) => {
+      for (const relaySessionId of recorder.relaySessionsFor(
+        ownerUserId,
+        sessionId,
+      )) {
+        gateway.disconnectSession(ownerUserId, relaySessionId);
+        strategy.release(relaySessionId);
+      }
+      await recorder.discard(ownerUserId, sessionId);
+    },
     onSessionDeleted: (sessionId) => {
-      strategy.release(sessionId);
       hub.endSession(sessionId);
     },
     issueLiveTicket: (grant) => liveTickets.issue(grant),
@@ -276,6 +375,7 @@ export async function buildServer(
         objectStore,
         config.recordingRetentionDays,
         new Date(),
+        (recordingId) => recorder.isRecording(recordingId),
       ).catch((error: unknown) => {
         app.log.error({ err: error }, "recording retention failed");
       });
@@ -283,8 +383,14 @@ export async function buildServer(
     60 * 60 * 1000,
   );
   retention.unref();
+  // What an outage left behind, once no new frame would write it.
+  const recorderSweep = setInterval(() => {
+    void recorder.sweep();
+  }, RECORDER_SWEEP_MS);
+  recorderSweep.unref();
   app.addHook("onClose", async () => {
     clearInterval(retention);
+    clearInterval(recorderSweep);
     await recorder.flushAll();
   });
 
@@ -338,6 +444,48 @@ function verifierFor(config: ServerConfig): AuthVerifier {
     );
   }
   return refuseAllVerifier;
+}
+
+/** Private, loopback, link-local and carrier-grade NAT addresses. */
+const PRIVATE_PEERS = new BlockList();
+for (const [network, prefix] of [
+  ["10.0.0.0", 8],
+  ["100.64.0.0", 10],
+  ["127.0.0.0", 8],
+  ["169.254.0.0", 16],
+  ["172.16.0.0", 12],
+  ["192.168.0.0", 16],
+] as const) {
+  PRIVATE_PEERS.addSubnet(network, prefix, "ipv4");
+}
+PRIVATE_PEERS.addAddress("::1", "ipv6");
+PRIVATE_PEERS.addSubnet("fc00::", 7, "ipv6");
+PRIVATE_PEERS.addSubnet("fe80::", 10, "ipv6");
+
+/**
+ * Fastify takes addresses as they are. It ignores a plain hop count, because
+ * a client that connects directly could claim enough hops to pick its own
+ * address. So a count only applies when the connection itself comes from a
+ * private address, as a hosting proxy's does.
+ */
+function trustProxyOption(
+  trusted: ServerConfig["trustProxy"],
+): false | string[] | ((address: string, hop: number) => boolean) {
+  if (trusted === null) {
+    return false;
+  }
+  if (typeof trusted !== "number") {
+    return trusted;
+  }
+  return (address, hop) =>
+    hop < trusted && (hop > 0 || isPrivateAddress(address));
+}
+
+function isPrivateAddress(address: string): boolean {
+  const family = isIP(address);
+  return (
+    family !== 0 && PRIVATE_PEERS.check(address, family === 4 ? "ipv4" : "ipv6")
+  );
 }
 
 export function pathWithoutQuery(url: string | undefined): string {

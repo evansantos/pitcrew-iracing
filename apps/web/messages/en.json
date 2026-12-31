@@ -118,8 +118,15 @@
     "status": {
       "connecting": "Connecting to your session…",
       "reconnecting": "Connection lost. Reconnecting…",
-      "waiting": "Connected. Waiting for data from the relay…"
+      "waiting": "Connected. Waiting for data from the relay…",
+      "full": "Too many people are watching right now. This page joins when there is room…"
     },
+    "lastUpdate": {
+      "second": "Last update {count, plural, one {# second} other {# seconds}} ago.",
+      "minute": "Last update {count, plural, one {# minute} other {# minutes}} ago.",
+      "hour": "Last update {count, plural, one {# hour} other {# hours}} ago."
+    },
+    "notLive": "This page isn't live now. It shows the last data received.",
     "ended": {
       "session_ended": "This session has ended.",
       "share_revoked": "The owner stopped sharing this session.",
@@ -128,7 +135,8 @@
       "unauthorized": "You don't have access to this session.",
       "upgrade_required": "This page is out of date. Reload to keep watching.",
       "unavailable": "The PitCrew server address isn't set, so live data can't load."
-    }
+    },
+    "fuelOnly": "This stream sends only fuel and opponents so far. Speed, gear, laps, positions, damage and the map stay blank until that data arrives."
   },
   "opponents": {
     "title": "Opponents",
@@ -152,6 +160,8 @@
     "inPit": "Pit",
     "none": "—",
     "noLap": "--:--.---",
+    "pitCalls": "Pit calls",
+    "experimental": "Experimental",
     "undercut": "Undercut",
     "overcut": "Overcut",
     "viable": "Viable",
@@ -159,27 +169,34 @@
     "gain": "Gain {gain}",
     "undercutPenalty": "Undercut: you pit this lap. The out-lap penalty is taken off your gain.",
     "overcutPenalty": "Overcut: you stay out. The out-lap penalty is added to the car ahead's out lap.",
+    "undercutNoPenalty": "Undercut: you pit this lap. No out-lap loss is included, so your real gain will be smaller.",
+    "overcutNoPenalty": "Overcut: you stay out. No out-lap loss is included for the car ahead.",
     "maneuverReason": {
       "player_not_classified": "You are not classified yet.",
       "no_car_ahead": "No car ahead in class.",
       "no_gap": "No gap to the car ahead yet.",
-      "no_degradation_model": "Not enough laps yet to model tyre drop-off.",
-      "no_pace": "Need recent pace for both cars.",
-      "stint_unknown": "The current stint start was not seen."
+      "no_degradation_model": "Not enough steady laps for a reliable call.",
+      "no_pace": "Need more steady laps from both cars.",
+      "stint_unknown": "The current stint start was not seen.",
+      "not_racing": "Pit calls work only while a race is running.",
+      "caution": "No pit call under caution.",
+      "in_pits": "You or the car ahead is on pit road.",
+      "too_few_laps_left": "Too few laps left to make it work."
     },
     "lastUpdate": {
       "second": "Last update {count, plural, one {# second} other {# seconds}} ago.",
       "minute": "Last update {count, plural, one {# minute} other {# minutes}} ago.",
       "hour": "Last update {count, plural, one {# hour} other {# hours}} ago."
     },
-    "outOfDate": "The pit calls may be out of date."
+    "outOfDate": "Gaps and pit calls may be out of date."
   },
   "trackMap": {
     "title": "Track map",
     "waiting": "No track positions on this stream yet.",
     "you": "You",
     "others": "Opponents",
-    "schematic": "Schematic oval, not the real circuit."
+    "schematic": "Schematic oval, not the real circuit.",
+    "cars": "{count, plural, one {# car} other {# cars}}"
   },
   "glance": {
     "metaTitle": "Glance · PitCrew",
@@ -191,16 +208,22 @@
     "others": "Other drivers",
     "noOthers": "No other drivers in this snapshot.",
     "readOnly": "Read-only. You're watching through a share link.",
-    "driver": "Driver {carIdx}"
+    "driver": "Driver {carIdx}",
+    "fuelOnly": "This stream sends only fuel so far. Speed, gear, lap and position stay blank until that data arrives.",
+    "othersUnknown": "No data about other drivers on this stream yet."
   },
   "spectator": {
     "metaTitle": "Watch · PitCrew",
-    "title": "Shared session"
+    "title": "Shared session",
+    "code": "Share code",
+    "codeHint": "Enter the six-character code or paste the link the driver sent you.",
+    "codeInvalid": "That isn't a share code. It has six letters and numbers, like AB23CD.",
+    "watch": "Watch"
   },
   "share": {
     "label": "Share links",
     "title": "Share this session",
-    "fuelVisible": "Anyone with this link sees fuel and laps of fuel.",
+    "whatIsVisible": "Anyone with this link sees this session live: the driver's name, car and track, speed, gear, lap, position, fuel, and the other cars and their positions.",
     "create": "Create link",
     "empty": "No share links yet.",
     "codeOnce": "Give this code to your spectator. It is shown only now:",
@@ -208,7 +231,13 @@
     "copied": "Copied",
     "revoke": "Revoke",
     "revoked": "Revoked",
-    "viewers": "{count, plural, one {# viewer} other {# viewers}}"
+    "viewers": "{count, plural, one {# viewer} other {# viewers}}",
+    "loadFailed": "Couldn't load your share links. Try again in a moment.",
+    "retry": "Try again",
+    "createFailed": "Couldn't create a link. Try again in a moment.",
+    "createRefused": "Couldn't create a link. This session has ended, or you have too many active links and need to revoke one.",
+    "revokeFailed": "Couldn't revoke the link, so it may still work. Try again in a moment.",
+    "copyFailed": "Couldn't copy the link. Select it and copy it yourself:"
   },
   "fuel": {
     "title": "Fuel",
@@ -218,6 +247,9 @@
     "lapsUntilEmpty": "Laps of fuel",
     "canFinish": "Can finish",
     "yes": "Yes",
+    "yesEstimated": "Estimated yes",
+    "yesShort": "Yes, short of the reserve",
+    "yesShortEstimated": "Estimated yes, short of the reserve",
     "no": "Needs a stop",
     "insufficient": "Not enough laps yet for a fuel plan.",
     "none": "No fuel plan on this stream yet.",
@@ -226,7 +258,24 @@
       "minute": "Last update {count, plural, one {# minute} other {# minutes}} ago.",
       "hour": "Last update {count, plural, one {# hour} other {# hours}} ago."
     },
-    "outOfDate": "The fuel numbers may be out of date."
+    "outOfDate": "The fuel numbers may be out of date.",
+    "dryBeforeNextPit": "The tank runs dry before the car can reach the pits.",
+    "shortOfReserve": "The fuel reaches the flag but is {amount} short of the reserve.",
+    "reserveTarget": "The plan aims to finish with {amount} in the tank.",
+    "lapsCanGrow": "The lap count assumes steady lap times and no more stops by the cars ahead. If that changes, you may need fuel for one more lap.",
+    "known": {
+      "this_stint": "Fuel use is from this stint.",
+      "last_stint": "Fuel use is from the last stint."
+    },
+    "reason": {
+      "clock": "The session clock hasn't started yet, so there is no fuel plan.",
+      "distance": "This session has no known race distance, so there is no fuel plan to the finish.",
+      "lapTime": "Waiting for lap times to work out how many laps are left.",
+      "stale": "No clean lap lately, so the fuel use is too old for a plan.",
+      "tank": "The tank holds less than one lap of fuel, so there is no fuel plan.",
+      "tankSize": "The car's tank size isn't known yet, so there is no fuel plan.",
+      "invalid": "The car sent fuel data that doesn't add up, so there is no fuel plan."
+    }
   },
   "relay": {
     "metaTitle": "Relay · PitCrew",
@@ -238,7 +287,11 @@
     "codeOnce": "Enter this code in the relay. It is shown only now:",
     "empty": "No relay is paired yet.",
     "revoke": "Revoke",
-    "revoked": "Revoked"
+    "revoked": "Revoked",
+    "loadFailed": "Couldn't load your relays. Try again in a moment.",
+    "retry": "Try again",
+    "pairFailed": "Couldn't create a pairing code. Try again in a moment.",
+    "revokeFailed": "Couldn't revoke the relay, so it may still be connected. Try again in a moment."
   },
   "replay": {
     "metaTitle": "Replay · PitCrew",
@@ -261,7 +314,7 @@
     "lapFailed": "Couldn't load this lap. Try again in a moment.",
     "lapEmpty": "This lap has no recorded frames.",
     "truncated": "This lap is very long, so only its first part is shown.",
-    "bridged": "This lap has a short gap that was filled in from nearby frames, so it isn't picked as the best lap when a clean lap exists.",
+    "bridged": "This lap has a short gap that was filled in from nearby frames.",
     "loadingCompare": "Loading the comparison lap…",
     "compareFailed": "Couldn't load the comparison lap.",
     "player": "Player",
@@ -289,6 +342,7 @@
     "compareBridged": "Lap {lap} has a short gap that was filled in from nearby frames.",
     "deltaChart": "Time gained or lost against the comparison lap, by lap distance",
     "deltaSeries": "Delta to lap {lap} (s)",
+    "deltaSign": "Above zero, lap {lap} is slower than lap {compareLap}. Below zero, it's faster.",
     "comparison": "Lap comparison",
     "finalDelta": "Lap {lap} against lap {compareLap}:",
     "deltaValue": "{delta} s",
@@ -313,5 +367,10 @@
       "invalid_input": "too many of its frames are out of range",
       "truncated": "it's too long to load in full"
     }
+  },
+  "notFound": {
+    "title": "Page not found",
+    "body": "This page doesn't exist, or the link is wrong.",
+    "home": "Go to the home page"
   }
 }

@@ -10,7 +10,7 @@ Sessions, live, glance, replay, relay pairing and sharing. All need a Clerk sign
 | `sessions-list`       | See your sessions, newest first                       | Not proven: needs Clerk keys                                           |
 | `live-dashboard`      | Watch your own session live                           | Not proven: needs Clerk keys                                           |
 | `live-opponents`      | Filter the opponents table by class and read gaps     | Not proven: needs Clerk keys                                           |
-| `live-track-map`      | See cars on the live track map                        | Not proven: needs Clerk keys, and snapshots (EVA-16)                   |
+| `live-track-map`      | See cars on the live track map                        | Not proven: needs Clerk keys                                           |
 | `glance`              | Open the phone view of your own session               | Not proven: needs Clerk keys                                           |
 | `replay`              | Replay a recorded lap and compare it with another     | Not proven: needs Clerk keys, and a real capture to mean much (EVA-63) |
 | `relay-manage`        | Make a pairing code and revoke a relay in the web app | Not proven: needs Clerk keys                                           |

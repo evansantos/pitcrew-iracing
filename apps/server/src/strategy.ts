@@ -1,13 +1,20 @@
 import { randomUUID } from "node:crypto";
 import {
+  defaultReserveLiters,
   type FuelStrategyResult,
+  forgetRivals,
   fuelUseRate,
+  type InsufficientReason,
   initialRivalState,
   initialTrackerState,
+  knownFuelPerLap,
+  type LapsLeft,
+  type LapsLeftUnknownReason,
   type LapTrackerState,
   lapsLeft,
   noteDriverChange,
   planFuel,
+  plannedFuelPerLap,
   playerLapTimeS,
   type RivalCarInfo,
   type RivalContext,
@@ -15,7 +22,6 @@ import {
   rivalReport,
   stepRivals,
   stepTracker,
-  stintFuelPerLap,
 } from "@pitcrew/core";
 import {
   CURRENT_PROTOCOL_VERSION,
@@ -45,7 +51,7 @@ export interface StrategyTimers {
 }
 
 /** Real timers. Unref'd, so a pending grace never keeps the process alive. */
-const nodeTimers: StrategyTimers = {
+export const nodeTimers: StrategyTimers = {
   set(callback, ms) {
     const timer = setTimeout(callback, ms);
     timer.unref();
@@ -81,6 +87,15 @@ interface SessionStrategy {
    * a swap that keeps the same display name is not seen here.
    */
   playerDisplayName: string | null;
+  /** Track the tracker's laps belong to. Null until session info arrives. */
+  track: TrackKey | null;
+  /** The latest session info payload as JSON, to tell a repeat from a change. */
+  infoJson: string | null;
+  /**
+   * `SessionTick` and `SessionTime` of the last frame a recommendation was
+   * made from. Null when session info has changed since.
+   */
+  lastSample: { tick: number; timeS: number } | null;
   /** `player.fuelKgPerLiter` from session info. Null when not sent. */
   fuelKgPerLiter: number | null;
   tracker: LapTrackerState;
@@ -103,8 +118,39 @@ interface SessionStrategy {
   releaseTimer: unknown;
 }
 
+interface TrackKey {
+  id: number;
+  configName: string;
+}
+
+/**
+ * Another track, or another layout of it. A blank layout name does not say
+ * which layout it is, so it differs from none.
+ */
+function trackChanged(before: TrackKey | null, now: TrackKey): boolean {
+  return (
+    before !== null &&
+    (before.id !== now.id ||
+      (before.configName.trim() !== "" &&
+        now.configName.trim() !== "" &&
+        before.configName !== now.configName))
+  );
+}
+
+type RivalSlotEntry = Pick<
+  SessionInfoPayload["drivers"][number],
+  "carNumber" | "carClass" | "carScreenName"
+>;
+
 interface RivalInfo {
   context: RivalContext;
+  /** `session.num`: the `SessionNum` that `context.isRace` is about. */
+  sessionNum: number;
+  /**
+   * The car last seen in each slot, kept after it leaves session info, so
+   * whoever takes the slot next is told apart from it.
+   */
+  entries: ReadonlyMap<number, RivalSlotEntry>;
   /** Display name for drivers whose session info says `consent: true`. */
   names: ReadonlyMap<number, string>;
 }
@@ -117,17 +163,77 @@ interface RivalInfo {
  * drivers can confidently pick the wrong class (Parker and MCP, #74).
  */
 export function playerClassFrom(info: SessionInfoPayload): string | null {
-  return info.player.carClass ?? null;
+  const { carClass } = info.player;
+  return carClass === undefined ? null : orBlank(carClass);
 }
 
-function rivalInfoFrom(info: SessionInfoPayload): RivalInfo {
+/**
+ * iRacing can leave a class or number blank. Blank classes compare equal, so
+ * a session where nobody has one is still one class.
+ */
+const BLANK_LABEL = "-";
+const orBlank = (value: string) => (value.trim() === "" ? BLANK_LABEL : value);
+
+/**
+ * Another number, class or car in the slot is another entry. A blank on
+ * either side says nothing. A driver swap in one car keeps all three, and
+ * the car's stops and stint with them.
+ */
+function sameEntry(a: RivalSlotEntry, b: RivalSlotEntry): boolean {
+  return (["carNumber", "carClass", "carScreenName"] as const).every(
+    (key) => a[key].trim() === "" || b[key].trim() === "" || a[key] === b[key],
+  );
+}
+
+/**
+ * The entry to remember for a slot. A blank keeps what was known about the
+ * same car, so it can't hide the next one. Another car's entry starts over.
+ */
+function rememberedEntry(
+  before: RivalSlotEntry | undefined,
+  now: RivalSlotEntry,
+): RivalSlotEntry {
+  if (before === undefined || !sameEntry(before, now)) {
+    return now;
+  }
+  const keep = (key: keyof RivalSlotEntry) =>
+    now[key].trim() === "" ? before[key] : now[key];
+  return {
+    carNumber: keep("carNumber"),
+    carClass: keep("carClass"),
+    carScreenName: keep("carScreenName"),
+  };
+}
+
+/** Slots that hold another entry than they last did. */
+function retakenSlots(
+  before: RivalInfo | null,
+  info: SessionInfoPayload,
+): number[] {
+  return info.drivers
+    .filter((driver) => {
+      const entry = before?.entries.get(driver.carIdx);
+      return entry !== undefined && !sameEntry(entry, driver);
+    })
+    .map((driver) => driver.carIdx);
+}
+
+function rivalInfoFrom(
+  info: SessionInfoPayload,
+  before: RivalInfo | null,
+): RivalInfo {
   const cars = new Map<number, RivalCarInfo>();
   const names = new Map<number, string>();
+  const entries = new Map(before?.entries);
   for (const driver of info.drivers) {
     cars.set(driver.carIdx, {
-      carNumber: driver.carNumber,
-      carClass: driver.carClass,
+      carNumber: orBlank(driver.carNumber),
+      carClass: orBlank(driver.carClass),
     });
+    entries.set(
+      driver.carIdx,
+      rememberedEntry(before?.entries.get(driver.carIdx), driver),
+    );
     if (driver.consent) {
       names.set(driver.carIdx, driver.displayName);
     }
@@ -137,21 +243,51 @@ function rivalInfoFrom(info: SessionInfoPayload): RivalInfo {
       playerCarIdx: info.player.carIdx,
       cars,
       playerClass: playerClassFrom(info),
+      // "unknown" is read as a race, as before the type was used here.
+      isRace: info.session.type === "race" || info.session.type === "unknown",
     },
+    sessionNum: info.session.num,
+    entries,
     names,
   };
 }
 
 /**
+ * Whether this frame is planned as a race. Session info for another
+ * `SessionNum` says nothing about this frame's session, so that is read as a
+ * race: after practice, the race's first frames can arrive before its info.
+ */
+function isRaceFrame(state: SessionStrategy, frame: RawSdkFrame): boolean {
+  const info = state.rivalInfo;
+  return (
+    info === null ||
+    info.sessionNum !== frame.SessionNum ||
+    info.context.isRace !== false
+  );
+}
+
+function sessionLapsLeft(state: SessionStrategy, frame: RawSdkFrame): LapsLeft {
+  return lapsLeft(state.tracker, frame, { isRace: isRaceFrame(state, frame) });
+}
+
+/**
  * The core rival report as the wire's rivals block. Rivals go by label
  * ("#" + car number); a display name is added only where session info
- * says the driver consents. Member ids never reach the server.
+ * says the driver consents. Member ids never reach the server. No out-lap
+ * penalty is passed: none is measured yet, so gains carry
+ * `outLapPenaltyS: 0` and the web says no out-lap loss is included.
  */
-function rivalsBlock(state: SessionStrategy): StrategyPayload["rivals"] {
+function rivalsBlock(
+  state: SessionStrategy,
+  frame: RawSdkFrame,
+): StrategyPayload["rivals"] {
   if (state.rivalInfo === null) {
     return { status: "insufficient_data", reason: "no_session_info" };
   }
-  const report = rivalReport(state.rivals, state.rivalInfo.context);
+  const distance = sessionLapsLeft(state, frame);
+  const report = rivalReport(state.rivals, state.rivalInfo.context, {
+    lapsRemaining: distance.status === "ok" ? distance.lapsRemaining : null,
+  });
   if (report.status !== "ok") {
     return { status: "insufficient_data", reason: report.reason };
   }
@@ -173,7 +309,8 @@ function rivalsBlock(state: SessionStrategy): StrategyPayload["rivals"] {
  *
  * One tracker per session, in memory. The player's car index comes from
  * session info and is what lets the tracker read `CarIdxOnPitRoad`. A new car
- * index starts a new tracker and forgets the tank size. A `SessionNum` change
+ * index or another track starts a new tracker and forgets the tank size. A
+ * `SessionNum` change
  * is handled by the tracker itself, which clears everything measured in the
  * old session. `releaseLater` frees a session once its relay has been gone
  * for a grace period, so a reconnect keeps the plan; `release` frees it at
@@ -205,7 +342,8 @@ export class StrategyEngine {
 
   /**
    * Feeds one accepted relay message. Returns the recommendation for a raw
-   * frame, or null for session info.
+   * frame. Null for session info, and for a frame of the sim tick already
+   * answered: a frozen sim must not look like live advice.
    */
   accept(message: RelayMessage): StrategyMessage | null {
     const state = this.stateFor(message.sessionId);
@@ -213,7 +351,9 @@ export class StrategyEngine {
     this.cancelRelease(state);
     if (message.type === "session.info") {
       const { carIdx, fuelKgPerLiter, displayName } = message.payload.player;
-      if (carIdx !== state.playerCarIdx) {
+      const { id, configName } = message.payload.track;
+      const changedTrack = trackChanged(state.track, { id, configName });
+      if (carIdx !== state.playerCarIdx || changedTrack) {
         state.playerCarIdx = carIdx;
         state.tracker = initialTrackerState({ playerCarIdx: carIdx });
         state.rivals = initialRivalState();
@@ -225,8 +365,22 @@ export class StrategyEngine {
         state.tracker = noteDriverChange(state.tracker).state;
       }
       state.playerDisplayName = displayName;
+      if (state.track === null || changedTrack || configName.trim() !== "") {
+        state.track = { id, configName };
+      }
+      const infoJson = JSON.stringify(message.payload);
+      if (infoJson !== state.infoJson) {
+        // Names, classes or the car may differ: answer the next frame even
+        // if the sim has not moved on.
+        state.infoJson = infoJson;
+        state.lastSample = null;
+      }
       state.fuelKgPerLiter = fuelKgPerLiter ?? null;
-      state.rivalInfo = rivalInfoFrom(message.payload);
+      state.rivals = forgetRivals(
+        state.rivals,
+        retakenSlots(state.rivalInfo, message.payload),
+      );
+      state.rivalInfo = rivalInfoFrom(message.payload, state.rivalInfo);
       return null;
     }
     return this.onFrame(message.sessionId, state, message.payload);
@@ -293,6 +447,9 @@ export class StrategyEngine {
       state = {
         playerCarIdx: null,
         playerDisplayName: null,
+        track: null,
+        infoJson: null,
+        lastSample: null,
         fuelKgPerLiter: null,
         tracker: initialTrackerState(),
         rivals: initialRivalState(),
@@ -318,7 +475,7 @@ export class StrategyEngine {
     sessionId: string,
     state: SessionStrategy,
     frame: RawSdkFrame,
-  ): StrategyMessage {
+  ): StrategyMessage | null {
     state.tracker = stepTracker(state.tracker, frame).state;
     // Before session info the player's slot is unknown: track every car,
     // with no player to measure gap trends against.
@@ -326,6 +483,16 @@ export class StrategyEngine {
       playerCarIdx: state.playerCarIdx ?? -1,
     });
     state.tankLiters = tankFrom(frame) ?? state.tankLiters;
+
+    // After the steps above, which still latch pit road and caution bits.
+    const sample = { tick: frame.SessionTick, timeS: frame.SessionTime };
+    if (
+      state.lastSample?.tick === sample.tick &&
+      state.lastSample.timeS === sample.timeS
+    ) {
+      return null;
+    }
+    state.lastSample = sample;
 
     const fuel = fuelBlock(state, frame);
     const sentAt = this.now().toISOString();
@@ -341,7 +508,7 @@ export class StrategyEngine {
         fuel,
         tires: null,
         pitWindow: null,
-        rivals: rivalsBlock(state),
+        rivals: rivalsBlock(state, frame),
       },
     };
     state.seq += 1;
@@ -358,17 +525,65 @@ export function tankFrom(frame: RawSdkFrame): number | null {
   return Number.isFinite(liters) && liters > 0 ? liters : null;
 }
 
+type FuelBlock = StrategyPayload["fuel"];
+type FuelPlanReason = NonNullable<
+  Extract<FuelBlock, { status: "insufficient_data" }>["reasons"]
+>[number];
+
+/** Core's reasons for no lap count or no plan, as the wire names them. */
+const WIRE_REASON: Record<
+  LapsLeftUnknownReason | InsufficientReason,
+  FuelPlanReason
+> = {
+  clock_not_started: "clock_not_started",
+  unlimited_time: "unlimited_time",
+  no_positions: "leader_unknown",
+  leader_unknown: "leader_unknown",
+  leader_not_in_frame: "leader_unknown",
+  no_session_laps: "no_race_distance",
+  invalid_session_laps: "no_race_distance",
+  no_time_remaining: "no_race_distance",
+  unknown_leader_lap_time: "unknown_lap_time",
+  unknown_player_lap_time: "unknown_lap_time",
+  no_fuel_per_lap: "no_fuel_per_lap",
+  too_few_sample_laps: "too_few_sample_laps",
+  stale_fuel_per_lap: "stale_fuel_per_lap",
+  tank_below_one_lap: "tank_below_one_lap",
+  invalid_input: "invalid_input",
+};
+
 /**
  * The planner's result as the wire's fuel block. Without a tank size or a
  * race distance there is nothing to plan on, so the block says
- * `insufficient_data`, as `planFuel` does when the median is not ready.
+ * `insufficient_data`, as `planFuel` does when the median is not ready. It
+ * then says why, and carries the fuel use when that is known.
  */
-function fuelBlock(
+/**
+ * In a lap-limited race a car behind drives until the leader finishes. A stop
+ * or slower laps by the cars ahead can still give it one lap more, which no
+ * count can know in advance. Timed races carry this from the planner.
+ */
+function lapCountFollowsLeader(
   state: SessionStrategy,
   frame: RawSdkFrame,
-): StrategyPayload["fuel"] {
+  distance: LapsLeft,
+): boolean {
+  const player = state.tracker.options.playerCarIdx;
+  const leader = frame.CarIdxPosition?.indexOf(1) ?? -1;
+  return (
+    distance.status === "ok" &&
+    distance.kind === "laps" &&
+    isRaceFrame(state, frame) &&
+    player !== null &&
+    leader >= 0 &&
+    leader !== player
+  );
+}
+
+function fuelBlock(state: SessionStrategy, frame: RawSdkFrame): FuelBlock {
   const lapTimeS = playerLapTimeS(state.tracker);
-  const distance = lapsLeft(state.tracker, frame);
+  const distance = sessionLapsLeft(state, frame);
+  const fuelPerLap = plannedFuelPerLap(state.tracker);
   let result: FuelStrategyResult | null = null;
   if (state.tankLiters !== null && distance.status === "ok") {
     result = planFuel({
@@ -379,8 +594,12 @@ function fuelBlock(
       },
       fuelLiters: frame.FuelLevel,
       tankLiters: state.tankLiters,
-      fuelPerLap: stintFuelPerLap(state.tracker),
+      fuelPerLap,
       distance: distance.distance,
+      reserveLiters:
+        fuelPerLap === null
+          ? 0
+          : defaultReserveLiters(fuelPerLap.liters, state.tankLiters),
     });
   }
 
@@ -401,12 +620,43 @@ function fuelBlock(
       : {};
 
   if (result === null || result.status !== "ok") {
+    const reasons: FuelPlanReason[] = [];
+    if (distance.status !== "ok") {
+      reasons.push(...distance.reasons.map((reason) => WIRE_REASON[reason]));
+    }
+    if (result !== null) {
+      reasons.push(...result.reasons.map((reason) => WIRE_REASON[reason]));
+    } else if (fuelPerLap === null) {
+      reasons.push("no_fuel_per_lap");
+    }
+    if (state.tankLiters === null) {
+      reasons.push("no_tank_size");
+    }
+    const known = knownFuelPerLap(state.tracker);
     return {
       status: "insufficient_data",
       litersRemaining: frame.FuelLevel,
       litersPerLap: null,
+      reasons: [...new Set(reasons)],
+      known:
+        known === null
+          ? null
+          : {
+              litersPerLap: known.litersPerLap,
+              lapsUntilEmpty: frame.FuelLevel / known.litersPerLap,
+              source: known.source,
+            },
       ...extra,
     };
+  }
+  const assumptions = new Set(result.assumptions);
+  if (distance.status === "ok" && "assumptions" in distance) {
+    for (const assumption of distance.assumptions ?? []) {
+      assumptions.add(assumption);
+    }
+  }
+  if (lapCountFollowsLeader(state, frame, distance)) {
+    assumptions.add("player_laps_follow_leader_finish");
   }
   return {
     status: "estimated",
@@ -415,6 +665,10 @@ function fuelBlock(
     litersToAdd: result.fuelToAddLiters,
     lapsUntilEmpty: result.lapsOfFuel,
     canFinish: result.stops.length === 0,
+    reachesFlag: result.dryOnLap === null,
+    reserveLiters: result.reserveLiters,
+    dryBeforeNextPit: result.dryBeforeNextPit,
+    assumptions: [...assumptions],
     ...extra,
   };
 }

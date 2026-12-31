@@ -37,6 +37,8 @@ export interface GenCar {
   startPos: number;
   baseLapS: number;
   degSPerLap?: number;
+  /** Seconds added to the lap that ends at each crossing, by crossing number. */
+  extraS?: (crossing: number) => number;
   /**
    * Where the tyres at the start went on. Defaults to 0 (race start). The
    * lap that ends at the first crossing after it is stint lap 0.
@@ -108,7 +110,9 @@ function build(car: GenCar, spec: GenSpec): Trajectory {
   // The lap ending at the first crossing after the tyres went on is stint
   // lap 0 (the core's convention): an out lap, or lap 1 from the grid.
   const lapTime = (crossing: number) =>
-    car.baseLapS + deg * (crossing - (Math.floor(stintStart + EPS) + 1));
+    car.baseLapS +
+    deg * (crossing - (Math.floor(stintStart + EPS) + 1)) +
+    (car.extraS?.(crossing) ?? 0);
   const pits = [...(car.pits ?? [])].sort((a, b) => a.entryAbs - b.entryAbs);
   const xs = [car.startPos];
   const ts = [t0];

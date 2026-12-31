@@ -18,8 +18,12 @@ export type {
   RaceDistance,
 } from "./fuel-strategy.js";
 export {
+  DEFAULT_RESERVE_LAPS,
+  defaultReserveLiters,
+  MIN_SAMPLE_LAPS,
   planFuel,
   playerLapsToFlag,
+  RESERVE_TOLERANCE,
   timedRaceEndSeconds,
 } from "./fuel-strategy.js";
 export type {
@@ -67,6 +71,7 @@ export type {
   LapCompletedEvent,
   LapExclusionReason,
   LapsLeft,
+  LapsLeftOptions,
   LapsLeftUnknownReason,
   LapTrackerOptions,
   LapTrackerState,
@@ -87,11 +92,14 @@ export {
   FUEL_DENSITY_RANGE,
   fuelUseRate,
   initialTrackerState,
+  knownFuelPerLap,
   LEADER_FLAG_GRACE_S,
   lapsLeft,
   median,
   noteDriverChange,
+  plannedFuelPerLap,
   playerLapTimeS,
+  RECENT_FUEL_LAPS,
   SESSION_STATE,
   stepTracker,
   stintFuelPerLap,
@@ -136,12 +144,14 @@ export {
   evaluateOvercut,
   evaluateUndercut,
   fitClassDegradation,
+  forgetRivals,
   HISTORY_LAPS,
   initialRivalState,
   MARKERS_PER_LAP,
   MAX_SAMPLE_GAP_S,
   MIN_DEGRADATION_LAPS,
   MIN_DEGRADATION_SPREAD,
+  MIN_PACE_LAPS,
   RECENT_PACE_LAPS,
   rivalGapS,
   rivalRacePosition,
@@ -150,6 +160,19 @@ export {
   TREND_SAMPLES,
   WRAP_DROP,
 } from "./rivals.js";
+export type {
+  DomainSnapshot,
+  SnapshotFrame,
+  SnapshotIdentity,
+  SnapshotRoster,
+  SnapshotSessionInfo,
+  SnapshotTires,
+} from "./snapshot.js";
+export {
+  domainSnapshot,
+  nextSnapshotTires,
+  snapshotRoster,
+} from "./snapshot.js";
 export type {
   OpponentSlots,
   SnapshotOpponent,

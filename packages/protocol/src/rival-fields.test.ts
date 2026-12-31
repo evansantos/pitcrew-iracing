@@ -89,7 +89,11 @@ describe("session info player car class", () => {
     expect(check("GT3")).toEqual([true, true]);
   });
 
-  it.each([[""], [3], [null]])("rejects %j", (value) => {
+  it("may be blank, as iRacing leaves it in some sessions", () => {
+    expect(check("")).toEqual([true, true]);
+  });
+
+  it.each([[3], [null]])("rejects %j", (value) => {
     expect(check(value)).toEqual([false, false]);
   });
 });

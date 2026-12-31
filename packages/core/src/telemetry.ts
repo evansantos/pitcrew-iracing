@@ -34,7 +34,8 @@ export interface OpponentSlots {
 }
 
 /**
- * Empty slots (lap distance -1) never become opponents.
+ * Empty slots (lap distance -1) never become opponents. The wire allows any
+ * value from -1 up, and no distance below 0 is a place on track.
  * The player's own car and the pace car are not opponents.
  * Position 0 is "not classified" and becomes null, so the sentinel stays off the UI.
  */
@@ -51,7 +52,7 @@ export function opponentsFromSlots(slots: OpponentSlots): SnapshotOpponent[] {
     if (distance === undefined || rawPosition === undefined) {
       continue;
     }
-    if (distance === -1 || carIdx === playerCarIdx || carIdx === paceCarIdx) {
+    if (distance < 0 || carIdx === playerCarIdx || carIdx === paceCarIdx) {
       continue;
     }
     opponents.push({

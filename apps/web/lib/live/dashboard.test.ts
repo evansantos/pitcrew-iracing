@@ -59,24 +59,25 @@ describe("dashboard rules", () => {
     expect(isPersonalBest(92.4, null)).toBe(false);
   });
 
-  it("counts what is left of lap-limited and timed sessions", () => {
-    expect(sessionRemaining({ laps: 20, timeSeconds: null }, 3, 100)).toEqual({
-      kind: "laps",
-      laps: 17,
-    });
-    expect(
-      sessionRemaining({ laps: null, timeSeconds: 1800 }, 3, 120.5),
-    ).toEqual({
-      kind: "time",
-      seconds: 1679,
-    });
-    expect(sessionRemaining({ laps: null, timeSeconds: 60 }, 3, 90)).toEqual({
-      kind: "time",
-      seconds: 0,
-    });
-    expect(sessionRemaining({ laps: null, timeSeconds: null }, 3, 90)).toEqual({
-      kind: "unknown",
-    });
+  it("says what the sim says is left, and nothing without it", () => {
+    const left = (timeRemainSeconds: number | null, lapsRemaining = null) =>
+      sessionRemaining({ timeRemainSeconds, lapsRemaining });
+    expect(left(180.9)).toEqual({ kind: "time", seconds: 180 });
+    expect(left(0)).toEqual({ kind: "time", seconds: 0 });
+    expect(left(null)).toEqual({ kind: "unknown" });
+    // No time limit: the sim counts down from a week.
+    expect(left(604_800)).toEqual({ kind: "unknown" });
+    expect(left(604_000)).toEqual({ kind: "unknown" });
+    // An older server sends neither.
+    expect(sessionRemaining(undefined)).toEqual({ kind: "unknown" });
+  });
+
+  it("counts laps before a time cap, and never says 0 laps", () => {
+    const left = (lapsRemaining: number) =>
+      sessionRemaining({ timeRemainSeconds: 2400, lapsRemaining });
+    expect(left(17)).toEqual({ kind: "laps", laps: 17 });
+    expect(left(1)).toEqual({ kind: "laps", laps: 1 });
+    expect(left(0)).toEqual({ kind: "unknown" });
   });
 
   it("formats a session clock", () => {

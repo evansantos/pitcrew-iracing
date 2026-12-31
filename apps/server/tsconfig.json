@@ -11,5 +11,9 @@
     "types": ["node"]
   },
   "include": ["src/**/*.ts"],
-  "exclude": ["src/**/*.test.ts", "src/db/test-database.ts"]
+  "exclude": [
+    "src/**/*.test.ts",
+    "src/**/*.race-gen.ts",
+    "src/db/test-database.ts"
+  ]
 }
