@@ -185,3 +185,15 @@ export {
   opponentsFromSlots,
   sessionLapsRemaining,
 } from "./telemetry.js";
+export type {
+  OutlineFrame,
+  OutlinePoint,
+  OutlineState,
+} from "./track-outline.js";
+export {
+  initialOutlineState,
+  OUTLINE_POINTS,
+  pointOnOutline,
+  stepOutline,
+  TRACK_OUTLINE_VERSION,
+} from "./track-outline.js";
