@@ -2,11 +2,8 @@ import type { ApiSession } from "@pitcrew/protocol";
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { hasLocale } from "next-intl";
-import {
-  getFormatter,
-  getTranslations,
-  setRequestLocale,
-} from "next-intl/server";
+import { getTranslations, setRequestLocale } from "next-intl/server";
+import { SessionStarted, SessionType } from "@/components/session-facts";
 import { Link } from "@/i18n/navigation";
 import { routing } from "@/i18n/routing";
 import { ApiUnavailableError } from "@/lib/api";
@@ -55,7 +52,6 @@ export default async function SessionsPage({
   }
   setRequestLocale(locale);
   const t = await getTranslations("sessions");
-  const format = await getFormatter();
   const loaded = await loadSessions();
 
   return (
@@ -76,13 +72,12 @@ export default async function SessionsPage({
                 <dt className="text-muted-foreground">{t("car")}</dt>
                 <dd>{session.carName}</dd>
                 <dt className="text-muted-foreground">{t("type")}</dt>
-                <dd>{session.sessionType}</dd>
+                <dd>
+                  <SessionType type={session.sessionType} />
+                </dd>
                 <dt className="text-muted-foreground">{t("started")}</dt>
                 <dd>
-                  {format.dateTime(new Date(session.startedAt), {
-                    dateStyle: "medium",
-                    timeStyle: "short",
-                  })}
+                  <SessionStarted at={session.startedAt} />
                 </dd>
               </dl>
               {session.endedAt === null && (

@@ -214,12 +214,16 @@
   },
   "spectator": {
     "metaTitle": "Watch · PitCrew",
-    "title": "Shared session"
+    "title": "Shared session",
+    "code": "Share code",
+    "codeHint": "Enter the six-character code or paste the link the driver sent you.",
+    "codeInvalid": "That isn't a share code. It has six letters and numbers, like AB23CD.",
+    "watch": "Watch"
   },
   "share": {
     "label": "Share links",
     "title": "Share this session",
-    "fuelVisible": "Anyone with this link sees fuel and laps of fuel.",
+    "whatIsVisible": "Anyone with this link sees this session live: the driver's name, car and track, speed, gear, lap, position, fuel, and the other cars and their positions.",
     "create": "Create link",
     "empty": "No share links yet.",
     "codeOnce": "Give this code to your spectator. It is shown only now:",
@@ -227,7 +231,13 @@
     "copied": "Copied",
     "revoke": "Revoke",
     "revoked": "Revoked",
-    "viewers": "{count, plural, one {# viewer} other {# viewers}}"
+    "viewers": "{count, plural, one {# viewer} other {# viewers}}",
+    "loadFailed": "Couldn't load your share links. Try again in a moment.",
+    "retry": "Try again",
+    "createFailed": "Couldn't create a link. Try again in a moment.",
+    "createRefused": "Couldn't create a link. This session has ended, or you have too many active links and need to revoke one.",
+    "revokeFailed": "Couldn't revoke the link, so it may still work. Try again in a moment.",
+    "copyFailed": "Couldn't copy the link. Select it and copy it yourself:"
   },
   "fuel": {
     "title": "Fuel",
@@ -277,7 +287,11 @@
     "codeOnce": "Enter this code in the relay. It is shown only now:",
     "empty": "No relay is paired yet.",
     "revoke": "Revoke",
-    "revoked": "Revoked"
+    "revoked": "Revoked",
+    "loadFailed": "Couldn't load your relays. Try again in a moment.",
+    "retry": "Try again",
+    "pairFailed": "Couldn't create a pairing code. Try again in a moment.",
+    "revokeFailed": "Couldn't revoke the relay, so it may still be connected. Try again in a moment."
   },
   "replay": {
     "metaTitle": "Replay · PitCrew",
@@ -300,7 +314,7 @@
     "lapFailed": "Couldn't load this lap. Try again in a moment.",
     "lapEmpty": "This lap has no recorded frames.",
     "truncated": "This lap is very long, so only its first part is shown.",
-    "bridged": "This lap has a short gap that was filled in from nearby frames, so it isn't picked as the best lap when a clean lap exists.",
+    "bridged": "This lap has a short gap that was filled in from nearby frames.",
     "loadingCompare": "Loading the comparison lap…",
     "compareFailed": "Couldn't load the comparison lap.",
     "player": "Player",
@@ -328,6 +342,7 @@
     "compareBridged": "Lap {lap} has a short gap that was filled in from nearby frames.",
     "deltaChart": "Time gained or lost against the comparison lap, by lap distance",
     "deltaSeries": "Delta to lap {lap} (s)",
+    "deltaSign": "Above zero, lap {lap} is slower than lap {compareLap}. Below zero, it's faster.",
     "comparison": "Lap comparison",
     "finalDelta": "Lap {lap} against lap {compareLap}:",
     "deltaValue": "{delta} s",
@@ -352,5 +367,10 @@
       "invalid_input": "too many of its frames are out of range",
       "truncated": "it's too long to load in full"
     }
+  },
+  "notFound": {
+    "title": "Page not found",
+    "body": "This page doesn't exist, or the link is wrong.",
+    "home": "Go to the home page"
   }
 }

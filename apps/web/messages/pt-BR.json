@@ -214,12 +214,16 @@
   },
   "spectator": {
     "metaTitle": "Assistir · PitCrew",
-    "title": "Sessão compartilhada"
+    "title": "Sessão compartilhada",
+    "code": "Código de compartilhamento",
+    "codeHint": "Digite o código de seis caracteres ou cole o link que o piloto enviou.",
+    "codeInvalid": "Isso não é um código de compartilhamento. Ele tem seis letras e números, como AB23CD.",
+    "watch": "Assistir"
   },
   "share": {
     "label": "Links de compartilhamento",
     "title": "Compartilhar esta sessão",
-    "fuelVisible": "Quem tiver este link vê o combustível e as voltas de combustível.",
+    "whatIsVisible": "Quem tiver este link vê esta sessão ao vivo: o nome do piloto, o carro e a pista, a velocidade, a marcha, a volta, a posição, o combustível, e os outros carros e suas posições.",
     "create": "Criar link",
     "empty": "Nenhum link ainda.",
     "codeOnce": "Passe este código a quem vai assistir. Ele aparece só agora:",
@@ -227,7 +231,13 @@
     "copied": "Copiado",
     "revoke": "Revogar",
     "revoked": "Revogado",
-    "viewers": "{count, plural, one {# espectador} other {# espectadores}}"
+    "viewers": "{count, plural, one {# espectador} other {# espectadores}}",
+    "loadFailed": "Não foi possível carregar seus links. Tente de novo em instantes.",
+    "retry": "Tentar de novo",
+    "createFailed": "Não foi possível criar o link. Tente de novo em instantes.",
+    "createRefused": "Não foi possível criar o link. Esta sessão terminou, ou você tem links ativos demais e precisa revogar um.",
+    "revokeFailed": "Não foi possível revogar o link, então ele ainda pode funcionar. Tente de novo em instantes.",
+    "copyFailed": "Não foi possível copiar o link. Selecione e copie você mesmo:"
   },
   "fuel": {
     "title": "Combustível",
@@ -277,7 +287,11 @@
     "codeOnce": "Digite este código no relay. Ele aparece só agora:",
     "empty": "Nenhum relay pareado ainda.",
     "revoke": "Revogar",
-    "revoked": "Revogado"
+    "revoked": "Revogado",
+    "loadFailed": "Não foi possível carregar seus relays. Tente de novo em instantes.",
+    "retry": "Tentar de novo",
+    "pairFailed": "Não foi possível criar um código de pareamento. Tente de novo em instantes.",
+    "revokeFailed": "Não foi possível revogar o relay, então ele ainda pode estar conectado. Tente de novo em instantes."
   },
   "replay": {
     "metaTitle": "Replay · PitCrew",
@@ -300,7 +314,7 @@
     "lapFailed": "Não foi possível carregar esta volta. Tente de novo em instantes.",
     "lapEmpty": "Esta volta não tem quadros gravados.",
     "truncated": "Esta volta é muito longa, então só a primeira parte aparece.",
-    "bridged": "Esta volta tem um trecho curto preenchido a partir dos quadros vizinhos, então ela não é escolhida como melhor volta quando existe uma volta limpa.",
+    "bridged": "Esta volta tem um trecho curto preenchido a partir dos quadros vizinhos.",
     "loadingCompare": "Carregando a volta de comparação…",
     "compareFailed": "Não foi possível carregar a volta de comparação.",
     "player": "Reprodução",
@@ -328,6 +342,7 @@
     "compareBridged": "A volta {lap} tem um trecho curto preenchido a partir dos quadros vizinhos.",
     "deltaChart": "Tempo ganho ou perdido contra a volta de comparação, pela distância na volta",
     "deltaSeries": "Diferença para a volta {lap} (s)",
+    "deltaSign": "Acima de zero, a volta {lap} é mais lenta que a volta {compareLap}. Abaixo de zero, é mais rápida.",
     "comparison": "Comparação de voltas",
     "finalDelta": "Volta {lap} contra a volta {compareLap}:",
     "deltaValue": "{delta} s",
@@ -352,5 +367,10 @@
       "invalid_input": "quadros demais dela estão fora do intervalo",
       "truncated": "ela é longa demais para carregar inteira"
     }
+  },
+  "notFound": {
+    "title": "Página não encontrada",
+    "body": "Esta página não existe ou o link está errado.",
+    "home": "Ir para o início"
   }
 }
