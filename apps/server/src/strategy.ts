@@ -209,8 +209,10 @@ function rivalInfoFrom(
       playerCarIdx: info.player.carIdx,
       cars,
       playerClass: playerClassFrom(info),
-      // "unknown" is read as a race, as before the type was used here.
-      isRace: info.session.type === "race" || info.session.type === "unknown",
+      // The cars are still ranked as in a race while the type is unknown, but
+      // no pit call is made.
+      isRace:
+        info.session.type === "unknown" ? null : info.session.type === "race",
     },
     entries,
     names,

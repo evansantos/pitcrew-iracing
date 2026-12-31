@@ -1490,7 +1490,7 @@ describe("when a pit call can be used", () => {
   const undercut = (
     extra: Partial<RivalFrame> = {},
     options = {},
-    isRace?: boolean,
+    isRace?: boolean | null,
   ) =>
     ok(
       rivalReport(
@@ -1555,9 +1555,6 @@ describe("when a pit call can be used", () => {
 
   it("needs this lap, the lap the car ahead stays out and its out lap", () => {
     expect(undercut({}, { lapsRemaining: 3 })).toMatchObject({ viable: true });
-    expect(undercut({}, { lapsRemaining: null })).toMatchObject({
-      viable: true,
-    });
     for (const lapsRemaining of [2, 1, 0]) {
       expect(undercut({}, { lapsRemaining })).toEqual(
         withheld("too_few_laps_left"),
@@ -1566,6 +1563,26 @@ describe("when a pit call can be used", () => {
     expect(undercut({ SessionFlags: 0x0002 })).toEqual(
       withheld("too_few_laps_left"),
     );
+  });
+
+  it("withholds it when it isn't known how much of the race is left", () => {
+    expect(undercut({}, { lapsRemaining: null })).toEqual(
+      withheld("distance_unknown"),
+    );
+    // The white flag tells enough.
+    expect(undercut({ SessionFlags: 0x0002 }, { lapsRemaining: null })).toEqual(
+      withheld("too_few_laps_left"),
+    );
+  });
+
+  it("withholds it, and still ranks the cars, when the session's type is unknown", () => {
+    expect(undercut({}, { lapsRemaining: 20 }, null)).toEqual(
+      withheld("session_type_unknown"),
+    );
+    const report = (isRace: boolean | null) =>
+      ok(rivalReport(before, { ...context, isRace }, { lapsRemaining: 20 }));
+    expect(report(null).player).toEqual(report(true).player);
+    expect(report(null).rivals).toEqual(report(true).rivals);
   });
 
   it("offers no longer window than the race has laps for", () => {
