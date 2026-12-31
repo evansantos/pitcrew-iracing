@@ -244,8 +244,10 @@ function rivalInfoFrom(
       playerCarIdx: info.player.carIdx,
       cars,
       playerClass: playerClassFrom(info),
-      // "unknown" is read as a race, as before the type was used here.
-      isRace: info.session.type === "race" || info.session.type === "unknown",
+      // The cars are still ranked as in a race while the type is unknown, but
+      // no pit call is made.
+      isRace:
+        info.session.type === "unknown" ? null : info.session.type === "race",
     },
     sessionNum: info.session.num,
     entries,
@@ -282,7 +284,12 @@ function rivalsBlock(
   state: SessionStrategy,
   frame: RawSdkFrame,
 ): StrategyPayload["rivals"] {
-  if (state.rivalInfo === null) {
+  // After a session change the frames can come before their session info. The
+  // cars, classes and names of the last one say nothing about these slots.
+  if (
+    state.rivalInfo === null ||
+    state.rivalInfo.sessionNum !== frame.SessionNum
+  ) {
     return { status: "insufficient_data", reason: "no_session_info" };
   }
   const distance = sessionLapsLeft(state, frame);
@@ -668,6 +675,7 @@ function fuelBlock(state: SessionStrategy, frame: RawSdkFrame): FuelBlock {
     canFinish: result.stops.length === 0,
     reachesFlag: result.dryOnLap === null,
     reserveLiters: result.reserveLiters,
+    reserveShortLiters: result.reserveShortLiters,
     dryBeforeNextPit: result.dryBeforeNextPit,
     assumptions: [...assumptions],
     ...extra,
