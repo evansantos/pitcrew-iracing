@@ -18,7 +18,8 @@
  *
  * Generated races keep the player behind the leader so the flag can be
  * out while the player still has to cross. Before the flag, the
- * lap-limited reference follows the leader's count. Pit and tow are
+ * lap-limited reference is the leader's count, or the player's own
+ * crossings to the leader's finish when that is more. Pit and tow are
  * chaos-only and feed the no-throw property. EVA-106 spreads event
  * times, slows cars under caution, and asserts coverage of the #61
  * late-finish hold, same-time flag changes, and session changes that
