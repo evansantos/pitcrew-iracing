@@ -76,6 +76,8 @@ function OpponentsReady({ rivals }: { rivals: OkRivals }) {
   const lastLapS = useLive(selectLastLapSeconds);
   const bestLapS = useLive(selectBestLapSeconds);
   const [carClass, setCarClass] = useState("all");
+  const oldAge = useOldPlanAge(useLive(selectStrategySentAt));
+  const dimmed = oldAge !== null;
 
   const rows = useMemo(
     () =>
@@ -105,6 +107,7 @@ function OpponentsReady({ rivals }: { rivals: OkRivals }) {
 
   return (
     <div className="flex flex-col gap-4">
+      <OldPlanNotice age={oldAge} />
       {classes.length > 2 ? (
         <fieldset className="flex flex-wrap gap-2">
           <legend className="sr-only">{t("classFilter")}</legend>
@@ -131,7 +134,12 @@ function OpponentsReady({ rivals }: { rivals: OkRivals }) {
         <p className="text-sm text-muted-foreground">{t("empty")}</p>
       ) : (
         <div className="overflow-x-auto">
-          <table className="w-full min-w-[40rem] border-collapse text-sm">
+          <table
+            className={cn(
+              "w-full min-w-[40rem] border-collapse text-sm",
+              dimmed && "text-muted-foreground",
+            )}
+          >
             <thead>
               <tr className="border-b text-left text-xs text-muted-foreground">
                 <th className="py-2 pr-2 font-semibold">
@@ -163,7 +171,6 @@ function OpponentsReady({ rivals }: { rivals: OkRivals }) {
                   key={row.carIdx}
                   row={row}
                   locale={locale}
-                  multiClass={multiClass}
                   you={t("you")}
                   inPit={t("inPit")}
                   none={t("none")}
@@ -175,7 +182,11 @@ function OpponentsReady({ rivals }: { rivals: OkRivals }) {
         </div>
       )}
 
-      <ManeuverNotes undercut={rivals.undercut} overcut={rivals.overcut} />
+      <ManeuverNotes
+        undercut={rivals.undercut}
+        overcut={rivals.overcut}
+        dimmed={dimmed}
+      />
     </div>
   );
 }
@@ -185,7 +196,6 @@ function sameRow(prev: OpponentRow, next: OpponentRow): boolean {
     prev.carIdx === next.carIdx &&
     prev.carClass === next.carClass &&
     prev.classPosition === next.classPosition &&
-    prev.overallPosition === next.overallPosition &&
     prev.carNumber === next.carNumber &&
     prev.label === next.label &&
     prev.isPlayer === next.isPlayer &&
@@ -203,7 +213,6 @@ const OpponentTableRow = memo(
   function OpponentTableRow({
     row,
     locale,
-    multiClass,
     you,
     inPit,
     none,
@@ -211,7 +220,6 @@ const OpponentTableRow = memo(
   }: {
     row: OpponentRow;
     locale: string;
-    multiClass: boolean;
     you: string;
     inPit: string;
     none: string;
@@ -230,9 +238,7 @@ const OpponentTableRow = memo(
           row.isPlayer && "bg-primary/10",
         )}
       >
-        <td className="py-1.5 pr-2 tabular-nums">
-          {multiClass ? row.classPosition : row.overallPosition}
-        </td>
+        <td className="py-1.5 pr-2 tabular-nums">{row.classPosition}</td>
         <td className="py-1.5 pr-2 font-mono text-xs">{row.carNumber}</td>
         <td className="py-1.5 pr-2">
           <span className={cn(row.isPlayer && "font-semibold")}>
@@ -259,7 +265,6 @@ const OpponentTableRow = memo(
   },
   (prev, next) =>
     prev.locale === next.locale &&
-    prev.multiClass === next.multiClass &&
     prev.you === next.you &&
     prev.inPit === next.inPit &&
     prev.none === next.none &&
@@ -270,25 +275,45 @@ const OpponentTableRow = memo(
 function ManeuverNotes({
   undercut,
   overcut,
+  dimmed,
 }: {
   undercut: Maneuver;
   overcut: Maneuver;
+  dimmed: boolean;
 }) {
   const t = useTranslations("opponents");
-  const oldAge = useOldPlanAge(useLive(selectStrategySentAt));
-  const dimmed = oldAge !== null;
   return (
     <div className="grid gap-3 border-t pt-3 sm:grid-cols-2">
-      <OldPlanNotice age={oldAge} />
+      <h3 className="flex items-center gap-2 text-sm font-semibold sm:col-span-2">
+        {t("pitCalls")}
+        <span className="rounded border px-1.5 py-0.5 text-xs font-medium text-muted-foreground">
+          {t("experimental")}
+        </span>
+      </h3>
       <ManeuverCard kind="undercut" maneuver={undercut} dimmed={dimmed} />
       <ManeuverCard kind="overcut" maneuver={overcut} dimmed={dimmed} />
-      <p className="text-xs text-muted-foreground sm:col-span-2">
-        {t("undercutPenalty")}
-      </p>
-      <p className="text-xs text-muted-foreground sm:col-span-2">
-        {t("overcutPenalty")}
-      </p>
+      <PenaltyNote kind="undercut" maneuver={undercut} />
+      <PenaltyNote kind="overcut" maneuver={overcut} />
     </div>
+  );
+}
+
+/** What the gain says about the cold-tyre out lap. Nothing without a gain. */
+function PenaltyNote({
+  kind,
+  maneuver,
+}: {
+  kind: "undercut" | "overcut";
+  maneuver: Maneuver;
+}) {
+  const t = useTranslations("opponents");
+  if (maneuver.status !== "ok") {
+    return null;
+  }
+  return (
+    <p className="text-xs text-muted-foreground sm:col-span-2">
+      {t(maneuver.outLapPenaltyS > 0 ? `${kind}Penalty` : `${kind}NoPenalty`)}
+    </p>
   );
 }
 
@@ -300,8 +325,8 @@ function OldPlanNotice({ age }: { age: number | null }) {
     <p
       className={
         shown === null
-          ? "sr-only sm:col-span-2"
-          : "rounded-lg border px-4 py-2 text-sm font-medium sm:col-span-2"
+          ? "sr-only"
+          : "rounded-lg border px-4 py-2 text-sm font-medium"
       }
     >
       {shown === null

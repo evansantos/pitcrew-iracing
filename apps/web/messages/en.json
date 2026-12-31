@@ -152,6 +152,8 @@
     "inPit": "Pit",
     "none": "—",
     "noLap": "--:--.---",
+    "pitCalls": "Pit calls",
+    "experimental": "Experimental",
     "undercut": "Undercut",
     "overcut": "Overcut",
     "viable": "Viable",
@@ -159,20 +161,26 @@
     "gain": "Gain {gain}",
     "undercutPenalty": "Undercut: you pit this lap. The out-lap penalty is taken off your gain.",
     "overcutPenalty": "Overcut: you stay out. The out-lap penalty is added to the car ahead's out lap.",
+    "undercutNoPenalty": "Undercut: you pit this lap. No out-lap loss is included, so your real gain will be smaller.",
+    "overcutNoPenalty": "Overcut: you stay out. No out-lap loss is included for the car ahead.",
     "maneuverReason": {
       "player_not_classified": "You are not classified yet.",
       "no_car_ahead": "No car ahead in class.",
       "no_gap": "No gap to the car ahead yet.",
-      "no_degradation_model": "Not enough laps yet to model tyre drop-off.",
-      "no_pace": "Need recent pace for both cars.",
-      "stint_unknown": "The current stint start was not seen."
+      "no_degradation_model": "Not enough steady laps for a reliable call.",
+      "no_pace": "Need more steady laps from both cars.",
+      "stint_unknown": "The current stint start was not seen.",
+      "not_racing": "Pit calls work only while a race is running.",
+      "caution": "No pit call under caution.",
+      "in_pits": "You or the car ahead is on pit road.",
+      "too_few_laps_left": "Too few laps left to make it work."
     },
     "lastUpdate": {
       "second": "Last update {count, plural, one {# second} other {# seconds}} ago.",
       "minute": "Last update {count, plural, one {# minute} other {# minutes}} ago.",
       "hour": "Last update {count, plural, one {# hour} other {# hours}} ago."
     },
-    "outOfDate": "The pit calls may be out of date."
+    "outOfDate": "Gaps and pit calls may be out of date."
   },
   "trackMap": {
     "title": "Track map",

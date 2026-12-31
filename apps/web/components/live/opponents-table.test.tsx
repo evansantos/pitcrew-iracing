@@ -358,6 +358,73 @@ describe("OpponentsTable", () => {
     [
       "en",
       "Opponents",
+      "Experimental",
+      /you pit this lap. No out-lap loss is included/,
+      /you stay out. No out-lap loss is included for the car ahead/,
+      /penalty is/,
+    ],
+    [
+      "pt-BR",
+      "Adversários",
+      "Experimental",
+      /você para nesta volta. Nenhuma perda na volta de saída está incluída/,
+      /você permanece na pista. Nenhuma perda na volta de saída está incluída/,
+      /penalidade/,
+    ],
+  ] as const)(
+    "says a gain without a penalty has no out-lap loss in it, and labels calls experimental, in %s",
+    (locale, region, label, undercutText, overcutText, penaltyText) => {
+      const store = setup(locale);
+      const call = {
+        status: "ok",
+        targetCarIdx: 1,
+        laps: 1,
+        gainS: 2.2,
+        intervalS: 1.5,
+        deficitAfterS: -0.7,
+        viable: true,
+        smallestViableLaps: 1,
+        sameLap: true,
+        outLapPenaltyS: 0,
+        marginS: 0.5,
+        assumptions: ["equal_pit_loss", "out_lap_penalty_input"],
+      };
+      feed(
+        store,
+        strategyWith(
+          1,
+          okRivals([rival(1)], { undercut: call, overcut: call }),
+        ),
+      );
+      const opponents = table(region);
+      expect(opponents.getByText(label)).toBeTruthy();
+      expect(opponents.getByText(undercutText)).toBeTruthy();
+      expect(opponents.getByText(overcutText)).toBeTruthy();
+      expect(opponents.queryByText(penaltyText)).toBeNull();
+    },
+  );
+
+  it.each([
+    ["en", "Opponents", "No pit call under caution."],
+    ["pt-BR", "Adversários", "Sem chamada de box sob bandeira amarela."],
+  ] as const)(
+    "says why a pit call is withheld in %s",
+    (locale, region, text) => {
+      const store = setup(locale);
+      const undercut = {
+        status: "insufficient_data",
+        reason: "caution",
+        targetCarIdx: 1,
+      };
+      feed(store, strategyWith(1, okRivals([rival(1)], { undercut })));
+      expect(table(region).getByText(text)).toBeTruthy();
+    },
+  );
+
+  it.each([
+    [
+      "en",
+      "Opponents",
       "Last",
       "Best",
       "Pace",
@@ -471,6 +538,27 @@ describe("OpponentsTable", () => {
     },
   );
 
+  it("numbers a single-class field by class position, in that order", () => {
+    // Car 1 passed car 2 since the line: the overall positions lag.
+    const store = setup();
+    feed(
+      store,
+      strategyWith(
+        1,
+        okRivals(
+          [
+            rival(1, { classPosition: 1, overallPosition: 2 }),
+            rival(2, { classPosition: 2, overallPosition: 1 }),
+          ],
+          { player: standing(0, { classPosition: 3, overallPosition: 3 }) },
+        ),
+      ),
+    );
+    const rows = table().getAllByRole("row").slice(1);
+    expect(rows.map((row) => cell(row, "Pos"))).toEqual(["1", "2", "3"]);
+    expect(rows.map((row) => cell(row, "#")).slice(0, 2)).toEqual(["11", "12"]);
+  });
+
   it("falls back to All when the selected class leaves the field", () => {
     const store = setup();
     act(() => {
@@ -551,16 +639,42 @@ describe("OpponentsTable when strategy messages stop", () => {
     const store = setup();
     feed(store, sent(1));
     expect(table().getByText(/Viable/)).toBeTruthy();
-    expect(table().queryByText(/The pit calls may be out of date/)).toBeNull();
+    expect(
+      table().queryByText(/Gaps and pit calls may be out of date/),
+    ).toBeNull();
 
     act(() => {
       vi.advanceTimersByTime(11_000);
     });
     expect(table().getByText(/Viable/)).toBeTruthy();
-    expect(table().getByText(/The pit calls may be out of date/)).toBeTruthy();
+    expect(
+      table().getByText(/Gaps and pit calls may be out of date/),
+    ).toBeTruthy();
 
     feed(store, sent(2));
     expect(table().getByText(/Viable/)).toBeTruthy();
-    expect(table().queryByText(/The pit calls may be out of date/)).toBeNull();
+    expect(
+      table().queryByText(/Gaps and pit calls may be out of date/),
+    ).toBeNull();
+  });
+
+  it("marks the whole table old: notice above it and dimmed, until a fresh message", () => {
+    const store = setup();
+    feed(store, sent(1));
+    const tableEl = table().getByRole("table");
+    expect(tableEl.className).not.toContain("text-muted-foreground");
+
+    act(() => {
+      vi.advanceTimersByTime(11_000);
+    });
+    expect(tableEl.className).toContain("text-muted-foreground");
+    const notice = table().getByText(/Gaps and pit calls may be out of date/);
+    expect(
+      notice.compareDocumentPosition(tableEl) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    feed(store, sent(2));
+    expect(tableEl.className).not.toContain("text-muted-foreground");
   });
 });
