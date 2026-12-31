@@ -127,6 +127,7 @@
       "hour": "Última atualização há {count, plural, one {# hora} other {# horas}}."
     },
     "notLive": "Esta página não está ao vivo agora. Ela mostra os últimos dados recebidos.",
+    "infoUnreadable": "Esta página não consegue ler os últimos detalhes da sessão. A pista, o carro e os nomes dos pilotos podem faltar ou estar desatualizados. Recarregue a página se isto continuar.",
     "ended": {
       "session_ended": "Esta sessão terminou.",
       "share_revoked": "O dono parou de compartilhar esta sessão.",
