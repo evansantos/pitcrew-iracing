@@ -14,6 +14,7 @@ import {
 } from "./db/records.js";
 import { startTestDatabase } from "./db/test-database.js";
 import { INGEST_CLOSE } from "./ingest.js";
+import { LIVE_CLOSE } from "./live.js";
 import { MemoryObjectStore } from "./object-store.js";
 import { readRecordingLines } from "./recording.js";
 
@@ -608,6 +609,52 @@ describe("live view, share links and deletion follow the recording", () => {
       plans(spectator.received).length > 0 ? true : null,
     );
     expect(spectator.received[0]?.payload.session?.type).toBe("race");
+  });
+
+  it("ends a spectator's view, and their code, when their event starts over", async () => {
+    const test = await rig();
+    const session = await test.relaySession("race");
+    const relay = await test.relay(session);
+    relay.info(2, "race");
+    for (const lap of [1, 5, 9]) {
+      relay.frame(2, lap, lap * 90);
+    }
+    await test.openSession("race");
+    const { code } = (
+      await test.api("POST", `/api/sessions/${session}/share-links`)
+    ).json();
+    const spectator = await test.watch("/share/live-ticket", { code });
+    const owner = await test.watch(`/api/sessions/${session}/live-ticket`);
+    await waitFor(async () =>
+      plans(spectator.received).length > 0 ? true : null,
+    );
+
+    // The same relay, still under the id of the recording that just ended.
+    relay.frame(2, 1, 5);
+    const again = await waitFor(async () => {
+      const list = (await test.api("GET", "/api/sessions")).json().sessions as {
+        id: string;
+        endedAt: string | null;
+      }[];
+      return (
+        list.find((row) => row.endedAt === null && row.id !== session)?.id ??
+        null
+      );
+    });
+    await waitFor(async () => (spectator.closed.length > 0 ? true : null));
+    expect(spectator.closed).toEqual([LIVE_CLOSE.sessionEnded]);
+    const seen = spectator.received.length;
+    const shown = owner.received.length;
+    for (let i = 0; i < 5; i += 1) {
+      relay.frame(2, 1, 6 + i);
+    }
+    // The owner's page goes on with their relay.
+    await waitFor(async () => (owner.received.length > shown ? true : null));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(spectator.received).toHaveLength(seen);
+    expect((await test.watch("/share/live-ticket", { code })).status).toBe(404);
+    const links = await test.api("GET", `/api/sessions/${again}/share-links`);
+    expect(links.json().links).toEqual([]);
   });
 
   it("does not open a later evening to an earlier evening's code", async () => {

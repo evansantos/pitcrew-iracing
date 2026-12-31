@@ -101,6 +101,40 @@ describe("LiveHub", () => {
     return socket;
   }
 
+  it("gives a spectator no stream just because it runs under their session's id", () => {
+    const live = hub();
+    const connected = new Set(["relay-a", "relay-b"]);
+    live.isRelayConnected = (id) => connected.has(id);
+    // Both relays record the practice, which has relay-a's own id.
+    live.follow("relay-a", "relay-a", "practice");
+    live.follow("relay-b", "relay-a", "practice");
+    const spectator = new FakeSocket();
+    live.attach(
+      spectator,
+      {
+        userId: "user-1",
+        sessionId: "relay-a",
+        shareLink: { id: "link", maxViewers: 5, expiresAt: Date.now() + 1e6 },
+      },
+      silentLog,
+    );
+    const owner = viewer(live, "relay-a");
+
+    // relay-a goes into the race. The code stays with the practice.
+    live.follow("relay-a", "race", "race");
+    live.publish(message("lapEvent", "relay-b", 0));
+    expect(spectator.types()).toEqual(["event.lap"]);
+    // The practice has no relay left, and relay-a is still there.
+    connected.delete("relay-b");
+    live.relayClosed();
+    live.publish(message("lapEvent", "relay-a", 0));
+    expect(spectator.types()).toEqual(["event.lap"]);
+    expect(owner.types().filter((type) => type === "event.lap")).toHaveLength(
+      2,
+    );
+    live.closeAll();
+  });
+
   it("sends a viewer only its own session's messages", () => {
     const live = hub();
     const mine = viewer(live, "session-a");

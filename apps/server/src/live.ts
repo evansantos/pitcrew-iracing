@@ -230,6 +230,10 @@ export class LiveHub {
    * `recordingId`, for the event `key`. Viewers who opened that recording
    * then watch that relay, including any who were there before it. Returns
    * what the relay recorded before, or null when that is not known.
+   *
+   * The owner's page follows its relay. A spectator was invited to an event,
+   * so they go on into the next one only while their link does: not when the
+   * same event starts over, which ends what they were invited to.
    */
   follow(
     relaySessionId: string,
@@ -241,17 +245,24 @@ export class LiveHub {
     this.recordings.delete(relaySessionId);
     this.recordings.set(relaySessionId, { recordingId, key });
     const state = this.stateFor(relaySessionId, this.now());
+    const startsOver = previous !== null && previous.key === key;
     // The owner's page stays with the relay it shows, so it is still with the
-    // race when another relay takes that over. Spectators move only with
-    // their link, in `followShareLinks`.
+    // race when another relay takes that over.
     const left = [relaySessionId, previous?.recordingId];
-    for (const viewer of state.viewers) {
+    for (const viewer of [...state.viewers]) {
       if (
-        viewer.shareLinkId === null &&
-        left.includes(viewer.followedSessionId) &&
-        !this.recordedByOther(viewer.followedSessionId, relaySessionId)
+        viewer.followedSessionId === recordingId ||
+        !left.includes(viewer.followedSessionId) ||
+        this.recordedByOther(viewer.followedSessionId, relaySessionId)
       ) {
+        continue;
+      }
+      if (viewer.shareLinkId === null || !startsOver) {
+        // `ShareLinkMoves` moves the link itself in the same cases.
         viewer.followedSessionId = recordingId;
+      } else {
+        this.drop(viewer);
+        viewer.socket.close(LIVE_CLOSE.sessionEnded, "session_ended");
       }
     }
     this.reroute();
@@ -302,11 +313,15 @@ export class LiveHub {
 
   /**
    * The relay session a viewer of `sessionId` watches: a connected relay that
-   * records into it, its own one first. Then the session's own relay, for a
-   * page opened in practice whose relay moved on to the race. Then the last
-   * relay that recorded it, for its latest values.
+   * records into it, its own one first. Then the session's own relay, for the
+   * owner's page opened in practice whose relay moved on to the race. Then the
+   * last relay that recorded it, for its latest values.
+   *
+   * A relay session starts out with the id of its first recording. That is no
+   * invitation to what the relay records later, so a spectator gets the
+   * relay's stream only while it records what they follow.
    */
-  private roomFor(sessionId: string): string {
+  private roomFor(sessionId: string, isSpectator: boolean): string {
     let last: string | null = null;
     let connected: string | null = null;
     for (const [relay, fed] of this.recordings) {
@@ -321,6 +336,10 @@ export class LiveHub {
     if (connected !== null) {
       return connected;
     }
+    const movedOn = this.recordingFor(sessionId) !== sessionId;
+    if (isSpectator && movedOn) {
+      return last ?? `${sessionId}#left`;
+    }
     return this.isRelayConnected(sessionId) ? sessionId : (last ?? sessionId);
   }
 
@@ -329,7 +348,10 @@ export class LiveHub {
     const changed = new Set<string>();
     for (const [room, state] of [...this.sessions]) {
       for (const viewer of [...state.viewers]) {
-        const next = this.roomFor(viewer.followedSessionId);
+        const next = this.roomFor(
+          viewer.followedSessionId,
+          viewer.shareLinkId !== null,
+        );
         if (next === room) {
           continue;
         }
@@ -361,7 +383,7 @@ export class LiveHub {
 
   /** How many viewers, owner tabs and spectators, are watching a session right now. */
   viewerCount(sessionId: string): number {
-    return this.sessions.get(this.roomFor(sessionId))?.viewers.size ?? 0;
+    return this.sessions.get(this.roomFor(sessionId, false))?.viewers.size ?? 0;
   }
 
   /** How many spectators are watching through one share link right now. */
@@ -427,7 +449,7 @@ export class LiveHub {
       socket.close(LIVE_CLOSE.shareExpired, "share_expired");
       return false;
     }
-    const room = this.roomFor(grant.sessionId);
+    const room = this.roomFor(grant.sessionId, share !== null);
     const state = this.stateFor(room, now);
     if (!this.hasRoom(state, grant, share)) {
       this.counts.refusedViewers += 1;

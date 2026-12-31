@@ -238,10 +238,10 @@ export async function buildServer(
     // behind when another relay still records what it was made for, and when
     // the same event starts over: that recording may have been an earlier
     // evening's, reused, and its spectators were not invited to this one.
-    const left = [relaySessionId];
-    if (previous !== null && previous.key !== key) {
-      left.push(previous.recordingId);
+    if (previous?.key === key) {
+      return;
     }
+    const left = [relaySessionId, ...(previous ? [previous.recordingId] : [])];
     const from = left.filter((id) => !hub.recordedByOther(id, relaySessionId));
     shareMoves.move(ownerUserId, from, recordingId);
   };

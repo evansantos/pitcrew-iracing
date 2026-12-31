@@ -77,20 +77,20 @@ There is no sim reader in this tree. A paired relay (outside the repo) opens
    (`apps/server/src/snapshot.ts`) turns each new raw frame plus the latest
    `session.info` into `domain.snapshot`, using `domainSnapshot` in
    `packages/core/src/snapshot.ts`. Nothing is sent before the
-   `session.info` whose `session.num` is the frame's `SessionNum`, so no name
-   carries over to the next session. A car that it does not name is left out, because the
-   wire cannot identify the pace car. The mapping is not yet checked
-   against a real recording (EVA-9, EVA-16). The relay streams under one
-   session id while each event records into its own row. Viewers of either
-   row watch the relay that feeds it (`LiveHub.follow`), and share links
-   move with the recording. Its optional `session` block carries the sim's
-   own time and laps left; web shows those and derives no clock. The
-   browser checks live messages with `parseWireMessage`
+   `session.info` whose `session.num` is the frame's `SessionNum`, so no
+   name carries over to the next session. A car that it does not name is
+   left out, because the wire cannot identify the pace car. The mapping is
+   not yet checked against a real recording (EVA-9, EVA-16). The relay
+   streams under one session id while each event records into its own row.
+   Viewers of either row watch the relay that feeds it (`LiveHub.follow`),
+   and share links move with the recording. Its optional `session` block
+   carries the sim's own time and laps left; web shows those and derives no
+   clock. The browser checks live messages with `parseWireMessage`
    (`apps/web/lib/live/connection.ts`), and dates them on the viewer's
-   clock. Use `useNotLive` or `useLiveNow`
-   (`apps/web/lib/live/plan-age.ts`) for anything that shows the car, so it
-   does not look live once it is old. Message objects are strict, so deploy
-   web before the server when a wire schema gains a field.
+   clock. Use `useNotLive` or `useLiveNow` (`apps/web/lib/live/plan-age.ts`)
+   for anything that shows the car, so it does not look live once it is old.
+   Message objects are strict, so deploy web before the server when a wire
+   schema gains a field.
 5. **Replay.** The replay page reads `GET /api/sessions/:id/frames`. The
    page schema leaves `frames` as `unknown[]`
    (`packages/protocol/src/api.ts`). `apps/web/lib/api.ts` keeps
@@ -316,8 +316,9 @@ answers 409: the relay needs that row to reconnect.
 A share code moves with one relay session to the next event, and spectators
 who are already watching move with it (`ShareLinkMoves`, one move at a time
 per owner). It stays where it is when another connected relay still records
-there, and when the same event starts over (a Lap-restart split of a reused
-recording).
+there, and when the same event starts over (a Lap-restart split). Spectators
+who are watching then get "session ended": the relay's session id can be the
+old recording's id, and that is no invitation to the new one.
 
 What waits is bounded when a message comes in (`admit` in `recording.ts`),
 per socket and over all relays, so slow storage cannot fill the memory. A
