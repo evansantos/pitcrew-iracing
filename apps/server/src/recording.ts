@@ -1263,6 +1263,17 @@ export class SessionRecorder {
     return this.splitBySocket.size;
   }
 
+  /**
+   * Test-only: how many recording epochs and epoch holds this recorder
+   * still keeps. Production code does not call this.
+   */
+  debugCounts(): { recordingEpoch: number; recordingEpochHolds: number } {
+    return {
+      recordingEpoch: this.recordingEpoch.size,
+      recordingEpochHolds: this.recordingEpochHolds.size,
+    };
+  }
+
   private async finish(
     ownerUserId: string,
     sessionId: string,

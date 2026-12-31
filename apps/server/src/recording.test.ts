@@ -3,7 +3,7 @@ import { gunzipSync, gzipSync } from "node:zlib";
 import { CURRENT_PROTOCOL_VERSION, parseWireMessage } from "@pitcrew/protocol";
 import type { FastifyBaseLogger } from "fastify";
 import postgres from "postgres";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { buildServer } from "./app.js";
 import type { AuthVerifier } from "./auth.js";
 import { InvalidTokenError } from "./auth.js";
@@ -146,13 +146,26 @@ function sessionPayload(message: RelayMessage) {
 }
 
 function recordingEpochSize(recorder: SessionRecorder): number {
-  return (recorder as unknown as { recordingEpoch: Map<string, number> })
-    .recordingEpoch.size;
+  return recorder.debugCounts().recordingEpoch;
 }
 
 function recordingEpochHoldSize(recorder: SessionRecorder): number {
-  return (recorder as unknown as { recordingEpochHolds: Map<string, number> })
-    .recordingEpochHolds.size;
+  return recorder.debugCounts().recordingEpochHolds;
+}
+
+type RecorderFinish = (
+  ownerUserId: string,
+  sessionId: string,
+  exceptWork?: Promise<void>,
+) => Promise<void>;
+
+function spyOnRecorderFinish(recorder: SessionRecorder) {
+  const target = recorder as unknown as { finish: RecorderFinish };
+  const originalFinish = target.finish.bind(recorder);
+  return {
+    originalFinish,
+    spy: vi.spyOn(target, "finish"),
+  };
 }
 
 function ingested(
@@ -2227,26 +2240,14 @@ describe("session recordings", () => {
     );
     await recorder.settled();
 
-    const proto = SessionRecorder.prototype as unknown as {
-      finish: (
-        ownerUserId: string,
-        sessionId: string,
-        exceptWork?: Promise<void>,
-      ) => Promise<void>;
-    };
-    const originalFinish = proto.finish;
+    const { originalFinish, spy: finishSpy } = spyOnRecorderFinish(recorder);
     let sharedFinishes = 0;
-    proto.finish = async function (
-      this: SessionRecorder,
-      ownerUserId: string,
-      sessionId: string,
-      exceptWork?: Promise<void>,
-    ) {
+    finishSpy.mockImplementation(async (ownerUserId, sessionId, exceptWork) => {
       if (sessionId === session.id) {
         sharedFinishes += 1;
       }
-      return originalFinish.call(this, ownerUserId, sessionId, exceptWork);
-    };
+      return originalFinish(ownerUserId, sessionId, exceptWork);
+    });
 
     try {
       heldLookup.arm();
@@ -2292,7 +2293,7 @@ describe("session recordings", () => {
       const open = rows.filter((row) => row.endedAt === null);
       expect(open.length).toBeGreaterThan(0);
     } finally {
-      proto.finish = originalFinish;
+      finishSpy.mockRestore();
       heldLookup.release();
     }
   }, 15_000);
