@@ -130,7 +130,8 @@ Never plan fewer laps than the driver still needs.
   three green laps. `canFinish` means that the plan has no stop: the
   reserve is met, give or take a fifth of it (`RESERVE_TOLERANCE`), and
   `reserveShortLiters` says how much is missing. On the last lap no
-  reserve is asked for when the fuel on board reaches the flag.
+  reserve is asked for when the fuel on board reaches the flag at that same
+  fuel use.
 - Cover the extra-lap paths with tests that fail if those paths are
   removed.
 - `apps/server/src/fuel-trace.test.ts` keeps 14 synthetic races where the
