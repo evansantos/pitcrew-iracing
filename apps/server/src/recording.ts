@@ -289,6 +289,11 @@ function recordedLaps(
   };
 }
 
+export interface LapRow {
+  lapNumber: number;
+  lapTimeSeconds: number;
+}
+
 /** What a recording knows when it decides whether a frame completes a lap. */
 export interface LapRowState {
   /** The highest `Lap` in the recording's frames. Null before the first. */
@@ -304,7 +309,48 @@ export interface LapRowState {
    * A lap above it counts only when the recording has seen its frames.
    */
   unindexedLapsUpTo: number | null;
+  /** The newest frame of the newest lap. Null when none was seen. */
+  last?: LapClock | null;
+  /** The completed lap whose time is not known yet. */
+  waiting?: WaitingLap | null;
 }
+
+interface LapClock {
+  lap: number;
+  lapTime: number | null;
+  sessionTime: number;
+  /** `SessionTime` when this lap began. Null when its line was not seen. */
+  startedAt: number | null;
+}
+
+interface WaitingLap {
+  lapNumber: number;
+  /** `LapLastLapTime` before the line. Null when no frame showed it. */
+  before: number | null;
+  since: number;
+  /** The lap's length by `SessionTime`. Null when one end was not seen. */
+  measured: number | null;
+}
+
+/**
+ * How long after the line an unchanged `LapLastLapTime` may still belong to
+ * the lap before (`SessionTime`, seconds). `Lap` rises when the car crosses,
+ * and the time can follow a second or two later.
+ */
+const LAP_TIME_SETTLE_S = 5;
+
+/**
+ * Two frames further apart than this do not time the line between them. At
+ * 20 Hz they are 0.05 s apart, so a few lost frames are allowed.
+ */
+const LAP_LINE_MAX_GAP_S = 0.2;
+
+/**
+ * How far an unchanged lap time may be from the measured lap. Each end of the
+ * measured lap is late by up to one frame gap, so the two differ by less than
+ * `LAP_LINE_MAX_GAP_S`.
+ */
+const LAP_TIME_TOLERANCE_S = 0.25;
 
 export function emptyLapRowState(): LapRowState {
   return {
@@ -322,8 +368,13 @@ export function emptyLapRowState(): LapRowState {
  * to the lap whose frames carry N-1. Row N is written only when all of these
  * hold (EVA-64):
  * - the frame is on the newest lap, not a late frame of an earlier one;
- * - its lap time is in (above zero). Until then the row waits, and a later
- *   frame of the same lap tries again, also after a flush and a reopen;
+ * - its lap time is in: above zero, and different from the value before
+ *   `Lap` rose. `LapLastLapTime` can follow `Lap` by some frames, and until
+ *   then it is the time of the lap before. The row waits meanwhile, also
+ *   across a flush and a reopen. When the value has not changed by
+ *   `LAP_TIME_SETTLE_S` or by the next line, it is the lap's own only if the
+ *   lap measured by `SessionTime` took as long. Otherwise iRacing did not
+ *   time the lap and it gets no row;
  * - N is past the last row written, so a reopen never writes a row twice;
  * - the recording holds frames of lap N-1. A recording that starts
  *   mid-session, or comes back after missing a whole lap, writes no row for
@@ -335,7 +386,7 @@ export function nextLapRow(
   payload: RawLap,
 ): {
   state: LapRowState;
-  row: { lapNumber: number; lapTimeSeconds: number } | null;
+  row: LapRow | null;
 } {
   const lap = payload.Lap;
   if (typeof lap !== "number" || !Number.isSafeInteger(lap) || lap < 0) {
@@ -349,24 +400,111 @@ export function nextLapRow(
       ? state.recordedLaps
       : new Set([...state.recordedLaps, lap]),
   };
-  const lapTime = payload.LapLastLapTime;
+  const last = state.last ?? null;
   if (
     (previousHighest !== null && lap < previousHighest) ||
-    lap <= 0 ||
-    lapTime === undefined ||
-    lapTime <= 0 ||
-    (state.lastRowLap !== null && lap <= state.lastRowLap) ||
-    !(
-      state.recordedLaps.has(lap - 1) ||
-      (state.unindexedLapsUpTo !== null && lap - 1 <= state.unindexedLapsUpTo)
-    )
+    (last !== null && lap < last.lap)
   ) {
     return { state: next, row: null };
   }
+  const lapTime = payload.LapLastLapTime ?? null;
+  const time = payload.SessionTime ?? Number.NaN;
+  let waiting = state.waiting ?? null;
+  let startedAt = last?.startedAt ?? null;
+  let row: LapRow | null = null;
+  if (last === null || lap > last.lap) {
+    // The lap before this line can still be waiting. Its time cannot come in
+    // any more. A new row for this frame's own lap waits for the next frame.
+    row = unchangedLapRow(waiting);
+    const gap = last === null ? Number.NaN : time - last.sessionTime;
+    const sawLine =
+      lap - 1 === last?.lap && gap >= 0 && gap <= LAP_LINE_MAX_GAP_S;
+    waiting =
+      lap > 0 &&
+      (state.lastRowLap === null || lap > state.lastRowLap) &&
+      (state.recordedLaps.has(lap - 1) ||
+        (state.unindexedLapsUpTo !== null &&
+          lap - 1 <= state.unindexedLapsUpTo))
+        ? {
+            lapNumber: lap,
+            before: last?.lapTime ?? null,
+            since: time,
+            measured: sawLine && startedAt !== null ? time - startedAt : null,
+          }
+        : null;
+    startedAt = sawLine ? time : null;
+  }
+  if (row === null && waiting !== null && lapTime !== null) {
+    if (lapTime <= 0) {
+      waiting = { ...waiting, before: lapTime };
+    } else if (lapTime !== waiting.before) {
+      row = { lapNumber: waiting.lapNumber, lapTimeSeconds: lapTime };
+      waiting = null;
+    }
+  }
+  // A value above zero that settled is final. One at or below zero is not a
+  // lap time, so the row keeps waiting for one.
+  if (
+    row === null &&
+    waiting !== null &&
+    (waiting.before ?? 0) > 0 &&
+    time - waiting.since >= LAP_TIME_SETTLE_S
+  ) {
+    row = unchangedLapRow(waiting);
+    waiting = null;
+  }
   return {
-    state: { ...next, lastRowLap: lap },
-    row: { lapNumber: lap, lapTimeSeconds: lapTime },
+    state: {
+      ...next,
+      lastRowLap: row?.lapNumber ?? state.lastRowLap,
+      last: { lap, lapTime, sessionTime: time, startedAt },
+      waiting,
+    },
+    row,
   };
+}
+
+/** The row of a lap whose time did not change `LapLastLapTime`. */
+function unchangedLapRow(waiting: WaitingLap | null): LapRow | null {
+  if (
+    waiting === null ||
+    waiting.before === null ||
+    waiting.before <= 0 ||
+    waiting.measured === null ||
+    Math.abs(waiting.before - waiting.measured) > LAP_TIME_TOLERANCE_S
+  ) {
+    return null;
+  }
+  return { lapNumber: waiting.lapNumber, lapTimeSeconds: waiting.before };
+}
+
+/**
+ * The chunks that show how the two newest laps began and ended: around each
+ * line, and the newest one. Reading these is enough to know which value
+ * `LapLastLapTime` had before the last line and when that line was crossed.
+ */
+function lapLineChunks(prefix: string, listed: readonly string[]): string[] {
+  const keys = sortChunkKeys(
+    listed.filter((key) => key.startsWith(`${prefix}chunks/`)),
+  );
+  const index = readChunkLapIndex(prefix, listed);
+  const laps = keys.map((key) => index.get(chunkName(key)));
+  let highest = -1;
+  for (const counts of laps) {
+    for (const lap of counts?.keys() ?? []) {
+      highest = Math.max(highest, lap);
+    }
+  }
+  const wanted = new Set([keys.length - 1]);
+  for (const lap of [highest - 1, highest]) {
+    const first = laps.findIndex((counts) => counts?.has(lap));
+    if (first !== -1) {
+      wanted.add(first - 1);
+      wanted.add(first);
+      wanted.add(laps.findLastIndex((counts) => counts?.has(lap)));
+    }
+  }
+  return keys.filter((_, position) => wanted.has(position));
 }
 
 /**
@@ -1160,8 +1298,71 @@ export class SessionRecorder {
       unindexedLapsUpTo: recorded.unindexedUpTo,
     };
     buffer.ownerUserId = ownerUserId;
+    await this.restoreLapClock(prefix, sessionId, existing, buffer);
     this.buffers.set(sessionId, buffer);
     return buffer;
+  }
+
+  /**
+   * Replays the stored frames around the last lines, so a reopened buffer
+   * can tell a new lap time from the one before the line, and still measures
+   * the lap in progress. A row those frames complete was not saved before the
+   * buffer went, so it is saved now. When they cannot be read, the next
+   * lap time above zero is taken as it comes.
+   */
+  private async restoreLapClock(
+    prefix: string,
+    sessionId: string,
+    listed: readonly string[],
+    buffer: ChunkBuffer,
+  ): Promise<void> {
+    let state = buffer.laps;
+    let firstLap: number | null = null;
+    const rows: LapRow[] = [];
+    try {
+      for (const key of lapLineChunks(prefix, listed)) {
+        for (const line of await chunkLines(this.store, key)) {
+          const message = JSON.parse(line) as {
+            type?: string;
+            payload?: RawLap;
+          };
+          if (
+            message.type !== "relay.raw_frame" ||
+            message.payload?.Lap === undefined
+          ) {
+            continue;
+          }
+          const lap = message.payload.Lap;
+          if (firstLap === null) {
+            firstLap = lap;
+            // The value before this lap is not in these frames.
+            state = {
+              ...state,
+              highestLap: null,
+              lastRowLap: Math.max(state.lastRowLap ?? lap, lap),
+            };
+          }
+          const next = nextLapRow(state, message.payload);
+          state = next.state;
+          if (next.row !== null) {
+            rows.push(next.row);
+          }
+        }
+      }
+    } catch (error) {
+      this.log.warn({ err: error, sessionId }, "recording lap clock not read");
+      return;
+    }
+    if (state.last == null || state.last.lap === firstLap) {
+      return;
+    }
+    buffer.laps = {
+      ...buffer.laps,
+      lastRowLap: rows.at(-1)?.lapNumber ?? buffer.laps.lastRowLap,
+      last: state.last,
+      waiting: state.waiting,
+    };
+    buffer.rows = rows;
   }
 
   /**
@@ -2008,16 +2209,34 @@ export class SessionRecorder {
     }
     const next = nextLapRow(buffer.laps, payload);
     buffer.laps = next.state;
-    if (next.row === null) {
-      return;
+    if (next.row !== null) {
+      buffer.rows.push(next.row);
     }
-    await recordLapOnce(this.db, {
-      ownerUserId,
-      sessionId: recordingId,
-      lapNumber: next.row.lapNumber,
-      lapTimeSeconds: next.row.lapTimeSeconds,
-      fuelUsedLiters: null,
-    });
+    await this.saveLapRows(ownerUserId, recordingId, buffer);
+  }
+
+  private async saveLapRows(
+    ownerUserId: string,
+    recordingId: string,
+    buffer: ChunkBuffer,
+  ): Promise<void> {
+    for (;;) {
+      const row = buffer.rows[0];
+      if (row === undefined) {
+        return;
+      }
+      await recordLapOnce(this.db, {
+        ownerUserId,
+        sessionId: recordingId,
+        lapNumber: row.lapNumber,
+        lapTimeSeconds: row.lapTimeSeconds,
+        fuelUsedLiters: null,
+      });
+      // Another socket on this recording can have saved the same row.
+      if (buffer.rows[0] === row) {
+        buffer.rows.shift();
+      }
+    }
   }
 }
 
@@ -2028,18 +2247,21 @@ export async function readRecordingLines(
   const keys = sortChunkKeys(await store.list(`${prefix}chunks/`));
   const lines: string[] = [];
   for (const key of keys) {
-    const bytes = await store.get(key);
-    if (bytes === null) {
-      continue;
-    }
-    const text = gunzipSync(bytes).toString("utf8");
-    for (const line of text.split("\n")) {
-      if (line.length > 0) {
-        lines.push(line);
-      }
-    }
+    lines.push(...(await chunkLines(store, key)));
   }
   return lines;
+}
+
+/** A chunk's lines, without the empty one at the end. None when it is gone. */
+async function chunkLines(store: ObjectStore, key: string): Promise<string[]> {
+  const bytes = await store.get(key);
+  if (bytes === null) {
+    return [];
+  }
+  return gunzipSync(bytes)
+    .toString("utf8")
+    .split("\n")
+    .filter((line) => line.length > 0);
 }
 
 export interface FramePageQuery {
@@ -2226,14 +2448,7 @@ export async function pageFrames(
     if (key === undefined || wanted[index] !== true) {
       continue;
     }
-    const bytes = await store.get(key);
-    if (bytes === null) {
-      continue;
-    }
-    const lines = gunzipSync(bytes)
-      .toString("utf8")
-      .split("\n")
-      .filter((line) => line.length > 0);
+    const lines = await chunkLines(store, key);
     for (
       let line = index === startChunk ? startLine : 0;
       line < lines.length;
@@ -2418,6 +2633,7 @@ export async function applyRetention(
 export interface RawLap {
   Lap?: number;
   LapLastLapTime?: number;
+  SessionTime?: number;
 }
 
 interface SessionInfoState {
@@ -2470,6 +2686,8 @@ interface ChunkBuffer {
   index: number;
   /** What decides the next lap row (EVA-64). */
   laps: LapRowState;
+  /** Completed laps whose row is not in the database yet, oldest first. */
+  rows: LapRow[];
   ownerUserId?: string;
   capped?: boolean;
   /** The upload in flight, so writes to one buffer never overlap (EVA-75). */
@@ -2477,7 +2695,7 @@ interface ChunkBuffer {
 }
 
 function emptyBuffer(): ChunkBuffer {
-  return { lines: [], bytes: 0, index: 0, laps: emptyLapRowState() };
+  return { lines: [], bytes: 0, index: 0, rows: [], laps: emptyLapRowState() };
 }
 
 function pushLine(buffer: ChunkBuffer, line: string): void {
