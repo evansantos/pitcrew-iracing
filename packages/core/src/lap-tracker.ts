@@ -1001,14 +1001,17 @@ function nextCheckered(
   // intended. The returning flag never reuses a saved finish, because
   // other finishes, such as tracking that started under the flag, save
   // the same finished state, and one more lap is the safe plan.
+  // A recent crossing is held to the same rule: a car that crossed just
+  // before the leader took the flag and then inherits P1 still has that lap
+  // to drive.
   const lateLeaderFinish =
     !suppressLateFinish &&
     previous?.leaderTaken !== true &&
-    (playerPastLine || firstSightPastLine);
+    (playerCrossedRecently || playerPastLine || firstSightPastLine);
   const playerCrossed = crossed;
   // After a gap the car clocks are still the ones from before the gap, so
-  // lateLeaderFinish and playerCrossedRecently cannot prove a finish. A
-  // credited gap crossing (`playerCrossed`) still can. Skipping the late
+  // lateLeaderFinish cannot prove a finish. A credited gap crossing
+  // (`playerCrossed`) still can. Skipping the late
   // paths can only add a lap, including a P1 tow that reconnects on track
   // under halfway. A non-leader whose flag is first seen after the gap
   // stays unfinished until the next crossing: order during the gap is
@@ -1017,8 +1020,7 @@ function nextCheckered(
     previous?.finished === true ||
     (leads &&
       leaderTaken &&
-      (playerCrossed ||
-        (!gapReconnect && (playerCrossedRecently || lateLeaderFinish)))) ||
+      (playerCrossed || (!gapReconnect && lateLeaderFinish))) ||
     (previous?.leaderTaken === true && playerCrossed);
   return { finished, leaderTaken };
 }
