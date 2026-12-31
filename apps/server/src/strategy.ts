@@ -182,6 +182,26 @@ function sameEntry(a: RivalSlotEntry, b: RivalSlotEntry): boolean {
   );
 }
 
+/**
+ * The entry to remember for a slot. A blank keeps what was known about the
+ * same car, so it can't hide the next one. Another car's entry starts over.
+ */
+function rememberedEntry(
+  before: RivalSlotEntry | undefined,
+  now: RivalSlotEntry,
+): RivalSlotEntry {
+  if (before === undefined || !sameEntry(before, now)) {
+    return now;
+  }
+  const keep = (key: keyof RivalSlotEntry) =>
+    now[key].trim() === "" ? before[key] : now[key];
+  return {
+    carNumber: keep("carNumber"),
+    carClass: keep("carClass"),
+    carScreenName: keep("carScreenName"),
+  };
+}
+
 /** Slots that hold another entry than they last did. */
 function retakenSlots(
   before: RivalInfo | null,
@@ -207,7 +227,10 @@ function rivalInfoFrom(
       carNumber: orBlank(driver.carNumber),
       carClass: orBlank(driver.carClass),
     });
-    entries.set(driver.carIdx, driver);
+    entries.set(
+      driver.carIdx,
+      rememberedEntry(before?.entries.get(driver.carIdx), driver),
+    );
     if (driver.consent) {
       names.set(driver.carIdx, driver.displayName);
     }

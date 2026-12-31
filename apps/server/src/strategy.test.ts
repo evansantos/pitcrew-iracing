@@ -1277,6 +1277,42 @@ describe("StrategyEngine rivals (EVA-19)", () => {
       expect(stopsAfter(withCar0({ carNumber: "" }))).toEqual([kept, kept]);
     });
 
+    it("tells the next car after a blank entry for the one before", () => {
+      const blank = withCar0({
+        carNumber: "",
+        carClass: " ",
+        carScreenName: "",
+      });
+      const next = withCar0({ carNumber: "777" });
+      expect(stopsAfter(blank, next)).toEqual([dropped, kept]);
+      expect(stopsAfter(blank, blank, next)).toEqual([dropped, kept]);
+      expect(stopsAfter(blank, withCar0({ carClass: "GT4" }))).toEqual([
+        dropped,
+        kept,
+      ]);
+      expect(stopsAfter(blank, rivalInfo())).toEqual([kept, kept]);
+    });
+
+    it("remembers nothing of the car before for a blank in the next one's entry", () => {
+      // #777 comes without a car name, stops once, then its name arrives.
+      const engine = new StrategyEngine();
+      engine.accept(rivalInfo());
+      engine.accept(rivalFrame(0));
+      engine.accept(withCar0({ carNumber: "777", carScreenName: "" }));
+      for (let i = 1; i < 120; i += 1) {
+        const pit = i >= 70 && i < 78;
+        engine.accept(
+          rivalFrame(i, { CarIdxOnPitRoad: [pit, false, false, false] }),
+        );
+      }
+      engine.accept(withCar0({ carNumber: "777", carScreenName: "Other GT3" }));
+      const rivals = engine.accept(rivalFrame(120))?.payload.rivals;
+      expect(
+        rivals?.status === "ok" &&
+          rivals.rivals.find((r) => r.carIdx === 0)?.pit.stops,
+      ).toBe(1);
+    });
+
     it("tells the next car in a slot that was empty for a while", () => {
       const without = rivalInfo(
         {},
