@@ -1441,6 +1441,74 @@ describe("StrategyEngine rivals (EVA-19)", () => {
     });
   });
 
+  it("uses no roster of another session, whichever comes first", () => {
+    const engine = new StrategyEngine();
+    const infoFor = (num: number, displayName: string) => {
+      const info = rivalInfo();
+      return {
+        ...info,
+        payload: {
+          ...info.payload,
+          session: { ...info.payload.session, num },
+          drivers: info.payload.drivers.map((driver) =>
+            driver.carIdx === 1 && driver.consent
+              ? { ...driver, displayName }
+              : driver,
+          ),
+        },
+      };
+    };
+    const rivalsAt = (i: number, SessionNum: number) =>
+      engine.accept(rivalFrame(i, { SessionNum }))?.payload.rivals;
+    const none = { status: "insufficient_data", reason: "no_session_info" };
+
+    engine.accept(infoFor(2, "Before"));
+    expect(JSON.stringify(rivalsAt(0, 2))).toContain("Before");
+    // The next session's frames come before its info.
+    expect(rivalsAt(1, 3)).toEqual(none);
+    engine.accept(infoFor(3, "After"));
+    const now = JSON.stringify(rivalsAt(2, 3));
+    expect(now).toContain("After");
+    expect(now).not.toContain("Before");
+    // And the other way round.
+    engine.accept(infoFor(4, "Later"));
+    expect(rivalsAt(3, 3)).toEqual(none);
+    expect(JSON.stringify(rivalsAt(4, 4))).toContain("Later");
+  });
+
+  it("makes no pit call while the race's length or the session's type is unknown", () => {
+    const undercutIn = (
+      type: "race" | "unknown",
+      extra: Partial<RawSdkFrame> = {},
+    ) => {
+      const engine = new StrategyEngine();
+      const info = rivalInfo();
+      engine.accept({
+        ...info,
+        payload: {
+          ...info.payload,
+          session: { ...info.payload.session, type },
+        },
+      });
+      lastRivals(engine);
+      const rivals = engine.accept(rivalFrame(120, extra))?.payload.rivals;
+      return rivals?.status === "ok" ? rivals.undercut : null;
+    };
+    const withheld = (reason: string) => ({
+      status: "insufficient_data",
+      reason,
+      targetCarIdx: 0,
+    });
+    expect(undercutIn("unknown")).toEqual(withheld("session_type_unknown"));
+    // The clock has not started, so nobody knows how many laps are to come.
+    expect(
+      undercutIn("race", { SessionLapsRemainEx: 32767, SessionTimeRemain: -1 }),
+    ).toEqual(withheld("distance_unknown"));
+    expect(undercutIn("race")).not.toMatchObject({
+      reason: expect.stringMatching(/unknown/),
+    });
+  });
+
   it("makes no pit call with too few laps left", () => {
     const engine = new StrategyEngine();
     engine.accept(rivalInfo());
