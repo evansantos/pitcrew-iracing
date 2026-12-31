@@ -211,7 +211,10 @@ still needs the bump.
 
 Separately, the first `session.info` on an unkeyed connection finishes
 that original placeholder when it reuses another open recording. That
-finish is not a key change.
+finish is not a key change. If attaching or creating that key hits
+`sessions_owner_iracing_key_uidx`, the recorder uses the open row
+`findOwnedSessionByIracingKey` returns. A lap-restart split that loses
+that race routes the restart onto the winning row.
 
 A later event that reuses an open key and drops `Lap` by more than two
 starts a clean recording so those two events do not mix lap rows. A

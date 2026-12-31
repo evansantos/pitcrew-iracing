@@ -394,7 +394,7 @@ export function hashShareCode(code: string): string {
   return createHash("sha256").update(code).digest("hex");
 }
 
-function isUniqueViolation(error: unknown): boolean {
+export function isUniqueViolation(error: unknown): boolean {
   let current: unknown = error;
   while (typeof current === "object" && current !== null) {
     if ("code" in current && current.code === "23505") {

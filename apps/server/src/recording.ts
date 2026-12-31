@@ -10,6 +10,7 @@ import {
   endOwnedSession,
   findOwnedSessionByIracingKey,
   getSessionForOwner,
+  isUniqueViolation,
   lastLapNumberForOwner,
   listExpiredRecordings,
   markRecording,
@@ -665,12 +666,44 @@ export class SessionRecorder {
       (current.iracingSessionKey === null || current.iracingSessionKey === key)
     ) {
       if (current.iracingSessionKey === null) {
-        await attachIracingSession(
-          this.db,
-          message.ownerUserId,
-          current.id,
-          key,
-        );
+        try {
+          await attachIracingSession(
+            this.db,
+            message.ownerUserId,
+            current.id,
+            key,
+          );
+        } catch (error) {
+          if (!isUniqueViolation(error)) {
+            throw error;
+          }
+          const winner = await findOwnedSessionByIracingKey(
+            this.db,
+            message.ownerUserId,
+            key,
+          );
+          if (winner === null) {
+            throw error;
+          }
+          if (
+            current.id !== winner.id &&
+            current.endedAt === null &&
+            current.iracingSessionKey === null
+          ) {
+            await this.finish(
+              message.ownerUserId,
+              current.id,
+              this.sessionInfoBySocket.get(socketKey(message)),
+            );
+          }
+          await markRecording(
+            this.db,
+            message.ownerUserId,
+            winner.id,
+            recordingPrefix(message.ownerUserId, winner.id),
+          );
+          return winner.id;
+        }
       }
       await markRecording(
         this.db,
@@ -1537,21 +1570,38 @@ export class SessionRecorder {
       previousId,
       this.sessionInfoBySocket.get(socketKey(message)),
     );
-    const created = await createSession(this.db, {
-      ownerUserId: message.ownerUserId,
-      relayDeviceId: message.deviceId,
-      trackName: info.track.name,
-      carName: info.player.carScreenName,
-      sessionType: info.session.type,
-      startedAt: this.now(),
-      recordingObjectKey: null,
-      iracingSessionKey: key,
-    });
+    let recordingId: string;
+    try {
+      const created = await createSession(this.db, {
+        ownerUserId: message.ownerUserId,
+        relayDeviceId: message.deviceId,
+        trackName: info.track.name,
+        carName: info.player.carScreenName,
+        sessionType: info.session.type,
+        startedAt: this.now(),
+        recordingObjectKey: null,
+        iracingSessionKey: key,
+      });
+      recordingId = created.id;
+    } catch (error) {
+      if (!isUniqueViolation(error)) {
+        throw error;
+      }
+      const winner = await findOwnedSessionByIracingKey(
+        this.db,
+        message.ownerUserId,
+        key,
+      );
+      if (winner === null) {
+        throw error;
+      }
+      recordingId = winner.id;
+    }
     await markRecording(
       this.db,
       message.ownerUserId,
-      created.id,
-      recordingPrefix(message.ownerUserId, created.id),
+      recordingId,
+      recordingPrefix(message.ownerUserId, recordingId),
     );
     for (const socket of mapped) {
       if (!this.lastSessionInfo.has(socket)) {
@@ -1561,15 +1611,15 @@ export class SessionRecorder {
       if (current !== undefined && current !== previousId) {
         continue;
       }
-      this.socketRecording.set(socket, created.id);
+      this.socketRecording.set(socket, recordingId);
     }
-    this.remapSplitSocket(message, previousId, created.id);
+    this.remapSplitSocket(message, previousId, recordingId);
     await this.append(
       message.ownerUserId,
-      created.id,
+      recordingId,
       JSON.stringify(infoMessage.message),
     );
-    return created.id;
+    return recordingId;
   }
 
   /** Maps this socket to the split recording unless it released or moved on. */
