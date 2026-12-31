@@ -1038,6 +1038,39 @@ describe("StrategyEngine rivals (EVA-19)", () => {
     });
   });
 
+  it("makes no pit call while the race's length or the session's type is unknown", () => {
+    const undercutIn = (
+      type: "race" | "unknown",
+      extra: Partial<RawSdkFrame> = {},
+    ) => {
+      const engine = new StrategyEngine();
+      const info = rivalInfo();
+      engine.accept({
+        ...info,
+        payload: {
+          ...info.payload,
+          session: { ...info.payload.session, type },
+        },
+      });
+      lastRivals(engine);
+      const rivals = engine.accept(rivalFrame(120, extra))?.payload.rivals;
+      return rivals?.status === "ok" ? rivals.undercut : null;
+    };
+    const withheld = (reason: string) => ({
+      status: "insufficient_data",
+      reason,
+      targetCarIdx: 0,
+    });
+    expect(undercutIn("unknown")).toEqual(withheld("session_type_unknown"));
+    // The clock has not started, so nobody knows how many laps are to come.
+    expect(
+      undercutIn("race", { SessionLapsRemainEx: 32767, SessionTimeRemain: -1 }),
+    ).toEqual(withheld("distance_unknown"));
+    expect(undercutIn("race")).not.toMatchObject({
+      reason: expect.stringMatching(/unknown/),
+    });
+  });
+
   it("makes no pit call with too few laps left", () => {
     const engine = new StrategyEngine();
     engine.accept(rivalInfo());

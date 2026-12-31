@@ -249,6 +249,8 @@ const maneuverSchema = z.discriminatedUnion("status", [
       "caution",
       "in_pits",
       "too_few_laps_left",
+      "session_type_unknown",
+      "distance_unknown",
     ]),
     targetCarIdx: carIdx.nullable(),
   }),
