@@ -248,6 +248,8 @@ const NEUTRAL: readonly SessionFlag[] = ["yellow", "caution", "red"];
 const RANK = { flag: 0, stop: 1, gap: 2, report: 3 } as const;
 
 interface Waiting {
+  /** Already failed once. */
+  isRetry?: boolean;
   /** One of a kind waits at a time. The newer one takes its place. */
   key: string;
   urgent: boolean;
@@ -365,6 +367,33 @@ export class CalloutPicker {
     return null;
   }
 
+  /**
+   * The browser could not speak the last call. An urgent one waits once more,
+   * and like any other it is read afresh, or dropped if it no longer holds.
+   */
+  failed(): boolean {
+    const call = this.spoken;
+    this.spoken = null;
+    if (call?.key === "stop") {
+      // Nobody heard it, so it must not hold back the warning to save fuel.
+      this.boxToldLap = null;
+    }
+    if (call === null || !call.urgent || call.isRetry) {
+      return false;
+    }
+    if (!this.waiting.some(({ key }) => key === call.key)) {
+      this.add({ ...call, isRetry: true });
+    }
+    return true;
+  }
+
+  /** Forgets the call being spoken, unless it is a flag, which still holds. */
+  private forgetSpoken(): void {
+    if (this.spoken?.rank !== RANK.flag) {
+      this.spoken = null;
+    }
+  }
+
   private add(waiting: Waiting): void {
     this.waiting = this.waiting.filter(({ key }) => key !== waiting.key);
     this.waiting.push(waiting);
@@ -435,7 +464,7 @@ export class CalloutPicker {
       (won || (lap !== null && lap > (this.flaggedLap ?? lap)))
     ) {
       this.finished = true;
-      this.spoken = null;
+      this.forgetSpoken();
       this.waiting = this.waiting.filter(({ rank }) => rank === RANK.flag);
     }
   }
@@ -606,7 +635,7 @@ export class CalloutPicker {
       // Another session: other cars, and another stop.
       this.reportedLap = lap;
       this.forgetStop();
-      this.spoken = null;
+      this.forgetSpoken();
       this.close.clear();
       return;
     }

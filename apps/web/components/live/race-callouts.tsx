@@ -110,6 +110,7 @@ export function RaceCallouts({ units }: { units: UnitSystem }) {
           setOn(false);
         }
       },
+      () => picker.current?.failed() ?? false,
     );
     // Inside the click, which is what lets later calls be heard. It also tells
     // the driver that the sound works.

@@ -443,6 +443,27 @@ describe("CalloutPicker", () => {
     expect(kinds(at({ lap: 2, fuel: fuel() }))).toEqual(["report"]);
   });
 
+  it("tries a failed red flag again, even past the finish, but only once", () => {
+    const { picker } = race();
+    const flagged = { ...QUIET, lap: 19, flags: ["checkered", "red"] as const };
+    picker.see({ ...flagged, flags: [] }, 0);
+    picker.see(flagged, 1000);
+    const red = { callout: { kind: "flag", flag: "red" }, urgent: true };
+    expect(picker.next(flagged, 1000, "nothing")).toEqual(red);
+    const over = { ...flagged, lap: 20 };
+    picker.see(over, 2000);
+    expect(picker.failed()).toBe(true);
+    expect(picker.next(over, 2000, "nothing")).toEqual(red);
+    expect(picker.failed()).toBe(false);
+    expect(picker.next(over, 2000, "nothing")?.callout).toEqual({
+      kind: "flag",
+      flag: "checkered",
+    });
+    // An ordinary call is not worth another try.
+    expect(picker.failed()).toBe(false);
+    expect(picker.next(over, 2000, "nothing")).toBeNull();
+  });
+
   it("drops what was waiting when the player finishes", () => {
     const { picker } = race();
     const flags = ["checkered"] as const;

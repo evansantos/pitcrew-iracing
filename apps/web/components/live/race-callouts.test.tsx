@@ -464,6 +464,78 @@ describe("RaceCallouts", () => {
     },
   );
 
+  describe("when an urgent call fails", () => {
+    const box = "Box this lap. Add 20 liters.";
+    const nextStop = { inLap: 11, lapsFromNow: 0, addLiters: 20 };
+
+    /** A driver being told to box, on the lap to do it. */
+    function boxing() {
+      const speech = fakeSpeech();
+      const race = setup();
+      press("Turn on race calls");
+      speech.finish();
+      race.snapshot({ lap: 11, lapDistPct: 0.8 });
+      race.fuel({ nextStop });
+      act(() => vi.advanceTimersByTime(3000));
+      expect(speech.texts().at(-1)).toBe(box);
+      return { speech, race, count: speech.said.length };
+    }
+
+    it("tries a stop once more while it still holds", () => {
+      const { speech, count } = boxing();
+      speech.fail("network");
+      speech.fail("network");
+      act(() => vi.advanceTimersByTime(3000));
+      expect(speech.texts().slice(count)).toEqual([box]);
+    });
+
+    it("does not tell a car on pit road to box", () => {
+      const { speech, race, count } = boxing();
+      race.snapshot({ lap: 11, lapDistPct: 0.9, onPitRoad: true });
+      speech.fail("network");
+      act(() => vi.advanceTimersByTime(3000));
+      expect(speech.said).toHaveLength(count);
+    });
+
+    it("does not repeat a stop from a plan that went old", () => {
+      const { speech, race, count } = boxing();
+      for (let i = 0; i < 9; i += 1) {
+        race.snapshot({ lap: 11, lapDistPct: 0.8 });
+        act(() => vi.advanceTimersByTime(1000));
+      }
+      speech.fail("network");
+      expect(speech.texts().slice(count)).toEqual([
+        "I've lost the fuel plan and the gaps. Go by your own dash for those.",
+      ]);
+    });
+
+    it("warns about the fuel when the stop was never heard", () => {
+      const { speech, race, count } = boxing();
+      speech.fail("network");
+      speech.fail("network");
+      race.fuel({ nextStop, dryBeforeNextPit: true, mayReachPits: true });
+      race.snapshot({ lap: 11, lapDistPct: 0.9 });
+      act(() => vi.advanceTimersByTime(3000));
+      expect(speech.texts().slice(count)).toEqual([
+        box,
+        "The tank may not last to the pits. Save fuel.",
+      ]);
+    });
+
+    it("does not call a red flag that is gone", () => {
+      const speech = fakeSpeech();
+      const race = setup();
+      press("Turn on race calls");
+      speech.finish();
+      race.snapshot({ flags: ["red"] });
+      const count = speech.said.length;
+      race.snapshot({ flags: [] });
+      speech.fail("network");
+      act(() => vi.advanceTimersByTime(3000));
+      expect(speech.said).toHaveLength(count);
+    });
+  });
+
   it("turns itself off when the browser blocks the sound", () => {
     const speech = fakeSpeech();
     setup();

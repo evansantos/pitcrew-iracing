@@ -9,8 +9,8 @@ const STUCK_MS = 15_000;
 
 /**
  * Speaks one call at a time with the browser's built-in speech. Nothing is
- * queued here: the caller asks again when `onIdle` runs, so a call is never
- * spoken with values from a while ago.
+ * queued or repeated here: the caller asks again when `onIdle` runs, so a call
+ * is never spoken with values from a while ago.
  */
 export class Speaker {
   private speaking: "nothing" | "ordinary" | "urgent" = "nothing";
@@ -23,6 +23,8 @@ export class Speaker {
     private readonly onIdle: () => void,
     /** Something is wrong, or, with null, a call was heard after all. */
     private readonly onProblem: (problem: SpeechProblem | null) => void,
+    /** The browser failed to speak the call. True if it will be tried again. */
+    private readonly onFailed: () => boolean,
   ) {}
 
   get state(): "nothing" | "ordinary" | "urgent" {
@@ -31,10 +33,6 @@ export class Speaker {
 
   /** Cuts off what is being spoken. */
   say(text: string, urgent: boolean): void {
-    this.start(text, urgent, urgent);
-  }
-
-  private start(text: string, urgent: boolean, retry: boolean): void {
     const speech = window.speechSynthesis;
     this.stop();
     // Voices can load late, so look again for every call.
@@ -70,11 +68,7 @@ export class Speaker {
         this.onProblem("refused");
         return;
       }
-      if (error !== "interrupted" && error !== "canceled") {
-        if (retry) {
-          this.start(text, urgent, false);
-          return;
-        }
+      if (error !== "interrupted" && error !== "canceled" && !this.onFailed()) {
         this.onProblem("failed");
       }
       this.onIdle();
