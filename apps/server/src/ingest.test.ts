@@ -26,6 +26,7 @@ import {
 } from "./db/records.js";
 import { startTestDatabase } from "./db/test-database.js";
 import {
+  ADMISSION_TIMEOUT_MS,
   ADR_UPSTREAM_SEND_HZ,
   DEFAULT_INGEST_LIMITS,
   INGEST_CLOSE,
@@ -637,17 +638,137 @@ describe("refused messages", () => {
     } as unknown as FastifyBaseLogger;
     const accepted: IngestedMessage[] = [];
     gateway.onAccepted((ingested) => accepted.push(ingested));
-    const connect = () => {
+    const connect = (confirm?: () => Promise<boolean>) => {
       const relay = new FakeRelay();
       gateway.attach(
         relay as unknown as WebSocket,
         { ownerUserId: "owner", deviceId: "device", sessionId },
         log,
+        confirm,
       );
       return relay;
     };
     return { clock, gateway, warned, debugged, accepted, connect };
   }
+
+  describe("before a relay is confirmed", () => {
+    /** A confirmation the test gives, refuses or fails. */
+    function pending() {
+      let resolve: (allowed: boolean) => void = () => {};
+      let reject: (error: Error) => void = () => {};
+      const answer = new Promise<boolean>((yes, no) => {
+        resolve = yes;
+        reject = no;
+      });
+      return {
+        confirm: () => answer,
+        resolve: (allowed: boolean) => resolve(allowed),
+        reject: (error: Error) => reject(error),
+      };
+    }
+    const settle = () => new Promise((resolve) => setImmediate(resolve));
+    const closes = (relay: FakeRelay) => {
+      const codes: number[] = [];
+      relay.on("close", (code) => codes.push(code));
+      return codes;
+    };
+
+    it("uses nothing it sends, and then all of it in order", async () => {
+      const { accepted, connect } = setup();
+      const check = pending();
+      const relay = connect(check.confirm);
+      relay.deliver(frame(sessionId, 0));
+      relay.deliver(frame(sessionId, 1));
+      await settle();
+      expect(accepted).toEqual([]);
+      check.resolve(true);
+      await settle();
+      relay.deliver(frame(sessionId, 2));
+      expect(accepted.map(({ message }) => message.seq)).toEqual([0, 1, 2]);
+    });
+
+    it("keeps only a burst of what it sends", async () => {
+      const { accepted, connect, gateway } = setup({ burst: 3 });
+      const check = pending();
+      const relay = connect(check.confirm);
+      for (let i = 0; i < 100; i += 1) {
+        relay.deliver(frame(sessionId, i));
+      }
+      check.resolve(true);
+      await settle();
+      expect(accepted.map(({ message }) => message.seq)).toEqual([0, 1, 2]);
+      expect(gateway.metrics().rejected.rate_limited).toBe(97);
+    });
+
+    it("uses nothing after a revoke, whatever the check says later", async () => {
+      const { accepted, connect, gateway } = setup();
+      const check = pending();
+      const relay = connect(check.confirm);
+      const codes = closes(relay);
+      relay.deliver(frame(sessionId, 0));
+      expect(gateway.disconnectDevice("device")).toBe(true);
+      relay.deliver(frame(sessionId, 1));
+      check.resolve(true);
+      await settle();
+      expect(accepted).toEqual([]);
+      expect(codes).toEqual([INGEST_CLOSE.revoked]);
+    });
+
+    it("closes one that is not allowed any more", async () => {
+      const { accepted, connect, gateway } = setup();
+      const check = pending();
+      const relay = connect(check.confirm);
+      const codes = closes(relay);
+      relay.deliver(frame(sessionId, 0));
+      check.resolve(false);
+      await settle();
+      expect(accepted).toEqual([]);
+      expect(codes).toEqual([INGEST_CLOSE.revoked]);
+      expect(gateway.hasSession(sessionId)).toBe(false);
+    });
+
+    it("closes one it can't confirm, at once or after five seconds", async () => {
+      vi.useFakeTimers();
+      try {
+        const { accepted, connect, gateway } = setup();
+        const failing = pending();
+        const first = connect(failing.confirm);
+        const firstCodes = closes(first);
+        first.deliver(frame(sessionId, 0));
+        failing.reject(new Error("connection terminated"));
+        await vi.advanceTimersByTimeAsync(0);
+        expect(firstCodes).toEqual([INGEST_CLOSE.tryAgainLater]);
+
+        const hanging = connect(pending().confirm);
+        const hangingCodes = closes(hanging);
+        hanging.deliver(frame(sessionId, 0));
+        await vi.advanceTimersByTimeAsync(ADMISSION_TIMEOUT_MS - 1);
+        expect(hangingCodes).toEqual([]);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(hangingCodes).toEqual([INGEST_CLOSE.tryAgainLater]);
+        expect(accepted).toEqual([]);
+        expect(gateway.hasSession(sessionId)).toBe(false);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("leaves a newer connection alone when an older check fails", async () => {
+      const { accepted, connect, gateway } = setup();
+      const old = pending();
+      connect(old.confirm);
+      const check = pending();
+      const relay = connect(check.confirm);
+      const codes = closes(relay);
+      check.resolve(true);
+      old.reject(new Error("connection terminated"));
+      await settle();
+      relay.deliver(frame(sessionId, 0));
+      expect(accepted).toHaveLength(1);
+      expect(codes).toEqual([]);
+      expect(gateway.hasSession(sessionId)).toBe(true);
+    });
+  });
 
   it("tells the relay which fields failed, without their values", () => {
     const { connect, warned } = setup();
@@ -669,8 +790,8 @@ describe("refused messages", () => {
     });
     const detail = relay.got[0]?.payload.detail ?? "";
     expect(detail.split(", ").sort()).toEqual([
+      "payload.(unknown field)",
       "payload.FuelLevel",
-      "payload.NewSdkVar",
     ]);
     expect(warned).toHaveLength(1);
     expect(warned[0]).toMatchObject({ reason: "invalid_message" });

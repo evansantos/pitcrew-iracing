@@ -23,8 +23,12 @@ import {
 interface SessionSnapshots {
   /** Track and car of the latest session info. Null until it arrives. */
   carKey: string | null;
+  /** The last layout name that was not blank. A blank says nothing. */
+  layout: string | null;
   /** Null until session info arrives, and nothing is published before. */
   roster: SnapshotRoster | null;
+  /** `session.num` of the roster: the only session whose cars it names. */
+  rosterNum: number | null;
   /** The last pit-stall wear readings, which later frames keep. */
   tires: SnapshotTires | null;
   /** `SessionNum` of the last frame. Null before any. */
@@ -43,7 +47,8 @@ interface SessionSnapshots {
  * (EVA-16). The mapping is `domainSnapshot` in core; this keeps what one frame
  * doesn't carry: who is in which car, and the tyre wear last read in the stall.
  *
- * A new `SessionNum`, car or track forgets the tyre readings. State outlives a
+ * Frames of a session whose own info has not come yet publish nothing. A new
+ * `SessionNum`, car, track or layout forgets the tyre readings. State outlives a
  * relay reconnect by the same grace as `StrategyEngine`. Deleting a session
  * closes its relay, so the grace covers that too. LiveHub throttles what
  * reaches viewers.
@@ -114,7 +119,9 @@ export class SnapshotEngine {
     if (state === undefined) {
       state = {
         carKey: null,
+        layout: null,
         roster: null,
+        rosterNum: null,
         tires: null,
         sessionNum: null,
         last: null,
@@ -152,7 +159,10 @@ export class SnapshotEngine {
     }
     state.last = { tick: frame.SessionTick, timeS: frame.SessionTime };
     state.tires = nextSnapshotTires(state.tires, frame);
-    if (state.roster === null) {
+    // After a session change the frames can come before their session info.
+    // The last roster would put one driver's name, and their consent, on
+    // whoever has the slot now.
+    if (state.roster === null || state.rosterNum !== frame.SessionNum) {
       return null;
     }
     const message: DomainSnapshotMessage = {
@@ -178,11 +188,18 @@ function onSessionInfo(
     player.carIdx,
     player.carScreenName,
   ]);
-  if (state.carKey !== null && state.carKey !== carKey) {
+  const layout = track.configName.trim() === "" ? null : track.configName;
+  if (
+    (state.carKey !== null && state.carKey !== carKey) ||
+    (state.layout !== null && layout !== null && state.layout !== layout)
+  ) {
     state.tires = null;
+    state.layout = null;
   }
   state.carKey = carKey;
+  state.layout = layout ?? state.layout;
   state.roster = snapshotRoster({ player, drivers: info.drivers });
+  state.rosterNum = info.session.num;
   // The next frame is worth sending even when the sim is paused: the names on
   // screen may no longer have consent.
   state.last = null;

@@ -31,6 +31,16 @@ function message(overrides: Partial<RawSdkFrame>) {
   return { ...base, payload: { ...base.payload, ...overrides } };
 }
 
+/** A lap with frames after it, so it has been stored to its end. */
+const wholeLap = (lap: number) => ({
+  frames: [frame({ Lap: lap })],
+  before: [],
+  after: Array.from({ length: NEIGHBOUR_FRAMES }, () =>
+    frame({ Lap: lap + 1 }),
+  ),
+  truncated: false,
+});
+
 function apiLap(lapNumber: number, lapTimeSeconds: number): ApiLap {
   return {
     id: LAP_ID,
@@ -229,13 +239,30 @@ describe("cachedLapLoader", () => {
         fail = false;
         throw new Error("network");
       }
-      return { frames: [], before: [], after: [], truncated: false };
+      return wholeLap(lap);
     });
     await load(1);
     await load(1);
     await expect(load(2)).rejects.toThrow("network");
     await load(2);
     expect(calls).toEqual([1, 2, 2]);
+  });
+
+  it("reads a lap again that had no frames while storage was down", async () => {
+    const calls: number[] = [];
+    let down = true;
+    const load = cachedLapLoader(async (lap) => {
+      calls.push(lap);
+      return down
+        ? { frames: [], before: [], after: [], truncated: false }
+        : wholeLap(lap);
+    });
+    expect((await load(1)).frames).toEqual([]);
+    await load(2);
+    down = false;
+    expect((await load(1)).frames).toHaveLength(1);
+    await load(1);
+    expect(calls).toEqual([1, 2, 1]);
   });
 
   it("reads a lap again when the recording had not got past its end yet", async () => {
@@ -272,7 +299,7 @@ describe("cachedLapLoader", () => {
     const calls: number[] = [];
     const load = cachedLapLoader(async (lap) => {
       calls.push(lap);
-      return { frames: [], before: [], after: [], truncated: false };
+      return wholeLap(lap);
     });
     for (let lap = 1; lap <= LAP_CACHE_SIZE; lap += 1) {
       await load(lap);
