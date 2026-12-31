@@ -13,7 +13,7 @@ import {
   redeemPairingCode,
 } from "./db/records.js";
 import { startTestDatabase } from "./db/test-database.js";
-import { INGEST_CLOSE } from "./ingest.js";
+import { INGEST_CLOSE, IngestGateway } from "./ingest.js";
 import { LIVE_CLOSE } from "./live.js";
 import { MemoryObjectStore } from "./object-store.js";
 import { readRecordingLines } from "./recording.js";
@@ -140,7 +140,11 @@ describe("live view, share links and deletion follow the recording", () => {
 
   let subjects = 0;
 
-  async function rig(store = new MemoryObjectStore(), db = database) {
+  async function rig(
+    store = new MemoryObjectStore(),
+    db = database,
+    ingestGateway = new IngestGateway(),
+  ) {
     subjects += 1;
     const subject = `user_follow_${subjects}`;
     const user = await createUser(database, subject);
@@ -158,6 +162,7 @@ describe("live view, share links and deletion follow the recording", () => {
       }),
       {
         database: db,
+        ingestGateway,
         verifier: testVerifier,
         objectStore: store,
         apiRateLimit: { max: 10_000, timeWindow: 60_000 },
@@ -299,6 +304,7 @@ describe("live view, share links and deletion follow the recording", () => {
 
     return {
       app,
+      ownerId: user.id,
       api,
       store,
       relaySession,
@@ -777,7 +783,9 @@ describe("live view, share links and deletion follow the recording", () => {
     "holds spectators of a relay that comes back to a new event, %s",
     async (when) => {
       const gate = holdWrites(database);
-      const test = await rig(new MemoryObjectStore(), gate.db);
+      const gateway = new IngestGateway();
+      const test = await rig(new MemoryObjectStore(), gate.db, gateway);
+      const { ownerId } = test;
       const session = await test.relaySession("race");
       const before = await test.relay(session);
       before.info(2, "race");
@@ -792,8 +800,12 @@ describe("live view, share links and deletion follow the recording", () => {
       await waitFor(async () =>
         plans(spectator.received).length > 0 ? true : null,
       );
-      before.socket.close();
-      await before.closed;
+      // The server's own view of it, so that it has let go of the recording.
+      const gone = new Promise<void>((resolve) => {
+        gateway.onClosed(() => resolve());
+      });
+      gateway.disconnectSession(ownerId, session);
+      await gone;
       await new Promise((resolve) => setTimeout(resolve, 200));
       const frames = () =>
         spectator.received.filter(({ type }) => type !== "session.info").length;

@@ -1010,6 +1010,8 @@ export class SessionRecorder {
       key: null,
       highestLap: null,
       uncertainSince: this.accepted + 1,
+      lowestLap: null,
+      lastIndex: this.accepted,
     });
     this.onUncertain?.(sessionId, true);
   }
@@ -1028,6 +1030,7 @@ export class SessionRecorder {
     if (epoch === undefined) {
       return;
     }
+    epoch.lastIndex = index;
     let changed: boolean;
     if (message.message.type === "session.info") {
       const key = iracingSessionKey(message.message.payload);
@@ -1035,11 +1038,13 @@ export class SessionRecorder {
       epoch.key = key;
       if (changed) {
         epoch.highestLap = null;
+        epoch.lowestLap = null;
       }
     } else if (message.message.type === "relay.raw_frame") {
       const { Lap } = message.message.payload;
       changed = isLapRestart(this.highestLapFor(socket, epoch), Lap);
       epoch.highestLap = changed ? Lap : Math.max(epoch.highestLap ?? Lap, Lap);
+      epoch.lowestLap = changed ? Lap : Math.min(epoch.lowestLap ?? Lap, Lap);
     } else {
       return;
     }
@@ -1072,16 +1077,32 @@ export class SessionRecorder {
 
   /** The recording for this message is known, and the socket is mapped to it. */
   private settleEpoch(message: IngestedMessage, index: number | null): void {
-    const epoch = this.epochs.get(socketKey(message));
+    const socket = socketKey(message);
+    const epoch = this.epochs.get(socket);
     if (
-      index !== null &&
-      epoch !== undefined &&
-      epoch.uncertainSince !== null &&
-      index >= epoch.uncertainSince
+      index === null ||
+      epoch === undefined ||
+      epoch.uncertainSince === null ||
+      index < epoch.uncertainSince
     ) {
-      epoch.uncertainSince = null;
-      this.onUncertain?.(message.sessionId, false);
+      return;
     }
+    // The laps recorded before may only be known now. Frames that came in
+    // behind this message can turn out to start the event over.
+    const recordingId = this.socketRecording.get(socket);
+    const recorded =
+      recordingId === undefined
+        ? undefined
+        : this.buffers.get(recordingId)?.laps.highestLap;
+    if (
+      index < epoch.lastIndex &&
+      isLapRestart(recorded ?? null, epoch.lowestLap)
+    ) {
+      return;
+    }
+    epoch.uncertainSince = null;
+    epoch.lowestLap = null;
+    this.onUncertain?.(message.sessionId, false);
   }
 
   private async process(
@@ -3679,6 +3700,10 @@ interface SocketEpoch {
    * there on has been given its recording.
    */
   uncertainSince: number | null;
+  /** Lowest `Lap` that came in since the doubt began. */
+  lowestLap: number | null;
+  /** The last message that came in. */
+  lastIndex: number;
 }
 
 interface QueuedMessage {
