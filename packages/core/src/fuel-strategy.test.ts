@@ -156,6 +156,27 @@ describe("planFuel, lap-limited race", () => {
     expect(last(0, 0)).toMatchObject({ stops: [], fuelToAddLiters: 0 });
   });
 
+  it("judges the last lap by the fuel use it plans on, not always the median", () => {
+    // 0.2 lap to go with 0.7 L on board.
+    const last = (liters: number, basis: "stint" | "recent") =>
+      plan(
+        planFuel(
+          lapRace({
+            fuelLiters: 0.7,
+            reserveLiters: 1.5,
+            fuelPerLap: { liters, laps: 6, lastSampleLap: 9, basis },
+            player: { lapTimeS: 100, lapFraction: 0.8 },
+            distance: { kind: "laps", lapsRemaining: 1 },
+          }),
+        ),
+      );
+    // At the median of 3 L that takes 0.6 L: enough, and no reserve is asked.
+    expect(last(3, "stint")).toMatchObject({ stops: [], reserveLiters: 0 });
+    // At the 4 L of the last laps it takes 0.8 L. That is short.
+    expect(last(4, "recent").stops).toHaveLength(1);
+    expect(last(4, "recent").reserveLiters).toBe(1.5);
+  });
+
   it("does not call a stop for a sliver of the reserve", () => {
     // Three laps, 9 L, plus a 1.5 L reserve is 10.5 L. A fifth of the
     // reserve, 0.3 L, may be missing.
