@@ -91,7 +91,7 @@ describe("a player who inherits P1 just after their own crossing", () => {
     // The player crosses at 300 s, car 1 at 301 s, which brings the flag.
     // P1 passes to the player at 303 s, 3 s after their crossing. The lap
     // that ends at 400 s is still to be driven.
-    const { state, at } = drive(5, 310, (t) => ({
+    const { state, at } = drive(5, 401, (t) => ({
       t,
       player: t / 100,
       others: [t / 100 - 0.01],
@@ -102,6 +102,9 @@ describe("a player who inherits P1 just after their own crossing", () => {
     expect(laps(at(302))).toBe(1);
     expect(laps(at(303))).toBe(1);
     expect(laps(at(310))).toBe(1);
-    expect(state.checkered).toEqual({ finished: false, leaderTaken: true });
+    expect(laps(at(399))).toBe(1);
+    // That crossing ends it.
+    expect(laps(at(401))).toBe(0);
+    expect(state.checkered).toEqual({ finished: true, leaderTaken: true });
   });
 });
