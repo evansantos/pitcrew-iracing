@@ -1,5 +1,6 @@
 "use client";
 
+import { pointOnOutline } from "@pitcrew/core";
 import { useTranslations } from "next-intl";
 import { useEffect, useMemo, useRef } from "react";
 import { otherDriverLabel } from "@/lib/live/drivers";
@@ -9,9 +10,22 @@ import {
   selectLapDistPct,
   selectPlayerOwnName,
   selectSnapshotOpponents,
+  selectTrackOutline,
 } from "@/lib/live/selectors";
+import {
+  besideTrack,
+  circleShape,
+  outlineShape,
+  type TrackShape,
+} from "@/lib/live/track-shape";
 import { cn } from "@/lib/utils";
 import { Panel } from "./panel";
+
+interface Track {
+  shape: TrackShape;
+  /** Pixels. */
+  width: number;
+}
 
 interface MapCar {
   carIdx: number;
@@ -22,17 +36,22 @@ interface MapCar {
 }
 
 const SIZE = 400;
-const START_ANGLE = -Math.PI / 2;
-const TRACK_RADIUS = SIZE * 0.31;
-const TRACK_WIDTH = 40;
+const CIRCLE_RADIUS = SIZE * 0.31;
+const CIRCLE_WIDTH = 40;
+/** Narrow, so parts of the track that run close together stay apart. */
+const OUTLINE_WIDTH = 12;
+/** Room around a real outline for the cars' labels. */
+const OUTLINE_MARGIN = 52;
 /** With more cars than this, only the player is labelled. */
 const MAX_LABELLED_CARS = 20;
 const LABEL_LENGTH = 9;
 const LABEL_GAP = 3;
 
 /**
- * Live schematic oval. Cars sit on the circle by lap-distance percentage;
- * this is not the real circuit geometry. The canvas redraws from a ref when
+ * Live track map. The server sends the track's outline once this driver has
+ * driven a clean lap of it. Until then the map is a circle, and says so. Cars
+ * sit on either by lap-distance percentage: iRacing gives no other car's place
+ * across the track. The canvas redraws from a ref when
  * positions change; React does not set state per frame, and the backing
  * store is not resized on every draw.
  */
@@ -42,6 +61,17 @@ export function TrackMap() {
   const lapDistPct = useLive(selectLapDistPct);
   const playerName = useLive(selectPlayerOwnName);
   const opponents = useLive(selectSnapshotOpponents);
+  const outline = useLive(selectTrackOutline);
+  const track = useMemo(
+    (): Track =>
+      outline === null
+        ? { shape: circleShape(SIZE, CIRCLE_RADIUS), width: CIRCLE_WIDTH }
+        : {
+            shape: outlineShape(outline, SIZE, OUTLINE_MARGIN),
+            width: OUTLINE_WIDTH,
+          },
+    [outline],
+  );
 
   const cars = useMemo((): MapCar[] | null => {
     if (lapDistPct === null || opponents === null) {
@@ -76,10 +106,11 @@ export function TrackMap() {
         </p>
       ) : (
         <TrackCanvas
+          track={track}
           cars={cars}
           youLabel={t("you")}
           othersLabel={t("others")}
-          schematic={t("schematic")}
+          note={t(outline === null ? "schematic" : "outline")}
         />
       )}
     </Panel>
@@ -87,15 +118,17 @@ export function TrackMap() {
 }
 
 function TrackCanvas({
+  track,
   cars,
   youLabel,
   othersLabel,
-  schematic,
+  note,
 }: {
+  track: Track;
   cars: readonly MapCar[];
   youLabel: string;
   othersLabel: string;
-  schematic: string;
+  note: string;
 }) {
   const t = useTranslations("trackMap");
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -106,8 +139,8 @@ function TrackCanvas({
     if (canvas === null) {
       return;
     }
-    drawTrack(canvas, cars, youLabel, othersLabel);
-  }, [cars, youLabel, othersLabel]);
+    drawTrack(canvas, track, cars, youLabel, othersLabel);
+  }, [track, cars, youLabel, othersLabel]);
 
   return (
     <div className="flex flex-col items-center gap-3">
@@ -133,13 +166,14 @@ function TrackCanvas({
       <p className="text-xs text-muted-foreground">
         {youLabel} · {othersLabel} · {t("cars", { count: cars.length })}
       </p>
-      <p className="text-xs text-muted-foreground">{schematic}</p>
+      <p className="text-xs text-muted-foreground">{note}</p>
     </div>
   );
 }
 
 function drawTrack(
   canvas: HTMLCanvasElement,
+  { shape, width }: Track,
   cars: readonly MapCar[],
   youLabel: string,
   othersLabel: string,
@@ -149,51 +183,53 @@ function drawTrack(
     return;
   }
   const size = canvas.width;
-  const centerX = size / 2;
-  const centerY = size / 2;
-  const trackRadius = TRACK_RADIUS;
   // Words outside the track sit on the card, which is light or dark.
   const textColor = getComputedStyle(canvas).color || "#737373";
 
   ctx.clearRect(0, 0, size, size);
 
   ctx.strokeStyle = "#444";
-  ctx.lineWidth = TRACK_WIDTH;
+  ctx.lineWidth = width;
+  ctx.lineJoin = "round";
   ctx.beginPath();
-  ctx.arc(centerX, centerY, trackRadius, 0, Math.PI * 2);
+  for (const [index, [x, y]] of shape.entries()) {
+    if (index === 0) {
+      ctx.moveTo(x, y);
+    } else {
+      ctx.lineTo(x, y);
+    }
+  }
+  ctx.closePath();
   ctx.stroke();
 
-  const startX = centerX + Math.cos(START_ANGLE) * (trackRadius - 25);
-  const startY = centerY + Math.sin(START_ANGLE) * (trackRadius - 25);
-  const endX = centerX + Math.cos(START_ANGLE) * (trackRadius + 25);
-  const endY = centerY + Math.sin(START_ANGLE) * (trackRadius + 25);
+  const [lineX, lineY] = pointOnOutline(shape, 0);
+  const [mark] = besideTrack(
+    shape,
+    0,
+    { halfWidth: 0, halfHeight: 0 },
+    width / 2 + 5,
+  );
   ctx.strokeStyle = "#fff";
   ctx.lineWidth = 3;
   ctx.setLineDash([5, 5]);
   ctx.beginPath();
-  ctx.moveTo(startX, startY);
-  ctx.lineTo(endX, endY);
+  ctx.moveTo(mark.x, mark.y);
+  ctx.lineTo(2 * lineX - mark.x, 2 * lineY - mark.y);
   ctx.stroke();
   ctx.setLineDash([]);
 
-  // Inside the ring, so it never meets a car's label.
+  const line = lineLabel({ shape, width });
   ctx.fillStyle = textColor;
   ctx.font = "bold 12px sans-serif";
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  ctx.fillText("S/F", centerX, centerY - trackRadius + TRACK_WIDTH / 2 + 15);
+  ctx.fillText(line.text, line.x, line.y);
 
   // The player last, so the pack never covers that dot.
   for (const car of [...cars].reverse()) {
-    const angle = START_ANGLE + car.lapDistPct * Math.PI * 2;
+    const [x, y] = pointOnOutline(shape, car.lapDistPct);
     ctx.beginPath();
-    ctx.arc(
-      centerX + Math.cos(angle) * trackRadius,
-      centerY + Math.sin(angle) * trackRadius,
-      car.isPlayer ? 8 : 6,
-      0,
-      Math.PI * 2,
-    );
+    ctx.arc(x, y, car.isPlayer ? 8 : 6, 0, Math.PI * 2);
     ctx.fillStyle = car.isPlayer ? "#22c55e" : "#3b82f6";
     ctx.fill();
     ctx.strokeStyle = "#fff";
@@ -202,9 +238,9 @@ function drawTrack(
   }
 
   ctx.fillStyle = textColor;
-  for (const label of carLabels(cars, youLabel)) {
+  for (const label of carLabels({ shape, width }, line, cars, youLabel)) {
     ctx.font = label.isPlayer ? "bold 11px monospace" : "bold 9px monospace";
-    ctx.fillText(label.text, centerX + label.x, centerY + label.y);
+    ctx.fillText(label.text, label.x, label.y);
   }
 
   ctx.textAlign = "left";
@@ -225,7 +261,7 @@ function drawTrack(
 interface CarLabel {
   text: string;
   isPlayer: boolean;
-  /** Center and half size, from the middle of the ring. */
+  /** Center and half size, in canvas pixels. */
   x: number;
   y: number;
   halfWidth: number;
@@ -233,10 +269,27 @@ interface CarLabel {
 }
 
 /**
- * Labels just outside the ring, next to their cars. The player comes first
- * and always has one. Another car's is left out where it would overlap.
+ * Start/finish, on the side the cars' labels leave free, unless the track runs
+ * there too.
  */
-function carLabels(cars: readonly MapCar[], youLabel: string): CarLabel[] {
+function lineLabel({ shape, width }: Track): CarLabel {
+  const box = { halfWidth: 11, halfHeight: 6 };
+  const [first, second] = besideTrack(shape, 0, box, width / 2 + 8);
+  const { x, y } = second.room >= width / 2 ? second : first;
+  return { text: "S/F", isPlayer: false, x, y, ...box };
+}
+
+/**
+ * Labels just beside the track, next to their cars. The player comes first
+ * and always has one. Another car's is left out where it would cover another
+ * label or the track.
+ */
+function carLabels(
+  { shape, width }: Track,
+  line: CarLabel,
+  cars: readonly MapCar[],
+  youLabel: string,
+): CarLabel[] {
   const placed: CarLabel[] = [];
   for (const car of cars) {
     if (!car.isPlayer && cars.length > MAX_LABELLED_CARS) {
@@ -246,29 +299,29 @@ function carLabels(cars: readonly MapCar[], youLabel: string): CarLabel[] {
     // Monospace digits and letters are 0.6 em wide.
     const halfHeight = car.isPlayer ? 6 : 5;
     const halfWidth = (text.length * (car.isPlayer ? 11 : 9) * 0.6) / 2;
-    const angle = START_ANGLE + car.lapDistPct * Math.PI * 2;
-    const cos = Math.cos(angle);
-    const sin = Math.sin(angle);
-    const distance =
-      TRACK_RADIUS +
-      TRACK_WIDTH / 2 +
-      LABEL_GAP +
-      Math.abs(cos) * halfWidth +
-      Math.abs(sin) * halfHeight;
+    const [{ x, y, room }] = besideTrack(
+      shape,
+      car.lapDistPct,
+      { halfWidth, halfHeight },
+      Math.max(width / 2, car.isPlayer ? 9 : 7) + LABEL_GAP,
+    );
+    if (!car.isPlayer && room < width / 2) {
+      continue;
+    }
     const label: CarLabel = {
       text,
       isPlayer: car.isPlayer,
-      x: cos * distance,
-      y: sin * distance,
+      x,
+      y,
       halfWidth,
       halfHeight,
     };
-    const overlaps = placed.some(
+    const overlaps = [line, ...placed].some(
       (other) =>
         Math.abs(other.x - label.x) < other.halfWidth + halfWidth &&
         Math.abs(other.y - label.y) < other.halfHeight + halfHeight,
     );
-    if (!overlaps) {
+    if (car.isPlayer || !overlaps) {
       placed.push(label);
     }
   }

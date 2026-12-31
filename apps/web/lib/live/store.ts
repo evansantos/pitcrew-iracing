@@ -6,6 +6,7 @@ import type {
   SessionInfoPayload,
   SessionViewersPayload,
   StrategyPayload,
+  TrackOutlinePayload,
   WireMessage,
 } from "@pitcrew/protocol";
 import { createStore, type StoreApi } from "zustand/vanilla";
@@ -45,6 +46,8 @@ export interface LiveState {
   /** The owner's session. Null for a share link, which can move to the next event. */
   pinnedSessionId: string | null;
   sessionInfo: SessionInfoPayload | null;
+  /** The shape of the track, once the server knows it. May be the last track's. */
+  trackOutline: TrackOutlinePayload | null;
   /**
    * The session that info, snapshot, strategy and events came from. It
    * outlives a dropped connection, as they do.
@@ -101,6 +104,7 @@ export const MAX_LIVE_EVENTS = 50;
 /** Everything on screen that belongs to one session. */
 const NOTHING_SHOWN = {
   sessionInfo: null,
+  trackOutline: null,
   snapshot: null,
   snapshotSentAt: null,
   snapshotStamp: null,
@@ -215,6 +219,8 @@ function applyMessage(
   switch (message.type) {
     case "session.info":
       return { ...base, sessionInfo: message.payload };
+    case "track.outline":
+      return { ...base, trackOutline: message.payload };
     case "domain.snapshot": {
       const { sentAt, serverAhead } = dateMessage(
         base.serverAhead,

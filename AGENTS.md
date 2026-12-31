@@ -90,6 +90,16 @@ There is no sim reader in this tree. A paired relay (outside the repo) opens
    (`apps/web/lib/live/plan-age.ts`) for anything that shows the car, so it
    does not look live once it is old. Message objects are strict, so deploy
    web before the server when a wire schema gains a field.
+   `OutlineEngine` (`apps/server/src/track-outline.ts`) sends
+   `track.outline`, the track's shape, using `stepOutline` in
+   `packages/core/src/track-outline.ts`. It adds up heading and velocity over
+   one clean lap, so it needs the optional `YawNorth`, `VelocityX` and
+   `VelocityY`. One is saved per owner, track and layout (`track_outlines`).
+   The axes are assumed: if `YawNorth` turns the other way, every outline is
+   mirrored and no test here can tell (EVA-63). Raise `TRACK_OUTLINE_VERSION`
+   with any change to them, so saved outlines are rebuilt. Do not ship
+   iRacing's own track drawings. The web draws an outline only when it matches
+   the track in `session.info`, and otherwise a circle labeled as schematic.
 5. **Replay.** The replay page reads `GET /api/sessions/:id/frames`. The
    page schema leaves `frames` as `unknown[]`
    (`packages/protocol/src/api.ts`). `apps/web/lib/api.ts` keeps

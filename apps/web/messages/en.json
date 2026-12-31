@@ -196,6 +196,7 @@
     "you": "You",
     "others": "Opponents",
     "schematic": "Schematic oval, not the real circuit.",
+    "outline": "Drawn from a lap this driver drove. Cars are shown on that line, north up.",
     "cars": "{count, plural, one {# car} other {# cars}}"
   },
   "glance": {

@@ -196,6 +196,7 @@
     "you": "Você",
     "others": "Adversários",
     "schematic": "Oval esquemático, não o traçado real do circuito.",
+    "outline": "Desenhado a partir de uma volta deste piloto. Os carros aparecem nessa linha, com o norte para cima.",
     "cars": "{count, plural, one {# carro} other {# carros}}"
   },
   "glance": {
