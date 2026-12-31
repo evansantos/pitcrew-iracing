@@ -13,7 +13,13 @@ import { live } from "./test-fixtures";
 type Fuel = NonNullable<CalloutFacts["fuel"]>;
 
 function fuel(change: Partial<Fuel> = {}): Fuel {
-  return { lapsUntilEmpty: 12, canFinish: false, ...change };
+  return {
+    lapsUntilEmpty: 12,
+    canFinish: false,
+    rough: false,
+    followsLeader: false,
+    ...change,
+  };
 }
 
 const stopIn = (lapsFromNow: number, inLap = 20) =>
@@ -25,6 +31,7 @@ function gap(seconds: number, closing = true, carIdx = 5) {
 
 const QUIET: CalloutFacts = {
   live: true,
+  hasStrategy: true,
   lap: 5,
   lapDistPct: 0.1,
   onPitRoad: false,
@@ -119,6 +126,7 @@ describe("CalloutPicker", () => {
           lapsFromNow: 3,
           addLiters: 20,
           tight: false,
+          rough: false,
         },
       ]);
       for (const laps of [4, 3, 4, 3, 2, 3]) {
@@ -153,6 +161,7 @@ describe("CalloutPicker", () => {
           lapsFromNow: 0,
           addLiters: 20,
           tight: false,
+          rough: false,
         },
       ]);
       expect(at({ lap: 15, fuel: stopIn(0, 15) }, 30)).toEqual([]);
@@ -222,7 +231,14 @@ describe("CalloutPicker", () => {
         mayReachPits: true,
       };
       expect(at({ fuel: close })).toEqual([
-        { kind: "stop", inLap: 9, lapsFromNow: 0, addLiters: 20, tight: true },
+        {
+          kind: "stop",
+          inLap: 9,
+          lapsFromNow: 0,
+          addLiters: 20,
+          tight: true,
+          rough: false,
+        },
       ]);
     });
 
@@ -245,6 +261,59 @@ describe("CalloutPicker", () => {
       expect(picker.next(yellow, 3500, "ordinary")?.callout.kind).toBe("flag");
       expect(picker.next(yellow, 5000, "nothing")?.callout.kind).toBe("stop");
       expect(picker.next(yellow, 9000, "nothing")).toBeNull();
+    });
+
+    it("turns into a warning to save fuel once it is too late to turn in", () => {
+      // The pits are close, but nobody knows where this track's entry is.
+      for (const [lapDistPct, lapsUntilEmpty] of [
+        [0.9, 0.08],
+        [0.91, 0.07],
+        [0.86, 0.13],
+      ] as const) {
+        const { at } = race();
+        const late = {
+          ...stopIn(0, 9),
+          lapsUntilEmpty,
+          dryBeforeNextPit: true,
+          mayReachPits: true,
+        };
+        expect(kinds(at({ lap: 9, fuel: late, lapDistPct }))).toEqual([
+          "runs_dry",
+        ]);
+      }
+    });
+
+    it("warns without another wait when the moment to call it passes", () => {
+      const { picker } = race();
+      const fuelNow = {
+        ...stopIn(0, 9),
+        dryBeforeNextPit: true,
+        mayReachPits: true,
+      };
+      const early = { ...QUIET, lap: 9, fuel: fuelNow, lapDistPct: 0.84 };
+      picker.see(early, 0);
+      expect(picker.next(early, 0, "nothing")).toBeNull();
+      const late = { ...early, lapDistPct: 0.87 };
+      picker.see(late, 2100);
+      expect(picker.next(late, 2100, "nothing")?.callout.kind).toBe("runs_dry");
+    });
+
+    it("is enough: a driver told to come in hears no second warning", () => {
+      const { at } = race();
+      const close = {
+        ...stopIn(0, 9),
+        dryBeforeNextPit: true,
+        mayReachPits: true,
+      };
+      expect(kinds(at({ lap: 9, fuel: close, lapDistPct: 0.5 }))).toEqual([
+        "stop",
+      ]);
+      expect(at({ lap: 9, fuel: close, lapDistPct: 0.9 })).toEqual([]);
+      // But it is news again a lap later.
+      const dry = fuel({ dryBeforeNextPit: true });
+      expect(kinds(at({ lap: 10, fuel: dry, lapDistPct: 0.1 }))).toEqual([
+        "runs_dry",
+      ]);
     });
 
     it("gives way to the warning when the car can't get there", () => {
@@ -408,6 +477,31 @@ describe("CalloutPicker", () => {
     expect(kinds(at(stale))).toEqual(["lost_data"]);
   });
 
+  it("says that only the plan stopped, and starts afresh when it is back", () => {
+    const { at } = race(1);
+    const plan = { fuel: stopIn(1), behind: gap(1) };
+    const noPlan = { hasStrategy: false, fuel: null, behind: null };
+    at({ lap: 5, fuel: stopIn(4) });
+    expect(kinds(at({ lap: 5, ...noPlan }))).toEqual(["lost_plan"]);
+    expect(at({ lap: 6, ...noPlan }, 60)).toEqual([]);
+    expect(kinds(at({ lap: 6, ...noPlan, flags: ["red"] }))).toEqual(["red"]);
+    expect(kinds(at({ lap: 6, ...plan }))).toEqual(["closing_behind", "stop"]);
+    // A session without any plan yet has lost nothing.
+    expect(race().at(noPlan)).toEqual([]);
+  });
+
+  it("does not trust what it saw before the data stopped", () => {
+    const { picker } = race();
+    const dry = { ...QUIET, fuel: fuel({ dryBeforeNextPit: true }) };
+    picker.see(dry, 0);
+    picker.see({ ...dry, live: false }, 1000);
+    picker.next({ ...dry, live: false }, 1000, "nothing");
+    picker.see(dry, 5000);
+    expect(picker.next(dry, 5000, "nothing")).toBeNull();
+    picker.see(dry, 7000);
+    expect(picker.next(dry, 7000, "nothing")?.callout.kind).toBe("runs_dry");
+  });
+
   it("drops what was waiting when the data stops", () => {
     const { picker } = race();
     picker.see({ ...QUIET, behind: gap(1) }, 0);
@@ -469,6 +563,8 @@ describe("CalloutPicker", () => {
 });
 
 describe("calloutFacts", () => {
+  const NOW = Date.UTC(2026, 11, 3, 12);
+
   type OkRivals = Extract<
     NonNullable<StrategyPayload["rivals"]>,
     { status: "ok" }
@@ -518,6 +614,7 @@ describe("calloutFacts", () => {
     } as const;
     return {
       ...initialLiveState(null),
+      strategySentAt: NOW,
       strategy: {
         ...payload,
         rivals: {
@@ -547,7 +644,7 @@ describe("calloutFacts", () => {
         rival({ classPosition: 2, gapToPlayerS: 1.5, carIdx: 2 }),
         rival({ classPosition: 4, gapToPlayerS: -0.8, carIdx: 4 }),
       ]),
-      true,
+      NOW,
     );
     expect(facts.ahead).toMatchObject({ carIdx: 2, seconds: 1.5 });
     expect(facts.behind).toMatchObject({ carIdx: 4, seconds: 0.8 });
@@ -562,7 +659,7 @@ describe("calloutFacts", () => {
           ...stateWith([rival({ classPosition: 2, gapToPlayerS: 1.5 })]),
           sessionInfo: { ...info, session: { ...info.session, type } },
         },
-        true,
+        NOW,
       ).ahead;
     expect(of("practice")).toBeNull();
     expect(of("qualify")).toBeNull();
@@ -576,9 +673,34 @@ describe("calloutFacts", () => {
         rival({ classPosition: 2, gapToPlayerS: -0.1 }),
         rival({ classPosition: 4, gapToPlayerS: null }),
       ]),
-      true,
+      NOW,
     );
     expect([facts.ahead, facts.behind]).toEqual([null, null]);
+  });
+
+  it("gives each part only while its own messages come", () => {
+    const state = {
+      ...stateWith([rival({ classPosition: 2, gapToPlayerS: 1.5 })]),
+      status: "open" as const,
+      snapshot: live("domain.snapshot", 0).payload,
+      snapshotSentAt: NOW,
+    };
+    const old = NOW - 10_000;
+    const both = calloutFacts(state, NOW);
+    expect(both).toMatchObject({ live: true, hasStrategy: true });
+    expect([both.fuel, both.ahead]).not.toContain(null);
+
+    const oldPlan = calloutFacts({ ...state, strategySentAt: old }, NOW);
+    expect(oldPlan).toMatchObject({ live: true, hasStrategy: false });
+    expect([oldPlan.fuel, oldPlan.ahead, oldPlan.behind]).toEqual([
+      null,
+      null,
+      null,
+    ]);
+    const oldCar = calloutFacts({ ...state, snapshotSentAt: old }, NOW);
+    expect(oldCar).toMatchObject({ live: false, hasStrategy: true });
+    const ended = calloutFacts({ ...state, status: "ended" }, NOW);
+    expect(ended).toMatchObject({ live: false, hasStrategy: false });
   });
 
   it("takes the known fuel use while there is no plan", () => {
@@ -593,6 +715,7 @@ describe("calloutFacts", () => {
     const facts = calloutFacts(
       {
         ...initialLiveState(null),
+        strategySentAt: NOW,
         strategy: {
           ...payload,
           fuel: {
@@ -603,9 +726,13 @@ describe("calloutFacts", () => {
           },
         },
       },
-      true,
+      NOW,
     );
-    expect(facts.fuel).toEqual(known);
+    expect(facts.fuel).toEqual({
+      ...known,
+      rough: true,
+      followsLeader: false,
+    });
   });
 
   it("calls a full course caution once, without its yellow", () => {
@@ -613,9 +740,10 @@ describe("calloutFacts", () => {
     const facts = calloutFacts(
       {
         ...initialLiveState(null),
+        snapshotSentAt: NOW,
         snapshot: { ...snapshot, flags: ["yellow", "caution", "white"] },
       },
-      true,
+      NOW,
     );
     expect(facts.flags).toEqual(["caution", "white"]);
   });

@@ -395,6 +395,7 @@
     },
     "say": {
       "lostData": "Perdi os seus dados. Siga pelo seu painel.",
+      "lostPlan": "Perdi o plano de combustível e as distâncias. Para isso, siga pelo seu painel.",
       "flag": {
         "red": "Bandeira vermelha.",
         "yellow": "Bandeira amarela.",
@@ -408,10 +409,10 @@
         "disqualified": "Você foi desclassificado.",
         "repair": "Bandeira de reparo. Você precisa parar."
       },
-      "runsDry": "O tanque seca antes de você chegar aos boxes. Economize combustível.",
-      "stopNow": "Pare nesta volta. Coloque {amount} {unit}.",
-      "stopTight": "Pare nesta volta e economize, vai ser no limite. Coloque {amount} {unit}.",
-      "stopBy": "Pare até o fim da volta {lap}. Coloque {amount} {unit}.",
+      "runsDry": "O tanque pode não durar até os boxes. Economize combustível.",
+      "stopNow": "Pare nesta volta. {rough, select, yes {Coloque cerca de} other {Coloque}} {amount} {unit}.",
+      "stopTight": "Pare nesta volta e economize, vai ser no limite. {rough, select, yes {Coloque cerca de} other {Coloque}} {amount} {unit}.",
+      "stopBy": "Pare até o fim da volta {lap}. {rough, select, yes {Coloque cerca de} other {Coloque}} {amount} {unit}.",
       "unit": {
         "liters": "{count, plural, one {litro} other {litros}}",
         "gallons": "{count, plural, one {galão} other {galões}}"
@@ -422,8 +423,9 @@
       "caught": "{car} está chegando atrás. {seconds} {count, plural, one {segundo} other {segundos}}.",
       "lap": "Volta {lap}.",
       "fuelGood": "O combustível parece dar até o fim.",
+      "fuelGoodEstimate": "Pela estimativa, o combustível dá até o fim.",
       "fuelShort": "O combustível deve chegar à bandeirada, mas economize.",
-      "fuelLaps": "Combustível para {count, plural, one {{laps} volta} other {{laps} voltas}}.",
+      "fuelLaps": "Combustível para {rough, select, yes {cerca de } other {}}{count, plural, one {{laps} volta} other {{laps} voltas}}.",
       "ahead": "À frente, {car}, {seconds} {count, plural, one {segundo} other {segundos}}.",
       "behind": "Atrás, {car}, {seconds} {count, plural, one {segundo} other {segundos}}.",
       "stopOff": "O combustível agora deve chegar à bandeirada sem essa parada."

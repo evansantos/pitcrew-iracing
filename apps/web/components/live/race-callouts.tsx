@@ -11,7 +11,6 @@ import {
   type ReportEvery,
   type SpokenCar,
 } from "@/lib/live/callouts";
-import { isNotLive } from "@/lib/live/plan-age";
 import { useLiveStore } from "@/lib/live/provider";
 import { Speaker, type SpeechProblem, voiceState } from "@/lib/live/speaker";
 import { roundedFuel, roundedLapsOfFuel } from "@/lib/units";
@@ -69,7 +68,7 @@ export function RaceCallouts({ units }: { units: UnitSystem }) {
     const look = () => {
       const state = store.getState();
       const now = Date.now();
-      const facts = calloutFacts(state, !isNotLive(state, now));
+      const facts = calloutFacts(state, now);
       picker.current?.see(facts, now);
       const voice = speaker.current;
       const next = voice && picker.current?.next(facts, now, voice.state);
@@ -183,6 +182,8 @@ function useCalloutWords(units: UnitSystem): (callout: Callout) => string {
     switch (callout.kind) {
       case "lost_data":
         return t("lostData");
+      case "lost_plan":
+        return t("lostPlan");
       case "flag":
         return t(`flag.${callout.flag}`);
       case "runs_dry":
@@ -200,6 +201,7 @@ function useCalloutWords(units: UnitSystem): (callout: Callout) => string {
           lap: callout.inLap,
           amount: number(value, units === "imperial" ? 2 : 1),
           unit: t(`unit.${unit}`, { count: value }),
+          rough: callout.rough ? "yes" : "no",
         });
       }
       case "closing_behind":
@@ -215,10 +217,17 @@ function useCalloutWords(units: UnitSystem): (callout: Callout) => string {
         if (fuel !== null) {
           parts.push(
             fuel.canFinish || fuel.reachesFlag === true
-              ? t(fuel.canFinish ? "fuelGood" : "fuelShort")
+              ? t(
+                  !fuel.canFinish
+                    ? "fuelShort"
+                    : fuel.rough || fuel.followsLeader
+                      ? "fuelGoodEstimate"
+                      : "fuelGood",
+                )
               : t("fuelLaps", {
                   laps: number(lapsOfFuel, 1),
                   count: lapsOfFuel,
+                  rough: fuel.rough ? "yes" : "no",
                 }),
           );
         }

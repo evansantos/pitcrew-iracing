@@ -395,6 +395,7 @@
     },
     "say": {
       "lostData": "I've lost your data. Go by your own dash.",
+      "lostPlan": "I've lost the fuel plan and the gaps. Go by your own dash for those.",
       "flag": {
         "red": "Red flag.",
         "yellow": "Yellow flag.",
@@ -408,10 +409,10 @@
         "disqualified": "You are disqualified.",
         "repair": "Repair flag. You need to pit."
       },
-      "runsDry": "The tank runs dry before you can reach the pits. Save fuel.",
-      "stopNow": "Box this lap. Add {amount} {unit}.",
-      "stopTight": "Box this lap and save fuel, it will be close. Add {amount} {unit}.",
-      "stopBy": "Box by the end of lap {lap}. Add {amount} {unit}.",
+      "runsDry": "The tank may not last to the pits. Save fuel.",
+      "stopNow": "Box this lap. {rough, select, yes {Add about} other {Add}} {amount} {unit}.",
+      "stopTight": "Box this lap and save fuel, it will be close. {rough, select, yes {Add about} other {Add}} {amount} {unit}.",
+      "stopBy": "Box by the end of lap {lap}. {rough, select, yes {Add about} other {Add}} {amount} {unit}.",
       "unit": {
         "liters": "{count, plural, one {liter} other {liters}}",
         "gallons": "{count, plural, one {gallon} other {gallons}}"
@@ -422,8 +423,9 @@
       "caught": "{car} is closing in behind. {seconds} {count, plural, one {seconds} other {seconds}}.",
       "lap": "Lap {lap}.",
       "fuelGood": "Fuel looks good to the end.",
+      "fuelGoodEstimate": "By estimate, the fuel lasts to the end.",
       "fuelShort": "Fuel should reach the flag, but save some.",
-      "fuelLaps": "{count, plural, one {{laps} lap} other {{laps} laps}} of fuel.",
+      "fuelLaps": "{rough, select, yes {About } other {}}{count, plural, one {{laps} lap} other {{laps} laps}} of fuel.",
       "ahead": "Ahead, {car}, {seconds} {count, plural, one {seconds} other {seconds}}.",
       "behind": "Behind, {car}, {seconds} {count, plural, one {seconds} other {seconds}}.",
       "stopOff": "Fuel should now reach the flag without that stop."

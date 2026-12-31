@@ -1,4 +1,5 @@
 import type { SessionFlag, StrategyPayload } from "@pitcrew/protocol";
+import { isFresh } from "./plan-age";
 import type { LiveState } from "./store";
 
 /**
@@ -39,11 +40,21 @@ export interface FuelFacts
     >
   > {
   lapsUntilEmpty: number;
+  /** From the fuel use that is known, not from a plan. */
+  rough: boolean;
+  /** Rests on the cars ahead, whose stops or pace can add a lap. */
+  followsLeader: boolean;
 }
 
 export interface CalloutFacts {
-  /** False once nothing new has come for a while, or the view has ended. */
+  /**
+   * False once no snapshot has come for a while, or the view has ended. Where
+   * the car is, the lap and the flags come with it, and without them no other
+   * call can be trusted either.
+   */
   live: boolean;
+  /** The same for the strategy: the fuel, the stop and the gaps. */
+  hasStrategy: boolean;
   lap: number | null;
   /** 0 to 1 around the lap. */
   lapDistPct: number;
@@ -59,6 +70,7 @@ export interface CalloutFacts {
 
 export type Callout =
   | { kind: "lost_data" }
+  | { kind: "lost_plan" }
   | { kind: "flag"; flag: SessionFlag }
   | { kind: "runs_dry" }
   | { kind: "stop_off" }
@@ -69,6 +81,7 @@ export type Callout =
       addLiters: number;
       /** The tank may be dry before the pits. */
       tight: boolean;
+      rough: boolean;
     }
   | { kind: "closing_behind" | "closing_ahead"; gap: Gap }
   | {
@@ -87,24 +100,43 @@ type OkRivals = Extract<
   { status: "ok" }
 >;
 
-export function calloutFacts(state: LiveState, live: boolean): CalloutFacts {
-  const fuel = state.strategy?.fuel;
+export function calloutFacts(state: LiveState, now: number): CalloutFacts {
+  const { snapshot } = state;
+  const hasStrategy = isFresh(state, state.strategySentAt, now);
+  // Each is worth only as much as its own age: a running snapshot says nothing
+  // about a plan that stopped coming.
+  const strategy = hasStrategy ? state.strategy : null;
   const type = state.sessionInfo?.session.type ?? "unknown";
   // Outside a race the order is by best lap, so the next car in it is not one
   // to chase or to hold off.
   const rivals =
-    type === "race" || type === "unknown" ? state.strategy?.rivals : undefined;
+    type === "race" || type === "unknown" ? strategy?.rivals : undefined;
   return {
-    live,
-    lap: state.snapshot?.lap ?? null,
-    lapDistPct: state.snapshot?.lapDistPct ?? 0,
-    onPitRoad: state.snapshot?.onPitRoad ?? false,
-    leading: state.snapshot?.player.position === 1,
-    flags: spokenFlags(state.snapshot?.flags ?? []),
-    fuel: fuel?.status === "estimated" ? fuel : (fuel?.known ?? null),
+    live: isFresh(state, state.snapshotSentAt, now),
+    hasStrategy,
+    lap: snapshot?.lap ?? null,
+    lapDistPct: snapshot?.lapDistPct ?? 0,
+    onPitRoad: snapshot?.onPitRoad ?? false,
+    leading: snapshot?.player.position === 1,
+    flags: spokenFlags(snapshot?.flags ?? []),
+    fuel: fuelFacts(strategy?.fuel),
     ahead: rivals?.status === "ok" ? gapTo(rivals, -1) : null,
     behind: rivals?.status === "ok" ? gapTo(rivals, 1) : null,
   };
+}
+
+function fuelFacts(fuel: StrategyPayload["fuel"] | undefined) {
+  if (fuel?.status === "estimated") {
+    return {
+      ...fuel,
+      rough: false,
+      followsLeader:
+        fuel.assumptions?.includes("player_laps_follow_leader_finish") === true,
+    };
+  }
+  return fuel?.known == null
+    ? null
+    : { ...fuel.known, rough: true, followsLeader: false };
 }
 
 /** A full course caution comes with yellow flags. One call is enough. */
@@ -134,17 +166,6 @@ function stopToCall(facts: CalloutFacts) {
     : stop;
 }
 
-/** Whether to say so: there is some fuel left to save, and no stop to call. */
-function runsDry(facts: CalloutFacts): boolean {
-  const { fuel, onPitRoad } = facts;
-  return (
-    fuel?.dryBeforeNextPit === true &&
-    fuel.lapsUntilEmpty > EMPTY_LAPS &&
-    !onPitRoad &&
-    neededStop(facts) === null
-  );
-}
-
 function gapTo(
   { player, rivals }: OkRivals,
   side: -1 | 1,
@@ -169,6 +190,15 @@ function gapTo(
     seconds: Math.abs(gapS),
     closing: rival.gapTrend.trend === "closing",
   };
+}
+
+/** The tank may not last to the pits, and there is some fuel left to save. */
+function mayRunDry({ fuel, onPitRoad }: CalloutFacts): boolean {
+  return (
+    fuel?.dryBeforeNextPit === true &&
+    fuel.lapsUntilEmpty > EMPTY_LAPS &&
+    !onPitRoad
+  );
 }
 
 /** A gap this small, and shrinking, is worth a call. */
@@ -232,6 +262,7 @@ export class CalloutPicker {
   private waiting: Waiting[] = [];
   private started = false;
   private lostData = false;
+  private hadStrategy = false;
   private flagsOut: readonly SessionFlag[] = [];
   private readonly flagSeenMs = new Map<SessionFlag, number>();
   private dryAtMs = Number.NEGATIVE_INFINITY;
@@ -244,6 +275,8 @@ export class CalloutPicker {
   private stopCalled: number | null = null;
   /** The last lap that "this lap" was called for. */
   private boxLap: number | null = null;
+  /** The last lap on which the driver was told so out loud. */
+  private boxToldLap: number | null = null;
   /** Since when a stop that was called is not needed any more. */
   private stopGoneMs: number | null = null;
   /** The lap on which the checkered flag was first out, while it is. */
@@ -267,6 +300,7 @@ export class CalloutPicker {
         this.lostData = true;
         // Everything else is about a car nobody can see any more.
         this.waiting = [];
+        this.forgetTimes();
         this.add({
           key: "lost_data",
           urgent: true,
@@ -277,6 +311,7 @@ export class CalloutPicker {
       }
       return;
     }
+    this.seeStrategy(facts, nowMs);
     this.seeFlags(facts, nowMs);
     this.seeFinish(facts, nowMs);
     if (!this.finished) {
@@ -329,6 +364,20 @@ export class CalloutPicker {
   private add(waiting: Waiting): void {
     this.waiting = this.waiting.filter(({ key }) => key !== waiting.key);
     this.waiting.push(waiting);
+  }
+
+  /** The stop, the fuel and the gaps drop out by themselves: they are null. */
+  private seeStrategy({ hasStrategy }: CalloutFacts, nowMs: number): void {
+    if (this.hadStrategy && !hasStrategy && !this.finished) {
+      this.add({
+        key: "lost_plan",
+        urgent: false,
+        rank: RANK.stop,
+        atMs: nowMs,
+        read: (now) => (now.hasStrategy ? null : { kind: "lost_plan" }),
+      });
+    }
+    this.hadStrategy = hasStrategy;
   }
 
   private seeFlags({ flags }: CalloutFacts, nowMs: number): void {
@@ -388,11 +437,12 @@ export class CalloutPicker {
   }
 
   private seeFuel(facts: CalloutFacts, nowMs: number): void {
-    this.drySinceMs = runsDry(facts) ? (this.drySinceMs ?? nowMs) : null;
+    this.drySinceMs = mayRunDry(facts) ? (this.drySinceMs ?? nowMs) : null;
     if (
       this.drySinceMs !== null &&
       nowMs - this.drySinceMs >= SURE_MS &&
-      nowMs - this.dryAtMs >= DRY_AGAIN_MS
+      nowMs - this.dryAtMs >= DRY_AGAIN_MS &&
+      this.saveFuel(facts)
     ) {
       this.dryAtMs = nowMs;
       this.add({
@@ -400,7 +450,7 @@ export class CalloutPicker {
         urgent: true,
         rank: RANK.stop,
         atMs: nowMs,
-        read: (now) => (runsDry(now) ? { kind: "runs_dry" } : null),
+        read: (now) => (this.saveFuel(now) ? { kind: "runs_dry" } : null),
       });
     }
     if (facts.onPitRoad) {
@@ -444,15 +494,32 @@ export class CalloutPicker {
       atMs: nowMs,
       read: (now) => {
         const at = stopToCall(now);
-        return at === null
-          ? null
-          : {
-              kind: "stop",
-              ...at,
-              tight: now.fuel?.dryBeforeNextPit === true,
-            };
+        if (at === null) {
+          return null;
+        }
+        if (at.lapsFromNow === 0) {
+          this.boxToldLap = now.lap;
+        }
+        return {
+          kind: "stop",
+          ...at,
+          tight: now.fuel?.dryBeforeNextPit === true,
+          rough: now.fuel?.rough === true,
+        };
       },
     });
+  }
+
+  /**
+   * Whether saving fuel is all there is to say. Not while the stop can still be
+   * called, nor to a driver who was told to come in on this lap.
+   */
+  private saveFuel(facts: CalloutFacts): boolean {
+    return (
+      mayRunDry(facts) &&
+      stopToCall(facts) === null &&
+      (this.boxToldLap === null || this.boxToldLap !== facts.lap)
+    );
   }
 
   /** Takes a called stop back, once the plan has done without it for a while. */
@@ -480,6 +547,14 @@ export class CalloutPicker {
   private forgetStop(): void {
     this.stopCalled = null;
     this.boxLap = null;
+    this.boxToldLap = null;
+    this.stopGoneMs = null;
+  }
+
+  /** After a hole in the data nothing has lasted "without a break". */
+  private forgetTimes(): void {
+    this.drySinceMs = null;
+    this.stopSinceMs = null;
     this.stopGoneMs = null;
   }
 

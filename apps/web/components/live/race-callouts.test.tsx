@@ -100,6 +100,13 @@ function setup(
       const message = live("domain.snapshot", seq++);
       send({ ...message, payload: { ...message.payload, ...change } });
     },
+    known(fuel: object) {
+      const message = live("strategy.recommendation", seq++);
+      send({
+        ...message,
+        payload: { ...message.payload, fuel } as typeof message.payload,
+      });
+    },
     fuel(change: object) {
       const message = live("strategy.recommendation", seq++);
       send({
@@ -170,6 +177,7 @@ describe("RaceCallouts", () => {
     press(locale === "en" ? "Turn on race calls" : "Ligar os avisos");
     speech.finish();
     // Rounded up, like the fuel to add on the card.
+    race.snapshot({});
     race.fuel({ nextStop: { inLap: 12, lapsFromNow: 3, addLiters: 33.71 } });
     act(() => vi.advanceTimersByTime(3000));
     expect(speech.texts().at(-1)).toBe(text);
@@ -212,6 +220,109 @@ describe("RaceCallouts", () => {
       "I've lost your data. Go by your own dash.",
     );
   });
+
+  it("never reads out a plan that stopped coming while the car goes on", () => {
+    const speech = fakeSpeech();
+    const race = setup();
+    fireEvent.change(screen.getByRole("combobox"), { target: { value: "1" } });
+    press("Turn on race calls");
+    speech.finish();
+    race.fuel({});
+    /** The car's snapshots, one a second, and every call spoken at once. */
+    const drive = (laps: readonly number[], plan: boolean) => {
+      for (const lap of laps) {
+        for (let i = 0; i < 6; i += 1) {
+          race.snapshot({ lap });
+          if (plan) {
+            race.fuel({});
+          }
+          act(() => vi.advanceTimersByTime(1000));
+          speech.finish();
+        }
+      }
+    };
+    drive([7, 8], true);
+    expect(speech.texts().at(-1)).toBe("Lap 8. 8.1 laps of fuel.");
+    const before = speech.said.length;
+    drive([8, 8, 9, 10, 11], false);
+    expect(speech.texts().slice(before)).toEqual([
+      "I've lost the fuel plan and the gaps. Go by your own dash for those.",
+    ]);
+    drive([12], true);
+    expect(speech.texts().at(-1)).toBe("Lap 12. 8.1 laps of fuel.");
+
+    // The other way round, the plan alone says nothing about the car.
+    const then = speech.said.length;
+    for (let i = 0; i < 30; i += 1) {
+      race.fuel({ nextStop: { inLap: 12, lapsFromNow: 0, addLiters: 20 } });
+      act(() => vi.advanceTimersByTime(1000));
+      speech.finish();
+    }
+    expect(speech.texts().slice(then)).toContain(
+      "I've lost your data. Go by your own dash.",
+    );
+    expect(speech.texts().at(-1)).toBe(
+      "I've lost your data. Go by your own dash.",
+    );
+  });
+
+  it.each([
+    [{ canFinish: true }, "Fuel looks good to the end."],
+    [
+      {
+        canFinish: true,
+        assumptions: ["player_laps_follow_leader_finish"],
+      },
+      "By estimate, the fuel lasts to the end.",
+    ],
+  ])("says so when the plan is an estimate: %j", (change, text) => {
+    const speech = fakeSpeech();
+    const race = setup();
+    fireEvent.change(screen.getByRole("combobox"), { target: { value: "1" } });
+    press("Turn on race calls");
+    speech.finish();
+    race.snapshot({ lap: 7 });
+    race.fuel(change);
+    race.snapshot({ lap: 8 });
+    act(() => vi.advanceTimersByTime(3000));
+    expect(speech.texts().at(-1)).toBe(`Lap 8. ${text}`);
+  });
+
+  it.each([
+    ["en", "Turn on race calls", "Add about 20 liters.", "About 2.1 laps of"],
+    ["pt-BR", "Ligar os avisos", "Coloque cerca de 20 litros.", "cerca de 2,1"],
+  ] as const)(
+    "calls it about when there is only a known use, in %s",
+    (locale, button, add, laps) => {
+      const speech = fakeSpeech([voice("en-US"), voice("pt-BR")]);
+      const race = setup(locale);
+      fireEvent.change(screen.getByRole("combobox"), {
+        target: { value: "1" },
+      });
+      press(button);
+      speech.finish();
+      race.snapshot({ lap: 7 });
+      const known = {
+        status: "insufficient_data",
+        litersRemaining: 5,
+        litersPerLap: null,
+        known: {
+          litersPerLap: 2.5,
+          lapsUntilEmpty: 2.1,
+          source: "last_stint",
+          canFinish: false,
+          nextStop: { inLap: 8, lapsFromNow: 1, addLiters: 20 },
+        },
+      };
+      race.known(known);
+      act(() => vi.advanceTimersByTime(3000));
+      expect(speech.texts().at(-1)).toContain(add);
+      speech.finish();
+      race.snapshot({ lap: 8 });
+      act(() => vi.advanceTimersByTime(3000));
+      expect(speech.texts().at(-1)).toContain(laps);
+    },
+  );
 
   it("goes on when the browser never says a call is done", () => {
     const speech = fakeSpeech();

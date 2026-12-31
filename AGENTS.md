@@ -112,7 +112,9 @@ There is no sim reader in this tree. A paired relay (outside the repo) opens
    when. It works no strategy out: the stop is `nextStop` in the fuel block
    and flags are `flags` in the snapshot. While there is no plan, after a stop
    or a caution, `known` carries the same answers from the fuel use that is
-   known, so a short stint does not run dry unannounced. Calls name other cars by position
+   known, so a short stint does not run dry unannounced. The snapshot and
+   the strategy each count only while they are fresh themselves: a running
+   snapshot must never carry an old plan. Calls name other cars by position
    and number only, even with consent, because a browser voice can be a
    server's. The flag bits are assumed from the SDK header (EVA-63).
 5. **Replay.** The replay page reads `GET /api/sessions/:id/frames`. The

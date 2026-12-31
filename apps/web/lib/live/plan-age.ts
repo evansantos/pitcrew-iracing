@@ -62,10 +62,26 @@ function oldPlanAge(sentAt: number | null, now: number): number | null {
   return Math.floor((now - sentAt) / SECOND_MS);
 }
 
-export function isNotLive(state: LiveState, now: number): boolean {
+function isNotLive(state: LiveState, now: number): boolean {
   return (
     state.status === "ended" ||
     oldPlanAge(selectDataSentAt(state), now) !== null
+  );
+}
+
+/**
+ * Whether one kind of message, last sent at `sentAt`, is still coming. The
+ * snapshot and the strategy can stop separately.
+ */
+export function isFresh(
+  state: LiveState,
+  sentAt: number | null,
+  now: number,
+): boolean {
+  return (
+    state.status !== "ended" &&
+    sentAt !== null &&
+    oldPlanAge(sentAt, now) === null
   );
 }
 
