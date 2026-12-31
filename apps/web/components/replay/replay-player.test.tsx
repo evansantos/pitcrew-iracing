@@ -197,7 +197,8 @@ describe("ReplayPlayer", () => {
   it("scrubs to a frame and moves the chart marker", async () => {
     renderPlayer();
     const slider = await screen.findByRole("slider");
-    expect(charts.created).toHaveLength(2);
+    // The charts are created in an effect that can run after the slider shows.
+    await waitFor(() => expect(charts.created).toHaveLength(2));
     const [speedChart] = charts.created;
     expect(speedChart?.data[0]).toEqual([
       0.1, 0.2, 0.30000000000000004, 0.4, 0.5,
@@ -408,12 +409,17 @@ describe("ReplayPlayer", () => {
     });
     const table = await screen.findByRole("table");
 
-    const deltaCharts = charts.created.filter(
-      (chart) =>
-        !chart.destroyed &&
-        chart.options.series.some((series) => series.label?.includes("Delta")),
-    );
-    expect(deltaCharts).toHaveLength(1);
+    const findDeltaCharts = () =>
+      charts.created.filter(
+        (chart) =>
+          !chart.destroyed &&
+          chart.options.series.some((series) =>
+            series.label?.includes("Delta"),
+          ),
+      );
+    // The chart is created in an effect that can run after the table shows.
+    await waitFor(() => expect(findDeltaCharts()).toHaveLength(1));
+    const deltaCharts = findDeltaCharts();
     expect(
       deltaCharts[0]?.options.series.map((series) => series.label),
     ).toEqual(["Lap distance", "Delta to lap 4 (s)"]);
@@ -440,6 +446,37 @@ describe("ReplayPlayer", () => {
     ]);
   });
 
+  it.each([
+    [
+      "en",
+      "Above zero, lap 3 is slower than lap 4. Below zero, it's faster.",
+      "Sector times, lap 3 against lap 4. Positive deltas are time lost.",
+    ],
+    [
+      "pt-BR",
+      "Acima de zero, a volta 3 é mais lenta que a volta 4. Abaixo de zero, é mais rápida.",
+      "Tempos por setor, volta 3 contra a volta 4. Diferenças positivas são tempo perdido.",
+    ],
+  ] as const)(
+    "shows what the sign of a delta means (%s)",
+    async (locale, chartNote, tableNote) => {
+      renderPlayer({
+        locale,
+        loadLap: async (lap) =>
+          lapLoad(lap, [30, 30, 30], lap === 3 ? 100 : 300),
+      });
+      await screen.findByRole("slider");
+      const { compare } = (locale === "en" ? en : ptBR).replay;
+      fireEvent.change(screen.getByRole("combobox", { name: compare }), {
+        target: { value: "4" },
+      });
+      for (const note of [chartNote, tableNote]) {
+        const shown = await screen.findByText(note);
+        expect(shown.closest(".sr-only")).toBeNull();
+      }
+    },
+  );
+
   it("lists a bridged lap and says its gap was filled in", async () => {
     const three = lapLoad(3, [30, 30, 30]);
     const loads: Record<number, LoadedLap> = {
@@ -462,6 +499,9 @@ describe("ReplayPlayer", () => {
     });
     await screen.findByRole("slider");
     expect(screen.getByText(en.replay.bridged)).toBeTruthy();
+    // The page never picks a best lap, so its notice must not say it does.
+    expect(document.body.textContent).not.toMatch(/best lap/i);
+    expect(ptBR.replay.bridged).not.toMatch(/melhor volta/i);
     const lapSelect = screen.getByRole("combobox", { name: "Lap" });
     await waitFor(() => {
       expect(

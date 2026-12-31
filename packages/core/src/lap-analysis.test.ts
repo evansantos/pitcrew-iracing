@@ -1024,6 +1024,34 @@ describe("splitLaps, dropped frames (EVA-100)", () => {
     return split.laps.map((lap) => lap.bridgedSamples);
   }
 
+  it("on a short oval, 0.9 s of lost frames is a gap and a tow is still a jump", () => {
+    // 16 s a lap at 20 Hz. The last frame before the hole is at t = 23.95 and
+    // the next at 24.85. 0.9 s of driving is 0.9 / 16 = 0.05625 of a lap, over
+    // the 0.05 step limit though under the 1 s gap limit.
+    const lost = without(
+      constantSamples({ lapTimeS: 16, dt: 0.05, endS: 60 }),
+      480,
+      496,
+    );
+    const broken = (samples: readonly LapSample[]) =>
+      reasons(ok(splitLaps(samples)).dropped).slice(1, 3);
+    expect(broken(lost)).toEqual(["time_gap", "time_gap"]);
+
+    // Put down elsewhere after the same hole: 0.05 further than driving at
+    // that pace gets (0.10625, 1.9 times as far), or 0.2 behind.
+    const movedBy = (offset: number) =>
+      lost.map((sample) => {
+        if (sample.SessionTime < 24) {
+          return sample;
+        }
+        const progress = 0.8975 + sample.SessionTime / 16 + offset;
+        const whole = Math.floor(progress);
+        return { ...sample, Lap: whole + 1, LapDistPct: progress - whole };
+      });
+    expect(broken(movedBy(0.05))).toEqual(["position_jump", "position_jump"]);
+    expect(broken(movedBy(-0.2))).toEqual(["position_jump", "position_jump"]);
+  });
+
   it("a lap shortened by dropped frames is marked and is not the best lap", () => {
     // 150.00 to 150.80 are missing (17 samples), so 149.95 is followed by
     // 150.85, 0.9 s later. The car comes back 0.04 of a lap further on, where

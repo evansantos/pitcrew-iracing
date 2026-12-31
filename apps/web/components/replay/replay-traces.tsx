@@ -134,14 +134,22 @@ export function ReplayTraces({
         height={220}
         label={t("speedChart")}
       />
-      {deltaData !== null && deltaOptions !== null && (
-        <UplotChart
-          options={deltaOptions}
-          data={deltaData}
-          markerX={markerDistance}
-          height={160}
-          label={t("deltaChart")}
-        />
+      {delta !== null && deltaData !== null && deltaOptions !== null && (
+        <div className="grid gap-1">
+          <UplotChart
+            options={deltaOptions}
+            data={deltaData}
+            markerX={markerDistance}
+            height={160}
+            label={t("deltaChart")}
+          />
+          <p className="text-xs text-muted-foreground">
+            {t("deltaSign", {
+              lap: primaryLap,
+              compareLap: delta.referenceLap,
+            })}
+          </p>
+        </div>
       )}
       <UplotChart
         options={inputOptions}

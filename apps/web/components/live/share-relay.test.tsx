@@ -1,5 +1,11 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { NextIntlClientProvider } from "next-intl";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import en from "@/messages/en.json";
@@ -43,7 +49,9 @@ describe("share and relay controls", () => {
       />,
     );
     expect(
-      screen.getByText("Anyone with this link sees fuel and laps of fuel."),
+      screen.getByText(
+        /^Anyone with this link sees this session live: the driver's name, .*speed, gear, lap, position, fuel, and the other cars and their positions\.$/,
+      ),
     ).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Create link" }));
     expect(onCreate).toHaveBeenCalledOnce();
@@ -59,6 +67,56 @@ describe("share and relay controls", () => {
     fireEvent.click(screen.getByRole("button", { name: "Revoke" }));
     expect(onRevoke).toHaveBeenCalledWith(link.id);
     expect(screen.getByText(/2 viewers/)).toBeTruthy();
+  });
+
+  it("says Copied only once the link is on the clipboard", async () => {
+    let finish = () => {};
+    const onCopy = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const ui = (code: string) => (
+      <NextIntlClientProvider locale="en" messages={en} timeZone="UTC">
+        <ShareLinks
+          links={[]}
+          createdCode={code}
+          onCreate={() => {}}
+          onRevoke={() => {}}
+          onCopy={onCopy}
+        />
+      </NextIntlClientProvider>
+    );
+    const view = render(ui("AB23CD"));
+    fireEvent.click(screen.getByRole("button", { name: "Copy" }));
+    await Promise.resolve();
+    expect(screen.queryByRole("button", { name: "Copied" })).toBeNull();
+    finish();
+    expect(await screen.findByRole("button", { name: "Copied" })).toBeTruthy();
+
+    // Another link has not been copied yet.
+    view.rerender(ui("EF45GH"));
+    expect(screen.getByRole("button", { name: "Copy" })).toBeTruthy();
+  });
+
+  it("shows the link to select when copying fails", async () => {
+    wrap(
+      <ShareLinks
+        links={[]}
+        createdCode="AB23CD"
+        onCreate={() => {}}
+        onRevoke={() => {}}
+        onCopy={() => Promise.reject(new Error("denied"))}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Copy" }));
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toContain(
+        `${window.location.origin}/en/view#AB23CD`,
+      );
+    });
+    expect(screen.queryByRole("button", { name: "Copied" })).toBeNull();
   });
 
   it("pairs a relay and revokes a device", () => {

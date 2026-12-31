@@ -43,7 +43,7 @@ export function LapComparisonSummary({
         </span>
       </p>
       <table className="w-full max-w-md text-sm tabular-nums">
-        <caption className="sr-only">
+        <caption className="pb-1 text-left text-xs text-muted-foreground">
           {t("sectorTable", { lap, compareLap })}
         </caption>
         <thead>

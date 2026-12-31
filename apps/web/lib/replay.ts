@@ -164,7 +164,8 @@ export const LAP_CACHE_SIZE = 8;
 /**
  * Remembers each lap's request so switching back and forth reads it once.
  * Only the `LAP_CACHE_SIZE` most recently used laps are kept. A failed
- * request is forgotten, so picking the lap again retries it.
+ * request is forgotten, so picking the lap again retries it. So is one that
+ * may have caught the recording still being written.
  */
 export function cachedLapLoader(
   load: (lap: number) => Promise<LoadedLap>,
@@ -180,11 +181,16 @@ export function cachedLapLoader(
     }
     const request = load(lap);
     cache.set(lap, request);
-    request.catch(() => {
+    const forget = () => {
       if (cache.get(lap) === request) {
         cache.delete(lap);
       }
-    });
+    };
+    request.then((loaded) => {
+      if (endsEarly(loaded)) {
+        forget();
+      }
+    }, forget);
     while (cache.size > LAP_CACHE_SIZE) {
       const oldest = cache.keys().next().value;
       if (oldest === undefined) {
@@ -194,6 +200,17 @@ export function cachedLapLoader(
     }
     return request;
   };
+}
+
+/**
+ * True when the recording stopped before the frames read after the lap. The
+ * server stores frames in batches, so a lap opened as it ends can miss its
+ * last ones until the next batch. While storage is down it can miss them all,
+ * though the lap is listed. The last lap of a finished recording looks the
+ * same and is read again each time it is picked.
+ */
+function endsEarly(loaded: LoadedLap): boolean {
+  return !loaded.truncated && loaded.after.length < NEIGHBOUR_FRAMES;
 }
 
 /** One lap's frames by session time. Frames of other laps are dropped. */
