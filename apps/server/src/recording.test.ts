@@ -154,10 +154,12 @@ function recordingEpochHoldSize(recorder: SessionRecorder): number {
 }
 
 type RecorderFinish = (
-  ownerUserId: string,
-  sessionId: string,
-  exceptWork?: Promise<void>,
-) => Promise<void>;
+  ...args: Parameters<SessionRecorder["finish"]>
+) => ReturnType<SessionRecorder["finish"]>;
+
+type RecordingAfterPendingSplit = (
+  ...args: Parameters<SessionRecorder["recordingAfterPendingSplit"]>
+) => ReturnType<SessionRecorder["recordingAfterPendingSplit"]>;
 
 function spyOnRecorderFinish(recorder: SessionRecorder) {
   const target = recorder as unknown as { finish: RecorderFinish };
@@ -165,6 +167,17 @@ function spyOnRecorderFinish(recorder: SessionRecorder) {
   return {
     originalFinish,
     spy: vi.spyOn(target, "finish"),
+  };
+}
+
+function spyOnRecordingAfterPendingSplit(recorder: SessionRecorder) {
+  const target = recorder as unknown as {
+    recordingAfterPendingSplit: RecordingAfterPendingSplit;
+  };
+  const original = target.recordingAfterPendingSplit.bind(recorder);
+  return {
+    original,
+    spy: vi.spyOn(target, "recordingAfterPendingSplit"),
   };
 }
 
@@ -1693,25 +1706,15 @@ describe("session recordings", () => {
       startedAt: new Date("2026-06-01T13:00:00.000Z"),
       recordingObjectKey: null,
     });
-    const proto = SessionRecorder.prototype as unknown as {
-      recordingAfterPendingSplit: (
-        message: IngestedMessage,
-        key: string,
-        recordingId: string,
-      ) => Promise<string>;
-    };
-    const original = proto.recordingAfterPendingSplit;
+    const { original, spy: splitSpy } =
+      spyOnRecordingAfterPendingSplit(recorder);
     const joining = latch();
-    proto.recordingAfterPendingSplit = async function (
-      message,
-      key,
-      recordingId,
-    ) {
+    splitSpy.mockImplementation(async (message, key, recordingId) => {
       if (message.sessionId === reconnect.id) {
         joining.open();
       }
-      return original.call(this, message, key, recordingId);
-    };
+      return original(message, key, recordingId);
+    });
     try {
       armed = true;
       recorder.accept(
@@ -1774,7 +1777,7 @@ describe("session recordings", () => {
       ).toBe(true);
     } finally {
       flushGate.open();
-      proto.recordingAfterPendingSplit = original;
+      splitSpy.mockRestore();
     }
   }, 15_000);
 
@@ -2019,29 +2022,19 @@ describe("session recordings", () => {
     }
     await recorder.settled();
 
-    const proto = SessionRecorder.prototype as unknown as {
-      recordingAfterPendingSplit: (
-        message: IngestedMessage,
-        key: string,
-        recordingId: string,
-      ) => Promise<string>;
-    };
-    const original = proto.recordingAfterPendingSplit;
+    const { original, spy: splitSpy } =
+      spyOnRecordingAfterPendingSplit(recorder);
     const held = latch();
     const gate = latch();
     let armed = true;
-    proto.recordingAfterPendingSplit = async function (
-      message,
-      key,
-      recordingId,
-    ) {
+    splitSpy.mockImplementation(async (message, key, recordingId) => {
       if (armed && message.sessionId === session.id) {
         armed = false;
         held.open();
         await gate.wait;
       }
-      return original.call(this, message, key, recordingId);
-    };
+      return original(message, key, recordingId);
+    });
     try {
       const moved = infoMessage(session.id, 6, 1);
       recorder.accept(ingested(owner.id, device.id, moved));
@@ -2101,7 +2094,7 @@ describe("session recordings", () => {
       expect(recorder.bufferCount()).toBe(0);
     } finally {
       gate.open();
-      proto.recordingAfterPendingSplit = original;
+      splitSpy.mockRestore();
     }
   }, 15_000);
 
@@ -2130,22 +2123,12 @@ describe("session recordings", () => {
     );
     await recorder.settled();
 
-    const proto = SessionRecorder.prototype as unknown as {
-      recordingAfterPendingSplit: (
-        message: IngestedMessage,
-        key: string,
-        recordingId: string,
-      ) => Promise<string>;
-    };
-    const original = proto.recordingAfterPendingSplit;
+    const { original, spy: splitSpy } =
+      spyOnRecordingAfterPendingSplit(recorder);
     const bothHeld = latch();
     const gate = latch();
     let waiting = 0;
-    proto.recordingAfterPendingSplit = async function (
-      message,
-      key,
-      recordingId,
-    ) {
+    splitSpy.mockImplementation(async (message, key, recordingId) => {
       if (message.sessionId === session.id || message.sessionId === other.id) {
         waiting += 1;
         if (waiting === 2) {
@@ -2153,8 +2136,8 @@ describe("session recordings", () => {
         }
         await gate.wait;
       }
-      return original.call(this, message, key, recordingId);
-    };
+      return original(message, key, recordingId);
+    });
     try {
       recorder.accept(
         ingested(owner.id, device.id, infoMessage(session.id, 2, 1)),
@@ -2207,7 +2190,7 @@ describe("session recordings", () => {
       expect(movedText.includes('"LapLastLapTime":94')).toBe(true);
     } finally {
       gate.open();
-      proto.recordingAfterPendingSplit = original;
+      splitSpy.mockRestore();
     }
   }, 15_000);
 
@@ -2262,7 +2245,13 @@ describe("session recordings", () => {
       for (let step = 0; step < 1000; step += 1) {
         const rows = await listSessionsForOwner(database.db, owner.id);
         const endedAt = rows.find((row) => row.id === session.id)?.endedAt;
-        if (endedAt !== null && endedAt !== undefined) {
+        // finishNow writes endedAt, then bumps the epoch. Waiting only for
+        // the row can observe the finish before that bump is visible.
+        if (
+          endedAt !== null &&
+          endedAt !== undefined &&
+          recordingEpochSize(recorder) > 0
+        ) {
           firstEndedAt = endedAt;
           break;
         }
@@ -5641,30 +5630,20 @@ describe("session recordings", () => {
     );
     await recorder.settled();
 
-    const proto = SessionRecorder.prototype as unknown as {
-      recordingAfterPendingSplit: (
-        message: IngestedMessage,
-        key: string,
-        recordingId: string,
-      ) => Promise<string>;
-    };
-    const original = proto.recordingAfterPendingSplit;
+    const { original, spy: splitSpy } =
+      spyOnRecordingAfterPendingSplit(recorder);
     const held = latch();
     const gate = latch();
     let armed = true;
-    proto.recordingAfterPendingSplit = async function (
-      message,
-      key,
-      recordingId,
-    ) {
-      const id = await original.call(this, message, key, recordingId);
+    splitSpy.mockImplementation(async (message, key, recordingId) => {
+      const id = await original(message, key, recordingId);
       if (armed && message.sessionId === other.id) {
         armed = false;
         held.open();
         await gate.wait;
       }
       return id;
-    };
+    });
     try {
       recorder.accept(
         ingested(owner.id, device.id, infoMessage(other.id, 0, 4)),
@@ -5729,7 +5708,7 @@ describe("session recordings", () => {
       expect(recorder.bufferCount()).toBe(0);
     } finally {
       gate.open();
-      proto.recordingAfterPendingSplit = original;
+      splitSpy.mockRestore();
     }
   }, 15_000);
 
