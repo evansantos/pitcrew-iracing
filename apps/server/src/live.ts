@@ -482,10 +482,11 @@ export class LiveHub {
   endSession(sessionId: string): void {
     for (const state of [...this.sessions.values()]) {
       for (const viewer of [...state.viewers]) {
-        if (
-          viewer.viewedSessionId === sessionId ||
-          viewer.followedSessionId === sessionId
-        ) {
+        // A spectator's access is their link, which can have moved on from the
+        // session they first opened. The owner's page is that session's page.
+        const opened =
+          viewer.shareLinkId === null && viewer.viewedSessionId === sessionId;
+        if (opened || viewer.followedSessionId === sessionId) {
           this.drop(viewer);
           viewer.socket.close(LIVE_CLOSE.sessionEnded, "session_ended");
         }

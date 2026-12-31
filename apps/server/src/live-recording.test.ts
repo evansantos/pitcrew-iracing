@@ -396,6 +396,16 @@ describe("live view, share links and deletion follow the recording", () => {
       ).toBe(1);
     }
 
+    // The finished practice can go now. The owner's page was opened on it and
+    // ends. The spectator watches through a link that is valid for the race.
+    const deleted = await test.api("DELETE", `/api/sessions/${practice}`);
+    expect(deleted.statusCode).toBe(204);
+    await waitFor(async () => owner.closed[0] ?? null);
+    expect(owner.closed).toEqual([4004]);
+    second.frame(2, 1, 45);
+    await waitFor(async () => (last(spectator.received) === 45 ? true : null));
+    expect(spectator.closed).toEqual([]);
+
     // It is still that link's spectator: counted, and closed on revoke.
     const listed = await test.api("GET", `/api/sessions/${race}/share-links`);
     expect(listed.json().links).toMatchObject([{ id: link.id, viewers: 1 }]);
