@@ -134,6 +134,10 @@ Never plan fewer laps than the driver still needs.
   reserve is asked for when the fuel on board reaches the flag.
 - Cover the extra-lap paths with tests that fail if those paths are
   removed.
+- `apps/server/src/fuel-trace.test.ts` keeps 14 synthetic races where the
+  plan is wrong at some point, with the cause of each, and checks the lap
+  count against a separate calculation. Its header has the command for all
+  1,000 races. They show known uncertainty, not accepted accuracy.
 
 ### Per-car slots can read `-1`
 
