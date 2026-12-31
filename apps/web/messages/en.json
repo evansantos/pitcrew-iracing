@@ -250,7 +250,7 @@
       "hour": "Last update {count, plural, one {# hour} other {# hours}} ago."
     },
     "outOfDate": "The fuel numbers may be out of date.",
-    "dryBeforeNextPit": "The tank runs dry before the car can reach the pits.",
+    "dryBeforeNextPit": "The tank may not last until the car can reach the pits. Save fuel.",
     "shortOfReserve": "The fuel reaches the flag but is {amount} short of the reserve.",
     "reserveTarget": "The plan aims to finish with {amount} in the tank.",
     "lapsCanGrow": "The lap count assumes steady lap times and no more stops by the cars ahead. If that changes, you may need fuel for one more lap.",
