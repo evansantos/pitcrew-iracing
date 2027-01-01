@@ -189,6 +189,8 @@ function useCalloutWords(units: UnitSystem): (callout: Callout) => string {
         return t(`flag.${callout.flag}`);
       case "runs_dry":
         return t("runsDry");
+      case "last_lap_short":
+        return t("lastLapShort");
       case "stop_off":
         return t("stopOff");
       case "stop": {

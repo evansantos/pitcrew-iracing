@@ -37,6 +37,7 @@ export interface FuelFacts
       | "dryBeforeNextPit"
       | "mayReachPits"
       | "nextStop"
+      | "lastLapShortOfReserve"
     >
   > {
   lapsUntilEmpty: number;
@@ -73,6 +74,7 @@ export type Callout =
   | { kind: "lost_plan" }
   | { kind: "flag"; flag: SessionFlag }
   | { kind: "runs_dry" }
+  | { kind: "last_lap_short" }
   | { kind: "stop_off" }
   | {
       kind: "stop";
@@ -106,7 +108,11 @@ export function calloutFacts(state: LiveState, now: number): CalloutFacts {
   // Each is worth only as much as its own age: a running snapshot says nothing
   // about a plan that stopped coming.
   const strategy = hasStrategy ? state.strategy : null;
-  const type = state.sessionInfo?.session.type ?? "unknown";
+  // Details that can't be read may be about the next session already, and then
+  // nobody knows that this is a race.
+  const type = state.sessionInfoUnreadable
+    ? null
+    : (state.sessionInfo?.session.type ?? "unknown");
   // Outside a race the order is by best lap, so the next car in it is not one
   // to chase or to hold off.
   const rivals =
@@ -270,6 +276,10 @@ export class CalloutPicker {
   private dryAtMs = Number.NEGATIVE_INFINITY;
   /** Since when the plan has had a dry tank, and a stop, without a break. */
   private drySinceMs: number | null = null;
+  /** The same for a last lap without the reserve. */
+  private shortSinceMs: number | null = null;
+  /** The lap on which that was called. */
+  private shortLap: number | null = null;
   private stopSinceMs: number | null = null;
   /** The call being spoken, or the last one. */
   private spoken: Waiting | null = null;
@@ -470,6 +480,7 @@ export class CalloutPicker {
   }
 
   private seeFuel(facts: CalloutFacts, nowMs: number): void {
+    this.seeLastLap(facts, nowMs);
     this.drySinceMs = mayRunDry(facts) ? (this.drySinceMs ?? nowMs) : null;
     if (
       this.drySinceMs !== null &&
@@ -543,6 +554,28 @@ export class CalloutPicker {
     });
   }
 
+  /** Once, on the server's word that no stop is worth it but the reserve is gone. */
+  private seeLastLap(facts: CalloutFacts, nowMs: number): void {
+    const isShort = ({ fuel, onPitRoad }: CalloutFacts) =>
+      fuel?.lastLapShortOfReserve === true && !onPitRoad;
+    this.shortSinceMs = isShort(facts) ? (this.shortSinceMs ?? nowMs) : null;
+    if (
+      this.shortSinceMs === null ||
+      nowMs - this.shortSinceMs < SURE_MS ||
+      this.shortLap === facts.lap
+    ) {
+      return;
+    }
+    this.shortLap = facts.lap;
+    this.add({
+      key: "last_lap_short",
+      urgent: true,
+      rank: RANK.stop,
+      atMs: nowMs,
+      read: (now) => (isShort(now) ? { kind: "last_lap_short" } : null),
+    });
+  }
+
   /**
    * Whether saving fuel is all there is to say. Not while the stop can still be
    * called, nor to a driver who was told to come in on this lap.
@@ -587,6 +620,7 @@ export class CalloutPicker {
   /** After a hole in the data nothing has lasted "without a break". */
   private forgetTimes(): void {
     this.drySinceMs = null;
+    this.shortSinceMs = null;
     this.stopSinceMs = null;
     this.stopGoneMs = null;
   }
@@ -653,12 +687,15 @@ export class CalloutPicker {
       rank: RANK.report,
       atMs: nowMs + REPORT_HOLD_MS,
       read: (now) =>
-        now.fuel === null && now.ahead === null && now.behind === null
+        (now.fuel === null || now.fuel.lastLapShortOfReserve === true) &&
+        now.ahead === null &&
+        now.behind === null
           ? null
           : {
               kind: "report",
               lap: now.lap ?? lap,
-              fuel: now.fuel,
+              // Not the same words twice on the last lap.
+              fuel: now.fuel?.lastLapShortOfReserve === true ? null : now.fuel,
               ahead: now.ahead,
               behind: now.behind,
             },

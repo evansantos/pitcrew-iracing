@@ -414,6 +414,7 @@
         "repair": "Repair flag. You need to pit."
       },
       "runsDry": "The tank may not last to the pits. Save fuel.",
+      "lastLapShort": "Last lap. The fuel should reach the flag, but save some.",
       "stopNow": "Box this lap. {rough, select, yes {Add about} other {Add}} {amount} {unit}.",
       "stopTight": "Box this lap and save fuel, it will be close. {rough, select, yes {Add about} other {Add}} {amount} {unit}.",
       "stopBy": "Box by the end of lap {lap}. {rough, select, yes {Add about} other {Add}} {amount} {unit}.",

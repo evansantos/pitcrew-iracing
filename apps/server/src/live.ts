@@ -467,7 +467,8 @@ export class LiveHub {
       ) {
         state.event += 1;
       }
-    } else {
+    } else if (message.type !== "track.outline") {
+      // An outline names its own track, and is sent once for all its events.
       state.tags.set(message.type, { sessionNum, event: state.event });
     }
     state.latest.set(message.type, message);

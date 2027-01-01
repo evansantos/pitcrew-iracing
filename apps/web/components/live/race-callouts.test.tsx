@@ -359,6 +359,31 @@ describe("RaceCallouts", () => {
     },
   );
 
+  it.each([
+    [
+      "en",
+      "Turn on race calls",
+      "Last lap. The fuel should reach the flag, but save some.",
+    ],
+    [
+      "pt-BR",
+      "Ligar os avisos",
+      "Última volta. O combustível deve chegar à bandeirada, mas economize.",
+    ],
+  ] as const)(
+    "says on a last lap without the reserve to save fuel, in %s",
+    (locale, button, text) => {
+      const speech = fakeSpeech([voice("en-US"), voice("pt-BR")]);
+      const race = setup(locale);
+      press(button);
+      speech.finish();
+      race.snapshot({ lap: 20 });
+      race.fuel({ canFinish: true, lastLapShortOfReserve: true });
+      act(() => vi.advanceTimersByTime(3000));
+      expect(speech.texts().at(-1)).toBe(text);
+    },
+  );
+
   it("goes on when the browser never says a call is done", () => {
     const speech = fakeSpeech();
     const race = setup();

@@ -955,7 +955,9 @@ describe("live view, share links and deletion follow the recording", () => {
     await pause();
     /** Everything made from a frame: fuel, speed and positions. */
     const values = (viewer: { received: Received[] }) =>
-      viewer.received.filter(({ type }) => type !== "session.info").length;
+      viewer.received.filter(
+        ({ type }) => type !== "session.info" && type !== "track.outline",
+      ).length;
     const infos = (viewer: { received: Received[] }, type: string) =>
       viewer.received.filter(({ payload }) => payload.session?.type === type)
         .length;

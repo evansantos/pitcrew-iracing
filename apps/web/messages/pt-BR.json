@@ -414,6 +414,7 @@
         "repair": "Bandeira de reparo. Você precisa parar."
       },
       "runsDry": "O tanque pode não durar até os boxes. Economize combustível.",
+      "lastLapShort": "Última volta. O combustível deve chegar à bandeirada, mas economize.",
       "stopNow": "Pare nesta volta. {rough, select, yes {Coloque cerca de} other {Coloque}} {amount} {unit}.",
       "stopTight": "Pare nesta volta e economize, vai ser no limite. {rough, select, yes {Coloque cerca de} other {Coloque}} {amount} {unit}.",
       "stopBy": "Pare até o fim da volta {lap}. {rough, select, yes {Coloque cerca de} other {Coloque}} {amount} {unit}.",

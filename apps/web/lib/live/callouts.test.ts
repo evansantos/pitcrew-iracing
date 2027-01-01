@@ -475,6 +475,56 @@ describe("CalloutPicker", () => {
     expect(picker.next(over, 1000, "nothing")).toBeNull();
   });
 
+  describe("on a last lap without the reserve", () => {
+    const short = fuel({
+      lapsUntilEmpty: 0.9,
+      canFinish: true,
+      lastLapShortOfReserve: true,
+    });
+
+    it("says once to save fuel, and not again in the report", () => {
+      const { at } = race(1);
+      at({ lap: 19 });
+      expect(at({ lap: 20, fuel: short })).toEqual([
+        { kind: "last_lap_short" },
+      ]);
+      expect(at({ lap: 20, fuel: short }, 60)).toEqual([]);
+      // With someone close the report still comes, without the fuel.
+      const other = race(1);
+      other.at({ lap: 19 });
+      const said = other.at({
+        lap: 20,
+        fuel: short,
+        ahead: { ...gap(3), closing: false },
+      });
+      expect(kinds(said)).toEqual(["last_lap_short", "report"]);
+      expect(said[1]).toMatchObject({ kind: "report", fuel: null });
+    });
+
+    it("waits until the plan is sure, and says nothing in the pits or without one", () => {
+      const { picker } = race();
+      const facts = { ...QUIET, lap: 20, fuel: short };
+      picker.see(facts, 0);
+      expect(picker.next(facts, 0, "nothing")).toBeNull();
+      const gone = { ...QUIET, lap: 20, hasStrategy: false, fuel: null };
+      picker.see(facts, 2100);
+      expect(picker.next(gone, 2100, "nothing")).toBeNull();
+      expect(race().at({ lap: 20, fuel: short, onPitRoad: true })).toEqual([]);
+    });
+
+    it("is tried once more when nobody heard it", () => {
+      const { picker } = race();
+      const facts = { ...QUIET, lap: 20, fuel: short };
+      picker.see(facts, 0);
+      picker.see(facts, 2100);
+      const call = picker.next(facts, 2100, "nothing");
+      expect(call?.callout.kind).toBe("last_lap_short");
+      expect(picker.unheard()).toBe(true);
+      expect(picker.next(facts, 2200, "nothing")).toEqual(call);
+      expect(picker.unheard()).toBe(false);
+    });
+  });
+
   it("knows that the winner's race ends as the flag comes out", () => {
     const after = { lap: 20, flags: ["checkered"] as const, fuel: stopIn(0) };
     const won = race(1);
@@ -744,6 +794,14 @@ describe("calloutFacts", () => {
     expect(facts.ahead).toMatchObject({ carIdx: 2, seconds: 1.5 });
     expect(facts.behind).toMatchObject({ carIdx: 4, seconds: 0.8 });
     expect(JSON.stringify(facts)).not.toContain("Named");
+  });
+
+  it("gives no gap while the session's details can't be read", () => {
+    const state = stateWith([rival({ classPosition: 2, gapToPlayerS: 1.5 })]);
+    expect(calloutFacts(state, NOW).ahead).not.toBeNull();
+    expect(
+      calloutFacts({ ...state, sessionInfoUnreadable: true }, NOW).ahead,
+    ).toBeNull();
   });
 
   it("gives no gap outside a race, where the order is by best lap", () => {
