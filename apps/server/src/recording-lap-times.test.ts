@@ -240,7 +240,11 @@ describe("lap times across a reopened buffer", () => {
         await relay.recorder.settled();
         relay = connect();
       }
-      relay.send("relay.raw_frame", { ...fixture.payload, ...frame });
+      relay.send("relay.raw_frame", {
+        ...fixture.payload,
+        SessionNum: 0,
+        ...frame,
+      });
     }
     relay.recorder.release(owner.id, session.id);
     await relay.recorder.settled();

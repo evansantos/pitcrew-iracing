@@ -132,6 +132,7 @@ function rawFrame(
     sentAt: "2026-06-01T12:00:01.000Z",
     payload: {
       ...synthetic.payload,
+      SessionNum: 0,
       Lap: lap,
       LapLastLapTime: lastLap,
     },

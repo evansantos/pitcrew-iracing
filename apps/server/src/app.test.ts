@@ -572,6 +572,71 @@ describe("live strategy wiring", () => {
     });
   });
 
+  it("shows the new session info of a relay that restarts its stream at 0", async () => {
+    const gateway = new IngestGateway();
+    const hub = new LiveHub();
+    const app = await buildServer(loadConfig(env()), {
+      ingestGateway: gateway,
+      liveHub: hub,
+    });
+    apps.push(app);
+    const sessionId = "session-restart";
+    const watch = () => {
+      const viewer = new Viewer();
+      hub.attach(viewer, { userId: "user-1", sessionId }, silentLog);
+      return viewer;
+    };
+    const names = (viewer: Viewer) =>
+      viewer.sent
+        .filter((sent) => sent.type === "session.info")
+        .map(
+          (sent) =>
+            (sent.payload as { session: { name: string } }).session.name,
+        );
+    const connectAndSend = (name: string) => {
+      const relay = new FakeRelaySocket();
+      gateway.attach(
+        relay as unknown as WebSocket,
+        { ownerUserId: "user-1", deviceId: "device-1", sessionId },
+        silentLog,
+      );
+      const base = relayMessage("sessionInfo", sessionId, 0);
+      const session = { ...(base.payload?.session as object), name };
+      relay.deliver({ ...base, payload: { ...base.payload, session } });
+    };
+
+    const viewer = watch();
+    connectAndSend("PRACTICE");
+    connectAndSend("RACE");
+
+    expect(names(viewer)).toEqual(["PRACTICE", "RACE"]);
+    expect(names(watch())).toEqual(["RACE"]);
+  });
+
+  it("keeps a quiet relay's session info for a viewer who comes much later", async () => {
+    const clock = { now: 0 };
+    const gateway = new IngestGateway();
+    const hub = new LiveHub(undefined, () => clock.now);
+    const app = await buildServer(loadConfig(env()), {
+      ingestGateway: gateway,
+      liveHub: hub,
+    });
+    apps.push(app);
+    const sessionId = "session-quiet";
+    const relay = new FakeRelaySocket();
+    gateway.attach(
+      relay as unknown as WebSocket,
+      { ownerUserId: "user-1", deviceId: "device-1", sessionId },
+      silentLog,
+    );
+    relay.deliver(relayMessage("sessionInfo", sessionId, 0));
+
+    clock.now = 16 * 60_000;
+    const viewer = new Viewer();
+    hub.attach(viewer, { userId: "user-1", sessionId }, silentLog);
+    expect(viewer.sent.map((sent) => sent.type)).toEqual(["session.info"]);
+  });
+
   /** Timers that only fire when a test says so. */
   class ManualTimers {
     private next = 0;

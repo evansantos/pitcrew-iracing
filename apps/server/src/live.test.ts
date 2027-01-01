@@ -101,6 +101,80 @@ describe("LiveHub", () => {
     return socket;
   }
 
+  it("caches no values of one event for the next with the same number", () => {
+    const live = hub();
+    const info = (seq: number, trackId: number) => {
+      const sent = message("sessionInfo", "session-a", seq);
+      if (sent.type !== "session.info") {
+        throw new Error("expected session.info");
+      }
+      const { track } = sent.payload;
+      return {
+        ...sent,
+        payload: { ...sent.payload, track: { ...track, id: trackId } },
+      };
+    };
+    const num = info(0, 1).payload.session.num;
+    live.publish(info(0, 1));
+    live.publish(message("strategy", "session-a", 1), num);
+    // Another track, and the same session number.
+    live.publish(info(2, 2));
+    const spectator = new FakeSocket();
+    live.attach(
+      spectator,
+      {
+        userId: "user-1",
+        sessionId: "session-a",
+        shareLink: { id: "link", maxViewers: 5, expiresAt: Date.now() + 1e6 },
+      },
+      silentLog,
+    );
+    const owner = viewer(live, "session-a");
+    expect(spectator.types()).toEqual(["session.info"]);
+    expect(owner.types()).toContain("strategy.recommendation");
+    vi.advanceTimersByTime(1000);
+    live.publish(message("strategy", "session-a", 3), num);
+    expect(spectator.types()).toEqual([
+      "session.info",
+      "strategy.recommendation",
+    ]);
+    live.closeAll();
+  });
+
+  it("gives a spectator no stream just because it runs under their session's id", () => {
+    const live = hub();
+    const connected = new Set(["relay-a", "relay-b"]);
+    live.isRelayConnected = (id) => connected.has(id);
+    // Both relays record the practice, which has relay-a's own id.
+    live.follow("relay-a", "relay-a", "practice");
+    live.follow("relay-b", "relay-a", "practice");
+    const spectator = new FakeSocket();
+    live.attach(
+      spectator,
+      {
+        userId: "user-1",
+        sessionId: "relay-a",
+        shareLink: { id: "link", maxViewers: 5, expiresAt: Date.now() + 1e6 },
+      },
+      silentLog,
+    );
+    const owner = viewer(live, "relay-a");
+
+    // relay-a goes into the race. The code stays with the practice.
+    live.follow("relay-a", "race", "race");
+    live.publish(message("lapEvent", "relay-b", 0));
+    expect(spectator.types()).toEqual(["event.lap"]);
+    // The practice has no relay left, and relay-a is still there.
+    connected.delete("relay-b");
+    live.relayClosed();
+    live.publish(message("lapEvent", "relay-a", 0));
+    expect(spectator.types()).toEqual(["event.lap"]);
+    expect(owner.types().filter((type) => type === "event.lap")).toHaveLength(
+      2,
+    );
+    live.closeAll();
+  });
+
   it("sends a viewer only its own session's messages", () => {
     const live = hub();
     const mine = viewer(live, "session-a");
@@ -271,6 +345,17 @@ describe("LiveHub", () => {
     expect(socket.types()).toEqual(["event.pit", "domain.snapshot"]);
   });
 
+  it("sends a backed-up viewer session info, which may not change again", () => {
+    const live = hub();
+    const socket = viewer(live, "session-a");
+    socket.bufferedAmount = DEFAULT_LIVE_LIMITS.softBufferedBytes + 1;
+
+    live.publish(message("sessionInfo", "session-a", 0));
+
+    expect(socket.types()).toEqual(["session.info"]);
+    expect(live.metrics().skippedSlow).toBe(0);
+  });
+
   it("closes a viewer that is far too slow", () => {
     const live = hub();
     const socket = viewer(live, "session-a");
@@ -335,6 +420,176 @@ describe("LiveHub", () => {
     expect(live.metrics().sessions).toBe(2);
     expect(viewer(live, "session-a").sent).toHaveLength(0);
     expect(watcher.closedWith).toBeNull();
+  });
+
+  it("keeps session info while a relay is connected, however long it is quiet", () => {
+    const live = hub({ idleSessionMs: 60_000 });
+    let connected = true;
+    live.isRelayConnected = (sessionId) =>
+      sessionId === "session-a" && connected;
+    live.publish(message("sessionInfo", "session-a", 0));
+
+    vi.advanceTimersByTime(16 * 60_000);
+    live.publish(message("pitEvent", "session-b", 0));
+    const late = viewer(live, "session-a");
+    expect(late.types()).toEqual(["session.info"]);
+    late.close();
+
+    connected = false;
+    vi.advanceTimersByTime(120_000);
+    live.publish(message("pitEvent", "session-b", 1));
+    expect(viewer(live, "session-a").sent).toHaveLength(0);
+  });
+
+  describe("withdrawn consent", () => {
+    const pit = {
+      stops: 0,
+      lastStopLap: null,
+      inPitLane: false,
+      lastPitLaneTimeS: null,
+      stintLaps: null,
+    };
+
+    function rival(carIdx: number, displayName: string) {
+      return {
+        carIdx,
+        carClass: "GT3",
+        carNumber: String(carIdx),
+        label: `#${carIdx}`,
+        overallPosition: carIdx,
+        classPosition: carIdx,
+        lapCountSource: null,
+        gapToClassLeaderS: null,
+        intervalToCarAheadS: null,
+        lapsToClassLeader: null,
+        recentPaceS: null,
+        pit,
+        gapToPlayerS: null,
+        lapsAheadOfPlayer: null,
+        lapsBehindPlayer: null,
+        gapTrend: null,
+        consent: true,
+        displayName,
+      };
+    }
+
+    function strategyWith(names: Record<number, string>) {
+      const base = message("strategy", "session-a", 0, "engine");
+      const none = {
+        status: "insufficient_data",
+        reason: "no_gap",
+        targetCarIdx: null,
+      };
+      return {
+        ...base,
+        payload: {
+          ...base.payload,
+          rivals: {
+            status: "ok",
+            playerClass: "GT3",
+            player: null,
+            rivals: Object.entries(names).map(([idx, name]) =>
+              rival(Number(idx), name),
+            ),
+            pitLoss: null,
+            degradation: null,
+            undercut: none,
+            overcut: none,
+          },
+        },
+      } as unknown as LiveMessage;
+    }
+
+    function infoWith(seq: number, names: Record<number, string | null>) {
+      const base = message("sessionInfo", "session-a", seq);
+      return {
+        ...base,
+        payload: {
+          ...base.payload,
+          drivers: Object.entries(names).map(([idx, displayName]) => ({
+            carIdx: Number(idx),
+            carNumber: idx,
+            carClass: "GT3",
+            carScreenName: "Test GT3",
+            consent: displayName !== null,
+            displayName,
+          })),
+        },
+      } as unknown as LiveMessage;
+    }
+
+    it("takes the name out of the cached strategy for a viewer who joins later", () => {
+      const live = hub();
+      live.publish(infoWith(0, { 4: "Alice Consented", 5: "Bob Consented" }));
+      live.publish(strategyWith({ 4: "Alice Consented", 5: "Bob Consented" }));
+
+      live.publish(infoWith(1, { 4: null, 5: "Bob Consented" }));
+
+      const { sent } = viewer(live, "session-a");
+      expect(sent.map((each) => each.type)).toEqual([
+        "session.info",
+        "strategy.recommendation",
+      ]);
+      expect(JSON.stringify(sent)).not.toContain("Alice");
+      expect(sent[1]).toMatchObject({
+        payload: {
+          rivals: {
+            rivals: [
+              { carIdx: 4, label: "#4", consent: false, displayName: null },
+              { carIdx: 5, consent: true, displayName: "Bob Consented" },
+            ],
+          },
+        },
+      });
+    });
+
+    it("takes the name out of the cached snapshot too", () => {
+      const live = hub();
+      const base = message("domainSnapshot", "session-a", 0, "snapshots");
+      const car = (carIdx: number, displayName: string) => ({
+        carIdx,
+        carNumber: String(carIdx),
+        position: carIdx,
+        lapDistPct: 0.5,
+        consent: true,
+        displayName,
+      });
+      live.publish({
+        ...base,
+        payload: {
+          ...base.payload,
+          opponents: [car(4, "Alice Consented"), car(5, "Bob Consented")],
+        },
+      } as unknown as LiveMessage);
+      live.publish(infoWith(1, { 4: null, 5: "Bob Consented" }));
+
+      const { sent } = viewer(live, "session-a");
+      expect(JSON.stringify(sent)).not.toContain("Alice");
+      expect(sent[1]).toMatchObject({
+        type: "domain.snapshot",
+        payload: {
+          opponents: [
+            { carIdx: 4, consent: false, displayName: null },
+            { carIdx: 5, consent: true, displayName: "Bob Consented" },
+          ],
+        },
+      });
+    });
+
+    it("takes it out when the driver leaves or another takes the car", () => {
+      const lists: Array<Record<number, string>> = [
+        {},
+        { 4: "Carol Consented" },
+      ];
+      for (const after of lists) {
+        const live = hub();
+        live.publish(strategyWith({ 4: "Alice Consented" }));
+        live.publish(infoWith(1, after));
+        expect(JSON.stringify(viewer(live, "session-a").sent)).not.toContain(
+          "Alice",
+        );
+      }
+    });
   });
 
   describe("spectators", () => {

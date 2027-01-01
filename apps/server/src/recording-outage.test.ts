@@ -228,10 +228,11 @@ describe("recording through an outage", () => {
         });
       },
       /** Sends one frame and does not wait for it. */
-      push(lap: number, lastLap = -1) {
+      push(lap: number, lastLap = -1, sessionNum = 0) {
         tick += 1;
         send("relay.raw_frame", {
           ...fixture.payload,
+          SessionNum: sessionNum,
           SessionTick: tick,
           SessionTime: tick / 20,
           Lap: lap,
@@ -656,6 +657,41 @@ describe("recording through an outage", () => {
       ended: false,
       ticks: [2],
     });
+  });
+
+  it("keeps frames of an event it knows nothing of out of every recording", async () => {
+    const limit = 40_000;
+    const r = await rig({ heldMaxBytes: limit });
+    r.info(1);
+    await r.frame(3);
+    // Session 5 never gets a session.info, and the limit still holds.
+    for (let i = 0; i < 100; i += 1) {
+      r.push(3, -1, 5);
+      await r.recorder.settled();
+      expect(waiting(r.recorder)).toBeLessThan(limit + 10_000);
+    }
+    // Session 0 is known, and goes on where it was.
+    await r.frame(3);
+    r.info(2);
+    await r.frame(3);
+    await r.recorder.flushAll();
+    expect(await r.ticks()).toEqual([
+      { track: "1", ended: true, ticks: [1, 102] },
+      { track: "2", ended: false, ticks: [103] },
+    ]);
+    expect(r.logs).toContain(
+      "warn recording frames dropped, their session.info never came",
+    );
+  });
+
+  it("does not save them under the last event at shutdown either", async () => {
+    const r = await rig();
+    r.info(1);
+    await r.frame(3);
+    r.push(3, -1, 5);
+    await r.recorder.settled();
+    await expect(r.recorder.flushAll()).rejects.toThrow();
+    expect(await r.ticks()).toEqual([{ track: "1", ended: false, ticks: [1] }]);
   });
 
   it("drops frames past the hold limit but keeps every session.info", async () => {
