@@ -6,6 +6,7 @@ import {
   foreignKey,
   index,
   integer,
+  jsonb,
   pgTable,
   text,
   timestamp,
@@ -330,5 +331,40 @@ export const shareLinks = pgTable(
       foreignColumns: [sessions.id, sessions.ownerUserId],
     }).onDelete("cascade"),
     index("share_links_owner_user_id_idx").on(table.ownerUserId),
+  ],
+);
+
+/**
+ * A track's shape, rebuilt from a clean lap this owner drove. One per track
+ * and layout. `version` is `TRACK_OUTLINE_VERSION` in core: an outline from
+ * another version is not used, and the next clean lap replaces it.
+ */
+export const trackOutlines = pgTable(
+  "track_outlines",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    ownerUserId: uuid("owner_user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    trackId: integer("track_id").notNull(),
+    /** Empty when iRacing leaves the layout's name blank. */
+    configName: text("config_name").notNull(),
+    lengthMeters: doublePrecision("length_meters").notNull(),
+    version: integer("version").notNull(),
+    points: jsonb("points").$type<[number, number][]>().notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("track_outlines_owner_track_config_uidx").on(
+      table.ownerUserId,
+      table.trackId,
+      table.configName,
+    ),
+    check(
+      "track_outlines_length_meters_positive",
+      sql`${table.lengthMeters} > 0`,
+    ),
   ],
 );

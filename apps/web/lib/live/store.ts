@@ -6,6 +6,7 @@ import type {
   SessionInfoPayload,
   SessionViewersPayload,
   StrategyPayload,
+  TrackOutlinePayload,
   WireMessage,
 } from "@pitcrew/protocol";
 import { createStore, type StoreApi } from "zustand/vanilla";
@@ -45,6 +46,11 @@ export interface LiveState {
   /** The owner's session. Null for a share link, which can move to the next event. */
   pinnedSessionId: string | null;
   sessionInfo: SessionInfoPayload | null;
+  /**
+   * The shape of the track, with null points while the server doesn't know
+   * it. May be the last track's.
+   */
+  trackOutline: TrackOutlinePayload | null;
   /**
    * The latest session info could not be read, so `sessionInfo` is missing or
    * old. It is sent only when it changes, so nothing else would tell.
@@ -108,6 +114,7 @@ export const MAX_LIVE_EVENTS = 50;
 /** Everything on screen that belongs to one session. */
 const NOTHING_SHOWN = {
   sessionInfo: null,
+  trackOutline: null,
   sessionInfoUnreadable: false,
   snapshot: null,
   snapshotSentAt: null,
@@ -238,6 +245,8 @@ function applyMessage(
         sessionInfo: message.payload,
         sessionInfoUnreadable: false,
       };
+    case "track.outline":
+      return { ...base, trackOutline: message.payload };
     case "domain.snapshot": {
       const { sentAt, serverAhead } = dateMessage(
         base.serverAhead,

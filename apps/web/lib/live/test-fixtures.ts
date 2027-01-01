@@ -42,6 +42,7 @@ export function live<T extends WireMessage["type"]>(
     "session.info": "sessionInfo",
     "domain.snapshot": "domainSnapshot",
     "strategy.recommendation": "strategy",
+    "track.outline": "trackOutline",
     "event.pit": "pitEvent",
     "event.incident": "incidentEvent",
     "event.lap": "lapEvent",

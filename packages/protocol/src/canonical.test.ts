@@ -11,6 +11,7 @@ interface CanonicalFixture {
   sessionInfo: unknown;
   domainSnapshot: unknown;
   strategy: unknown;
+  trackOutline: unknown;
   pitEvent: unknown;
   incidentEvent: unknown;
   lapEvent: unknown;
@@ -34,6 +35,7 @@ const cases = [
   ["sessionInfo", protocolJsonSchemas.sessionInfo],
   ["domainSnapshot", protocolJsonSchemas.domainSnapshot],
   ["strategy", protocolJsonSchemas.strategy],
+  ["trackOutline", protocolJsonSchemas.trackOutline],
   ["pitEvent", protocolJsonSchemas.pitEvent],
   ["incidentEvent", protocolJsonSchemas.incidentEvent],
   ["lapEvent", protocolJsonSchemas.lapEvent],

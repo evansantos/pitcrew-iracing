@@ -634,7 +634,11 @@ describe("live strategy wiring", () => {
     clock.now = 16 * 60_000;
     const viewer = new Viewer();
     hub.attach(viewer, { userId: "user-1", sessionId }, silentLog);
-    expect(viewer.sent.map((sent) => sent.type)).toEqual(["session.info"]);
+    // And that the track's outline is not known yet.
+    expect(viewer.sent.map((sent) => sent.type)).toEqual([
+      "session.info",
+      "track.outline",
+    ]);
   });
 
   /** Timers that only fire when a test says so. */

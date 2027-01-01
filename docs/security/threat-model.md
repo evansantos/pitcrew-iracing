@@ -106,6 +106,14 @@ Checked against the merged EVA-25 code (`229f5fd`, [PR #25](https://github.com/e
 - Served frames null a driver's `displayName` unless `consent` is true, and drop keys that look like a user name or member id. `carScreenName` stays: it is the car, not the driver. The racer's own name may remain. Raw gzip chunks are not a download route.
 - Frames that arrive before `session.info` sit in a pending buffer capped at 1 MiB, which goes when the relay socket closes. Frames behind a message the database or store refused are capped at 32 MiB per socket, and a recording that storage does not accept at 64 MiB.
 
+## Track outlines
+
+`track_outlines` holds the shape of a track, rebuilt from a lap its owner drove: points in meters from start/finish, with no time, speed or driver. A layout without a name is never saved, so one cannot be shown for another. It is read only by owner, and goes with the account. Viewers of a live session, share-link spectators included, receive the outline of the track being driven.
+
+## Race calls
+
+Race calls are spoken by the browser. Some voices send the text to the browser's maker, so a voice on the device is preferred, and the text never holds a driver's name. It holds positions, car numbers, gaps, fuel and flags. No microphone is used.
+
 ## Dependency audit and secrets
 
 Renovate is `renovate.json` (`config:recommended`, grouped non-major updates, lockfile maintenance, no automerge). CI runs `pnpm audit --audit-level high` in the existing `install, typecheck, lint, test, build` job, so high and critical advisories fail the job. Moderate advisories do not. At review time those were five moderate findings in `esbuild` (dev server), `minimatch`, and `glob`, all transitive. Renovate is the place they get bumped.

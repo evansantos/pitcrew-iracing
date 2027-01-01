@@ -8,6 +8,7 @@ import {
   type SessionInfoMessage,
   type SessionViewersMessage,
   type StrategyMessage,
+  type TrackOutlineMessage,
 } from "@pitcrew/protocol";
 import type { FastifyBaseLogger } from "fastify";
 import { iracingSessionKey } from "./recording.js";
@@ -17,6 +18,7 @@ export type LiveMessage =
   | SessionInfoMessage
   | DomainSnapshotMessage
   | StrategyMessage
+  | TrackOutlineMessage
   | PitEventMessage
   | IncidentEventMessage
   | LapEventMessage
@@ -24,6 +26,7 @@ export type LiveMessage =
 
 type LatestType =
   | "session.info"
+  | "track.outline"
   | "domain.snapshot"
   | "strategy.recommendation";
 
@@ -33,6 +36,7 @@ type LatestType =
  */
 const LATEST_TYPES: readonly LatestType[] = [
   "session.info",
+  "track.outline",
   "domain.snapshot",
   "strategy.recommendation",
 ];
@@ -463,7 +467,8 @@ export class LiveHub {
       ) {
         state.event += 1;
       }
-    } else {
+    } else if (message.type !== "track.outline") {
+      // An outline names its own track, and is sent once for all its events.
       state.tags.set(message.type, { sessionNum, event: state.event });
     }
     state.latest.set(message.type, message);

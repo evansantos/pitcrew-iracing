@@ -16,6 +16,7 @@ import {
   NotLiveNotice,
   UnreadableInfoNotice,
 } from "./live-dashboard";
+import { RaceCallouts } from "./race-callouts";
 
 /**
  * A large, phone-first read of one session. The store is created for that
@@ -102,6 +103,7 @@ export function GlanceView({
         />
       </dl>
       <FuelCard units={units} />
+      {readOnly ? null : <RaceCallouts units={units} />}
       <div>
         <h3 className="mb-2 text-sm font-medium">{t("others")}</h3>
         {snapshot === null || snapshot.opponents.length === 0 ? (

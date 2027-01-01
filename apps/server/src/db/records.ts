@@ -22,6 +22,7 @@ import {
   sessions,
   shareLinks,
   stints,
+  trackOutlines,
   users,
 } from "./schema.js";
 
@@ -906,4 +907,50 @@ export async function canRelayPublishToSession(
     return false;
   }
   return (await getSessionForOwner(db, device.ownerUserId, sessionId)) !== null;
+}
+
+export interface TrackOutlineKey {
+  ownerUserId: string;
+  trackId: number;
+  configName: string;
+}
+
+export async function findTrackOutline(
+  db: AppDatabase,
+  key: TrackOutlineKey,
+): Promise<typeof trackOutlines.$inferSelect | null> {
+  const [row] = await db
+    .select()
+    .from(trackOutlines)
+    .where(
+      and(
+        eq(trackOutlines.ownerUserId, key.ownerUserId),
+        eq(trackOutlines.trackId, key.trackId),
+        eq(trackOutlines.configName, key.configName),
+      ),
+    );
+  return row ?? null;
+}
+
+/** Saves the owner's outline of a track and layout, in place of any before. */
+export async function saveTrackOutline(
+  db: AppDatabase,
+  key: TrackOutlineKey,
+  outline: {
+    lengthMeters: number;
+    version: number;
+    points: [number, number][];
+  },
+): Promise<void> {
+  await db
+    .insert(trackOutlines)
+    .values({ ...key, ...outline })
+    .onConflictDoUpdate({
+      target: [
+        trackOutlines.ownerUserId,
+        trackOutlines.trackId,
+        trackOutlines.configName,
+      ],
+      set: { ...outline, createdAt: new Date() },
+    });
 }

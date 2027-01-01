@@ -162,6 +162,7 @@ export {
 } from "./rivals.js";
 export type {
   DomainSnapshot,
+  SessionFlag,
   SnapshotFrame,
   SnapshotIdentity,
   SnapshotRoster,
@@ -171,6 +172,7 @@ export type {
 export {
   domainSnapshot,
   nextSnapshotTires,
+  shownFlags,
   snapshotRoster,
 } from "./snapshot.js";
 export type {
@@ -185,3 +187,16 @@ export {
   opponentsFromSlots,
   sessionLapsRemaining,
 } from "./telemetry.js";
+export type {
+  OutlineFrame,
+  OutlinePoint,
+  OutlineState,
+} from "./track-outline.js";
+export {
+  initialOutlineState,
+  isSameTrackLength,
+  OUTLINE_POINTS,
+  pointOnOutline,
+  stepOutline,
+  TRACK_OUTLINE_VERSION,
+} from "./track-outline.js";

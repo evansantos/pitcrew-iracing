@@ -70,6 +70,22 @@ function isNotLive(state: LiveState, now: number): boolean {
 }
 
 /**
+ * Whether one kind of message, last sent at `sentAt`, is still coming. The
+ * snapshot and the strategy can stop separately.
+ */
+export function isFresh(
+  state: LiveState,
+  sentAt: number | null,
+  now: number,
+): boolean {
+  return (
+    state.status !== "ended" &&
+    sentAt !== null &&
+    oldPlanAge(sentAt, now) === null
+  );
+}
+
+/**
  * Whether what is known about the car is no longer live: nothing new came for
  * `OLD_PLAN_MS`, or the view has ended. The component re-renders only when
  * that changes, not on every message.

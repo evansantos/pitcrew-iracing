@@ -43,6 +43,14 @@ describe("raw frame tracker fields", () => {
     expect(checkFrame(message)).toEqual([true, true]);
   });
 
+  it("accepts the heading and velocity the track map needs", () => {
+    const motion = { YawNorth: -3.1, VelocityX: 62.1, VelocityY: -0.4 };
+    expect(checkFrame(frameWith(motion))).toEqual([true, true]);
+    for (const key of Object.keys(motion)) {
+      expect(checkFrame(frameWith({ [key]: null }))).toEqual([false, false]);
+    }
+  });
+
   it("accepts a frame with them", () => {
     const message = frameWith({
       PlayerTrackSurface: 3,

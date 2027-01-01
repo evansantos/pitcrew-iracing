@@ -43,6 +43,7 @@ function spyCanvas() {
   const ctx = {
     clearRect: vi.fn(),
     beginPath: vi.fn(),
+    closePath: vi.fn(),
     arc: vi.fn((x: number, y: number, r: number) => {
       if (r === 6 || r === 8) {
         carArcs.push({ x, y, r });
@@ -89,6 +90,151 @@ describe("TrackMap", () => {
     ).toBeNull();
     expect(map.textContent).toContain("2 cars");
     expect(map.textContent).toMatch(/schematic/i);
+    expect(map.textContent).toMatch(/not the real circuit/i);
+  });
+
+  it("draws the real track once its outline arrives, with the cars on it", () => {
+    const { carArcs } = spyCanvas();
+    const store = setup();
+    feed(store, live("session.info", 0));
+    feed(store, live("domain.snapshot", 1));
+    carArcs.length = 0;
+    const outline = live("track.outline", 2);
+    feed(store, outline);
+    const map = screen.getByRole("region", { name: "Track map" });
+    expect(map.textContent).toContain("Drawn from a lap this driver drove.");
+    expect(map.textContent).not.toMatch(/schematic/i);
+
+    // The player is drawn last, at 42% of the lap: 1512 m of 3600 m along the
+    // fixture's sides of 900, 500, 500 and so on. That is 112 m along the
+    // third, at 788 m east and 500 m north. The square of 900 m is 280 px.
+    const player = carArcs.at(-1);
+    expect(live("domain.snapshot", 1).payload.lapDistPct).toBe(0.42);
+    expect(player?.x).toBeCloseTo(60 + (788 * 280) / 900, 0);
+    expect(player?.y).toBeCloseTo(340 - (500 * 280) / 900, 0);
+  });
+
+  it("leaves out another car's label where it would cover the track", () => {
+    const { words } = spyCanvas();
+    const store = setup();
+    feed(store, live("session.info", 0));
+    // Two long straights 40 m apart: no room for a word between them, and the
+    // short ends are too tight. Outside there is.
+    const outline = live("track.outline", 1);
+    const points = Array.from({ length: 200 }, (_, i): [number, number] =>
+      i < 100 ? [i * 10, 0] : [(199 - i) * 10, 40],
+    );
+    outline.payload = { ...outline.payload, points };
+    feed(store, outline);
+    const snapshot = field(2, 0.3);
+    feed(store, { ...snapshot, seq: 2 });
+    const texts = words.map((word) => word.text);
+    expect(texts).toEqual(expect.arrayContaining(["P1 #100", "P2 #101"]));
+
+    // Now a third straight on each side, so there is no clear side at all.
+    words.length = 0;
+    const packed = Array.from({ length: 400 }, (_, i): [number, number] => {
+      const row = Math.floor(i / 50);
+      const along = (i % 50) * 20;
+      return [row % 2 === 0 ? along : 980 - along, row * 40];
+    });
+    feed(store, {
+      ...outline,
+      seq: 3,
+      payload: { ...outline.payload, points: packed },
+    });
+    const left = words.map((word) => word.text);
+    expect(left).not.toContain("P1 #100");
+    // The legend's and the car's, which stays even on the start line.
+    expect(left.filter((text) => text === "You")).toHaveLength(2);
+    words.length = 0;
+    feed(store, {
+      ...snapshot,
+      seq: 4,
+      payload: { ...snapshot.payload, lapDistPct: 0 },
+    });
+    expect(words.filter(({ text }) => text === "You")).toHaveLength(2);
+  });
+
+  it("keeps the circle while the outline is another track's", () => {
+    spyCanvas();
+    const store = setup();
+    feed(store, live("session.info", 0));
+    feed(store, live("domain.snapshot", 1));
+    const outline = live("track.outline", 2);
+    outline.payload = { ...outline.payload, trackId: 999 };
+    feed(store, outline);
+    const map = screen.getByRole("region", { name: "Track map" });
+    expect(map.textContent).toMatch(/not the real circuit/i);
+  });
+
+  it("keeps the longest label on the canvas and off the legend", () => {
+    const { words } = spyCanvas();
+    const store = setup();
+    feed(store, live("session.info", 0));
+    const ring = live("track.outline", 1);
+    // A square from its south-west corner, so it fills the map's corners.
+    const points = Array.from({ length: 400 }, (_, i): [number, number] => {
+      const along = (i % 100) * 10;
+      const side = Math.floor(i / 100);
+      return (
+        [
+          [along, 0],
+          [1000, along],
+          [1000 - along, 1000],
+          [0, 1000 - along],
+        ] as [number, number][]
+      )[side] as [number, number];
+    });
+    ring.payload = { ...ring.payload, points };
+    feed(store, ring);
+    let seen = 0;
+    for (let i = 0; i < 50; i += 1) {
+      words.length = 0;
+      const snapshot = live("domain.snapshot", 2 + i);
+      snapshot.payload = {
+        ...snapshot.payload,
+        lapDistPct: 0.5,
+        opponents: [
+          {
+            carIdx: 1,
+            carNumber: "1",
+            position: 1,
+            lapDistPct: i / 50,
+            consent: true,
+            displayName: "Alexander Smith",
+          },
+        ],
+      };
+      feed(store, snapshot);
+      const label = words.find(({ text }) => text === "Alexander");
+      if (label !== undefined) {
+        seen += 1;
+        const half = (9 * 9 * 0.6) / 2;
+        expect(label.x - half).toBeGreaterThanOrEqual(0);
+        expect(label.x + half).toBeLessThanOrEqual(400);
+        // The legend's words are at 365 and 382, from 10 to about 85 across.
+        const onLegend = label.x - half < 85 && Math.abs(label.y - 374) < 18;
+        expect(onLegend, `at ${i / 50}`).toBe(false);
+      }
+    }
+    expect(seen).toBeGreaterThan(40);
+  });
+
+  it("goes back to the circle when the server takes the outline back", () => {
+    spyCanvas();
+    const store = setup();
+    feed(store, live("session.info", 0));
+    feed(store, live("domain.snapshot", 1));
+    const outline = live("track.outline", 2);
+    feed(store, outline);
+    const map = screen.getByRole("region", { name: "Track map" });
+    expect(map.textContent).toContain("Drawn from a lap this driver drove.");
+    feed(store, {
+      ...outline,
+      seq: 3,
+      payload: { ...outline.payload, points: null },
+    });
     expect(map.textContent).toMatch(/not the real circuit/i);
   });
 

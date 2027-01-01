@@ -141,6 +141,48 @@ describe("LiveHub", () => {
     live.closeAll();
   });
 
+  it("keeps the track's shape for spectators when the event changes", () => {
+    const live = hub();
+    const info = (seq: number, num: number) => {
+      const sent = message("sessionInfo", "session-a", seq);
+      if (sent.type !== "session.info") {
+        throw new Error("expected session.info");
+      }
+      const { session } = sent.payload;
+      return {
+        ...sent,
+        payload: { ...sent.payload, session: { ...session, num } },
+      };
+    };
+    live.publish(info(0, 0));
+    const { id, configName } = info(0, 0).payload.track;
+    const points = [
+      [0, 0],
+      [100, 0],
+      [100, 50],
+    ];
+    live.publish({
+      ...message("domainSnapshot", "session-a", 1),
+      type: "track.outline",
+      payload: { trackId: id, configName, points },
+    } as LiveMessage);
+    // Practice to race on the same track: the shape is not sent again.
+    live.publish(info(2, 2));
+    const spectator = new FakeSocket();
+    live.attach(
+      spectator,
+      {
+        userId: "user-1",
+        sessionId: "session-a",
+        shareLink: { id: "link", maxViewers: 5, expiresAt: Date.now() + 1e6 },
+      },
+      silentLog,
+    );
+    expect(spectator.types()).toEqual(["session.info", "track.outline"]);
+    expect(spectator.sent[1]?.payload).toMatchObject({ trackId: id, points });
+    live.closeAll();
+  });
+
   it("gives a spectator no stream just because it runs under their session's id", () => {
     const live = hub();
     const connected = new Set(["relay-a", "relay-b"]);

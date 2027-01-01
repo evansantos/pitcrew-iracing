@@ -1,4 +1,5 @@
 import type { LiveState } from "./store";
+import { isOutlineOf } from "./track-shape";
 
 /**
  * Per-field selectors. Each returns a primitive, or a reference the reducer
@@ -54,6 +55,13 @@ export const selectDriverName = (s: LiveState) =>
   s.snapshot?.player.displayName ?? null;
 
 export const selectSessionInfo = (s: LiveState) => s.sessionInfo;
+/** The outline of the track on screen, or null while it is not known. */
+export const selectTrackOutline = (s: LiveState) =>
+  s.trackOutline !== null &&
+  s.sessionInfo !== null &&
+  isOutlineOf(s.trackOutline, s.sessionInfo.track)
+    ? s.trackOutline.points
+    : null;
 export const selectStrategy = (s: LiveState) => s.strategy;
 /** The rivals block from the latest strategy message, or null before any. */
 export const selectRivals = (s: LiveState) => s.strategy?.rivals ?? null;

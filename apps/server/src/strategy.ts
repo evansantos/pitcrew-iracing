@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import {
   defaultReserveLiters,
-  type FuelStrategyResult,
+  type FuelPerLapSample,
+  type FuelPlan,
   forgetRivals,
   fuelUseRate,
   type InsufficientReason,
@@ -12,6 +13,7 @@ import {
   type LapsLeftUnknownReason,
   type LapTrackerState,
   lapsLeft,
+  MIN_SAMPLE_LAPS,
   noteDriverChange,
   planFuel,
   plannedFuelPerLap,
@@ -588,28 +590,57 @@ function lapCountFollowsLeader(
   );
 }
 
+/** The pit entry can be this much of a lap before the line. */
+const PIT_ENTRY_LAPS = 0.1;
+
+/** What a driver has to do about a plan, for the wire. */
+function stopAdvice(result: FuelPlan, frame: RawSdkFrame) {
+  // A stop planned at the finish line only fills the reserve. It is not one.
+  const stop = result.stops.find(
+    ({ inLap }) => inLap + 1 < frame.Lap + result.lapsRemaining,
+  );
+  return {
+    canFinish: result.stops.length === 0,
+    reachesFlag: result.dryOnLap === null,
+    dryBeforeNextPit: result.dryBeforeNextPit,
+    mayReachPits:
+      !result.dryBeforeNextPit ||
+      result.lapsOfFuel + PIT_ENTRY_LAPS >= 1 - frame.LapDistPct,
+    nextStop:
+      stop === undefined
+        ? null
+        : {
+            inLap: stop.inLap,
+            lapsFromNow: Math.max(0, stop.inLap - frame.Lap),
+            addLiters: stop.addLiters,
+          },
+  };
+}
+
 function fuelBlock(state: SessionStrategy, frame: RawSdkFrame): FuelBlock {
   const lapTimeS = playerLapTimeS(state.tracker);
   const distance = sessionLapsLeft(state, frame);
   const fuelPerLap = plannedFuelPerLap(state.tracker);
-  let result: FuelStrategyResult | null = null;
-  if (state.tankLiters !== null && distance.status === "ok") {
-    result = planFuel({
-      currentLap: frame.Lap,
-      player: {
-        lapTimeS,
-        lapFraction: frame.LapDistPct >= 1 ? 0 : frame.LapDistPct,
-      },
-      fuelLiters: frame.FuelLevel,
-      tankLiters: state.tankLiters,
-      fuelPerLap,
-      distance: distance.distance,
-      reserveLiters:
-        fuelPerLap === null
-          ? 0
-          : defaultReserveLiters(fuelPerLap.liters, state.tankLiters),
-    });
-  }
+  const { tankLiters } = state;
+  const planOn = (sample: FuelPerLapSample | null) =>
+    tankLiters === null || distance.status !== "ok"
+      ? null
+      : planFuel({
+          currentLap: frame.Lap,
+          player: {
+            lapTimeS,
+            lapFraction: frame.LapDistPct >= 1 ? 0 : frame.LapDistPct,
+          },
+          fuelLiters: frame.FuelLevel,
+          tankLiters,
+          fuelPerLap: sample,
+          distance: distance.distance,
+          reserveLiters:
+            sample === null
+              ? 0
+              : defaultReserveLiters(sample.liters, tankLiters),
+        });
+  const result = planOn(fuelPerLap);
 
   const rate = fuelUseRate(
     frame.FuelUsePerHour,
@@ -641,6 +672,16 @@ function fuelBlock(state: SessionStrategy, frame: RawSdkFrame): FuelBlock {
       reasons.push("no_tank_size");
     }
     const known = knownFuelPerLap(state.tracker);
+    // No plan is not a reason to let a car run dry. For the laps after a stop
+    // or a caution, the stop comes from the fuel use that is known.
+    const rough =
+      known === null
+        ? null
+        : planOn({
+            liters: known.litersPerLap,
+            laps: MIN_SAMPLE_LAPS,
+            lastSampleLap: frame.Lap - 1,
+          });
     return {
       status: "insufficient_data",
       litersRemaining: frame.FuelLevel,
@@ -653,6 +694,7 @@ function fuelBlock(state: SessionStrategy, frame: RawSdkFrame): FuelBlock {
               litersPerLap: known.litersPerLap,
               lapsUntilEmpty: frame.FuelLevel / known.litersPerLap,
               source: known.source,
+              ...(rough?.status === "ok" ? stopAdvice(rough, frame) : {}),
             },
       ...extra,
     };
@@ -672,12 +714,10 @@ function fuelBlock(state: SessionStrategy, frame: RawSdkFrame): FuelBlock {
     litersPerLap: result.fuelPerLapLiters,
     litersToAdd: result.fuelToAddLiters,
     lapsUntilEmpty: result.lapsOfFuel,
-    canFinish: result.stops.length === 0,
-    reachesFlag: result.dryOnLap === null,
+    ...stopAdvice(result, frame),
     reserveLiters: result.reserveLiters,
     reserveShortLiters: result.reserveShortLiters,
     lastLapShortOfReserve: result.lastLapShortOfReserve,
-    dryBeforeNextPit: result.dryBeforeNextPit,
     assumptions: [...assumptions],
     ...extra,
   };

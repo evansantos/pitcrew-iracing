@@ -91,6 +91,37 @@ There is no sim reader in this tree. A paired relay (outside the repo) opens
    for anything that shows the car, so it does not look live once it is old.
    Message objects are strict, so deploy web before the server when a wire
    schema gains a field.
+   `OutlineEngine` (`apps/server/src/track-outline.ts`) sends
+   `track.outline`, the track's shape, using `stepOutline` in
+   `packages/core/src/track-outline.ts`. It adds up heading and velocity over
+   one clean lap, so it needs the optional `YawNorth`, `VelocityX` and
+   `VelocityY`. One is saved per owner, track and layout (`track_outlines`).
+   Only frames whose `SessionNum` is the `session.num` of the latest
+   `session.info` draw one.
+   A blank layout name is not a layout: an outline without a name is never
+   saved or loaded, and lasts only while the visit provably goes on (frames
+   without a 10 s silence, and the sim's clock not starting over). Null
+   `points` take an outline back. A name that comes later names the lap
+   already driven, but only once the next frame shows that the visit goes on:
+   session info for the next event can come before its frames.
+   The axes are assumed: if `YawNorth` turns the other way, every outline is
+   mirrored and no test here can tell (EVA-63). Raise `TRACK_OUTLINE_VERSION`
+   with any change to them, so saved outlines are rebuilt. Do not ship
+   iRacing's own track drawings. The web draws an outline only when it matches
+   the track in `session.info`, and otherwise a circle labeled as schematic.
+   `RaceCallouts` (`apps/web/components/live/race-callouts.tsx`) speaks with
+   the browser's `speechSynthesis`, on the owner's dashboard and glance.
+   `CalloutPicker` (`apps/web/lib/live/callouts.ts`) picks what to say and
+   when. It works no strategy out: the stop is `nextStop` in the fuel block
+   and flags are `flags` in the snapshot. While there is no plan, after a stop
+   or a caution, `known` carries the same answers from the fuel use that is
+   known, so a short stint does not run dry unannounced. The snapshot and
+   the strategy each count only while they are fresh themselves: a running
+   snapshot must never carry an old plan. On a last lap it says the
+   server's `lastLapShortOfReserve`. While the session's details can't be
+   read (`sessionInfoUnreadable`), it calls no gaps. Calls name other cars by position
+   and number only, even with consent, because a browser voice can be a
+   server's. The flag bits are assumed from the SDK header (EVA-63).
 5. **Replay.** The replay page reads `GET /api/sessions/:id/frames`. The
    page schema leaves `frames` as `unknown[]`
    (`packages/protocol/src/api.ts`). `apps/web/lib/api.ts` keeps

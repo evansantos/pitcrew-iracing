@@ -44,6 +44,24 @@ export const rawSdkSchema = z
     Brake: z.number().min(0).max(1),
     Clutch: z.number().min(0).max(1),
     SteeringWheelAngle: z.number().describe("Radians."),
+    YawNorth: z
+      .number()
+      .optional()
+      .describe(
+        "Radians. Heading of the player's car from north. Optional until the relay sends it; with VelocityX and VelocityY it draws the track map.",
+      ),
+    VelocityX: z
+      .number()
+      .optional()
+      .describe(
+        "Meters per second along the player's car. Optional until the relay sends it.",
+      ),
+    VelocityY: z
+      .number()
+      .optional()
+      .describe(
+        "Meters per second across the player's car. Optional until the relay sends it.",
+      ),
     Lap: z.number().int().nonnegative(),
     LapDistPct: z.number().min(0).max(1),
     LapCurrentLapTime: z
