@@ -212,6 +212,8 @@ Open questions for a real GT3 capture (EVA-63), including follow-ups from
 EVA-78 / EVA-84:
 
 - Whether iRacing can show the checkered bit before the leader crosses.
+- Whether the paired relay sends `SessionNum` as `session.num`. Without that
+  nothing is recorded, so check it before the beta.
 - Whether `SessionLapsRemainEx` counts the lap in progress, and whether it
   follows the leader or the player.
 - Caution bits, track-surface values, and a negative `SessionTimeRemain`
@@ -324,7 +326,9 @@ old recording's id, and that is no invitation to the new one. From the
 moment a relay may have gone on to another event until the recorder has
 mapped it (`onUncertain`), spectators get nothing at all, however long the
 database takes. Then they leave the relay's room, and enter it again only
-once the database has moved their link.
+once the database has moved their link. The hub also marks each cached snapshot
+and strategy with its event, and sends a spectator only those of the latest
+`session.info`.
 
 A frame belongs to the `session.info` whose `session.num` is its `SessionNum`.
 Frames of another number wait, bounded, for theirs. They go into no recording

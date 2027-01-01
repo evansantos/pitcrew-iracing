@@ -101,6 +101,46 @@ describe("LiveHub", () => {
     return socket;
   }
 
+  it("caches no values of one event for the next with the same number", () => {
+    const live = hub();
+    const info = (seq: number, trackId: number) => {
+      const sent = message("sessionInfo", "session-a", seq);
+      if (sent.type !== "session.info") {
+        throw new Error("expected session.info");
+      }
+      const { track } = sent.payload;
+      return {
+        ...sent,
+        payload: { ...sent.payload, track: { ...track, id: trackId } },
+      };
+    };
+    const num = info(0, 1).payload.session.num;
+    live.publish(info(0, 1));
+    live.publish(message("strategy", "session-a", 1), num);
+    // Another track, and the same session number.
+    live.publish(info(2, 2));
+    const spectator = new FakeSocket();
+    live.attach(
+      spectator,
+      {
+        userId: "user-1",
+        sessionId: "session-a",
+        shareLink: { id: "link", maxViewers: 5, expiresAt: Date.now() + 1e6 },
+      },
+      silentLog,
+    );
+    const owner = viewer(live, "session-a");
+    expect(spectator.types()).toEqual(["session.info"]);
+    expect(owner.types()).toContain("strategy.recommendation");
+    vi.advanceTimersByTime(1000);
+    live.publish(message("strategy", "session-a", 3), num);
+    expect(spectator.types()).toEqual([
+      "session.info",
+      "strategy.recommendation",
+    ]);
+    live.closeAll();
+  });
+
   it("gives a spectator no stream just because it runs under their session's id", () => {
     const live = hub();
     const connected = new Set(["relay-a", "relay-b"]);

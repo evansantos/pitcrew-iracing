@@ -273,13 +273,15 @@ export async function buildServer(
     if (message.type === "session.info") {
       hub.publish(message);
     }
+    const sessionNum =
+      message.type === "relay.raw_frame" ? message.payload.SessionNum : null;
     const snapshot = snapshots.accept(message);
     if (snapshot !== null) {
-      hub.publish(snapshot);
+      hub.publish(snapshot, sessionNum);
     }
     const recommendation = strategy.accept(message);
     if (recommendation !== null) {
-      hub.publish(recommendation);
+      hub.publish(recommendation, sessionNum);
     }
   });
   gateway.onClosed((connection) => {

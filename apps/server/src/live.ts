@@ -10,6 +10,7 @@ import {
   type StrategyMessage,
 } from "@pitcrew/protocol";
 import type { FastifyBaseLogger } from "fastify";
+import { iracingSessionKey } from "./recording.js";
 
 /** Messages the server fans out to web viewers of a live session. */
 export type LiveMessage =
@@ -137,8 +138,20 @@ interface Viewer {
   delivered: Map<LatestType, LiveMessage>;
 }
 
+/** The event a frame's message is about, as far as the stream shows it. */
+interface EventTag {
+  /** `SessionNum` of the frame. Null when it was not given. */
+  sessionNum: number | null;
+  /** `SessionState.event` when it was published. */
+  event: number;
+}
+
 interface SessionState {
   latest: Map<LatestType, LiveMessage>;
+  /** Of the latest snapshot and strategy. */
+  tags: Map<LatestType, EventTag>;
+  /** Goes up with each session.info about another event than the last. */
+  event: number;
   /** Highest source seq seen per source stream, to drop repeats. */
   sourceSeq: Map<string, number>;
   lastSentAt: Map<LatestType, number>;
@@ -419,9 +432,10 @@ export class LiveHub {
   /**
    * Publishes a message to its session's viewers. Returns false when the
    * message was already published, or is older than one already published
-   * on the same source stream.
+   * on the same source stream. `sessionNum` is the `SessionNum` of the frame
+   * it was made from.
    */
-  publish(message: LiveMessage): boolean {
+  publish(message: LiveMessage, sessionNum: number | null = null): boolean {
     const now = this.now();
     this.maybePrune(now);
     const state = this.stateFor(message.sessionId, now);
@@ -441,6 +455,17 @@ export class LiveHub {
       return true;
     }
 
+    if (message.type === "session.info") {
+      const before = state.latest.get("session.info");
+      if (
+        before?.type === "session.info" &&
+        iracingSessionKey(before.payload) !== iracingSessionKey(message.payload)
+      ) {
+        state.event += 1;
+      }
+    } else {
+      state.tags.set(message.type, { sessionNum, event: state.event });
+    }
     state.latest.set(message.type, message);
     if (message.type === "session.info") {
       redactWithdrawnNames(state, message);
@@ -695,6 +720,8 @@ export class LiveHub {
     if (state === undefined) {
       state = {
         latest: new Map(),
+        tags: new Map(),
+        event: 0,
         sourceSeq: new Map(),
         lastSentAt: new Map(),
         timers: new Map(),
@@ -740,6 +767,27 @@ export class LiveHub {
     }
   }
 
+  /**
+   * Whether the latest snapshot or strategy is about another event than the
+   * latest session.info. The frames of the next event can come first, and its
+   * info can come while the last values are still those of the old one. Their
+   * owner sees them. A spectator waits for values that fit.
+   */
+  private isOfAnotherEvent(viewer: Viewer, type: LatestType): boolean {
+    const state = this.sessions.get(viewer.sessionId);
+    const tag = state?.tags.get(type);
+    const info = state?.latest.get("session.info");
+    if (state === undefined || tag === undefined) {
+      return false;
+    }
+    return (
+      tag.event !== state.event ||
+      (tag.sessionNum !== null &&
+        info?.type === "session.info" &&
+        info.payload.session.num !== tag.sessionNum)
+    );
+  }
+
   private deliver(
     viewer: Viewer,
     message: LiveMessage,
@@ -760,7 +808,11 @@ export class LiveHub {
       return;
     }
     if (latestType !== null) {
-      if (viewer.delivered.get(latestType) === message) {
+      if (
+        viewer.delivered.get(latestType) === message ||
+        (viewer.shareLinkId !== null &&
+          this.isOfAnotherEvent(viewer, latestType))
+      ) {
         return;
       }
       if (

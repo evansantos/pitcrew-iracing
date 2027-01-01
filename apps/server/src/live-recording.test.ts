@@ -887,6 +887,72 @@ describe("live view, share links and deletion follow the recording", () => {
     expect(await framesIn(test.store, race)).toBe(6);
   });
 
+  it("sends a spectator no cached values that are not their event's", async () => {
+    const test = await rig();
+    const session = await test.relaySession();
+    const relay = await test.relay(session);
+    relay.info(0, "practice");
+    relay.frame(0, 1, 10);
+    await test.openSession("practice");
+    const { code } = (
+      await test.api("POST", `/api/sessions/${session}/share-links`)
+    ).json();
+    const spectator = await test.watch("/share/live-ticket", { code });
+    await waitFor(async () =>
+      plans(spectator.received).length > 0 ? true : null,
+    );
+    const pause = () => new Promise((resolve) => setTimeout(resolve, 200));
+    await pause();
+    /** Everything made from a frame: fuel, speed and positions. */
+    const values = (viewer: { received: Received[] }) =>
+      viewer.received.filter(({ type }) => type !== "session.info").length;
+    const infos = (viewer: { received: Received[] }, type: string) =>
+      viewer.received.filter(({ payload }) => payload.session?.type === type)
+        .length;
+    const seen = values(spectator);
+
+    // One frame of the race, and then the practice's own info once more. The
+    // recorder drops the frame. What was made from it is still the latest.
+    relay.frame(2, 1, 5);
+    relay.info(0, "practice");
+    await waitFor(async () => (infos(spectator, "practice") > 1 ? true : null));
+    const late = await test.watch("/share/live-ticket", { code });
+    await waitFor(async () => (infos(late, "practice") > 0 ? true : null));
+    await pause();
+    expect(values(spectator)).toBe(seen);
+    // The last snapshot is still the practice's own. The fuel is not.
+    expect(plans(late.received)).toEqual([]);
+    const lateSeen = values(late);
+    relay.frame(0, 1, 11);
+    for (const viewer of [spectator, late]) {
+      const before = viewer === late ? lateSeen : seen;
+      await waitFor(async () => (values(viewer) > before ? true : null));
+    }
+    await pause();
+
+    // The race's info, before its first frame: nothing of the practice under it.
+    const practice = [values(spectator), values(late)];
+    relay.info(2, "race");
+    const race = await test.openSession("race");
+    await waitFor(async () => (infos(spectator, "race") > 0 ? true : null));
+    const owner = await test.api("POST", `/api/sessions/${race}/share-links`);
+    const invited = await test.watch("/share/live-ticket", {
+      code: owner.json().code,
+    });
+    await waitFor(async () => (infos(invited, "race") > 0 ? true : null));
+    await pause();
+    expect([values(spectator), values(late)]).toEqual(practice);
+    expect(values(invited)).toBe(0);
+    relay.frame(2, 1, 5);
+    await waitFor(async () =>
+      values(invited) > 0 &&
+      values(spectator) > (practice[0] ?? 0) &&
+      values(late) > (practice[1] ?? 0)
+        ? true
+        : null,
+    );
+  });
+
   it("moves a spectator only once the database has moved their link", async () => {
     const gate = holdWrites(database);
     const test = await rig(new MemoryObjectStore(), gate.db);
