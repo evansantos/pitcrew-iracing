@@ -224,6 +224,9 @@ export async function registerRelay(
                 sessionId: request.query.sessionId,
               },
               request.log,
+              // The owner may have revoked the device after the token check
+              // and before the gateway knew this socket.
+              async () => (await relayDeviceFor(deps.db, request)) !== null,
             );
           },
         );

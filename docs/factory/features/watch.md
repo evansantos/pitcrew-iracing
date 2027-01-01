@@ -24,5 +24,5 @@ A friend opens `/<locale>/view#CODE` on a phone and follows a driver's fuel with
 - When nothing new has come for 10 seconds, or the view has ended, a notice at the top gives the age. Speed, gear, RPM and pedals go blank, and the rest is dimmed.
 - The plan needs two clean laps, and the lap a stream starts or a stop ends on doesn't count.
 - A plan goes old 10 seconds after the server sent it, not after it arrived. It may be the replay a late viewer gets, or have waited in a frozen page. The phone's clock may be wrong, so the live ticket's times say how far off it is. A slow ticket can make a replayed plan look older than it is, by the ticket's delay at most, and never newer.
-- The relay may send 40 messages a second. Faster ones are dropped without an error to the relay.
+- The relay may send 40 messages a second. Faster ones are dropped, and the relay is sent an error at most once every 5 seconds.
 - Pairing and joining are limited to 10 a minute per address, and one proof run shares one address. A `watch-*` proof uses one of each, and `watch-stale-plan` joins twice. That makes 9 pairings, with the two in `relay-pair-once`, and 9 joins. When a new one would go over, check more on a page that is already open instead of opening another.
