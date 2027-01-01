@@ -50,12 +50,24 @@ There is no sim reader in this tree. A paired relay (outside the repo) opens
 2. **Record.** `SessionRecorder.accept` (`apps/server/src/recording.ts`)
    stores accepted messages as gzipped NDJSON chunks. Frames that failed
    ingest never reach the recorder. `rawSdkSchema` is the validity gate
-   (player `LapDistPct` must be in 0..1; `CarIdx` arrays must match length).
-3. **Track and plan.** `StrategyEngine` (`apps/server/src/strategy.ts`) feeds
-   each raw frame to `stepTracker` then `planFuel` in `@pitcrew/core`. It
-   publishes `strategy.recommendation`. It also steps `stepRivals` and
-   sends `rivalReport` as the optional `rivals` block (EVA-19, keyed by
-   `CarIdx`). Web code must not call `planFuel`, `playerLapsToFlag`,
+   (player `LapDistPct` must be in 0..1; `CarIdx` arrays must match
+   length).
+3. **Track and plan.** `StrategyEngine` (`apps/server/src/strategy.ts`)
+   feeds each raw frame to `stepTracker` then `planFuel` in
+   `@pitcrew/core`. It publishes `strategy.recommendation`. The plan keeps
+   half a lap of fuel in reserve (`DEFAULT_RESERVE_LAPS`) and carries its
+   assumptions, or the reasons there is no plan. `canFinish` counts the
+   reserve; `reachesFlag` does not. `player_laps_follow_leader_finish` marks a
+   lap count that a later stop or slower laps by the cars ahead can raise by
+   one, and the card says so. A frame with the same `SessionTick` and
+   `SessionTime` as the last one still steps the tracker but publishes
+   nothing. It also steps `stepRivals` and sends `rivalReport` as the
+   optional `rivals` block (EVA-19, keyed by `CarIdx`). Undercut and
+   overcut calls are experimental and are withheld, with a reason, when the
+   evidence is thin or the call cannot be used. No out-lap penalty is
+   measured, so `outLapPenaltyS` is 0 and the UI says so. Class order is by
+   race distance only while a race runs, otherwise by `CarIdxPosition`. Web
+   code must not call `planFuel`, `playerLapsToFlag`,
    `timedRaceEndSeconds`, or the rival functions
    (`apps/web/lib/no-strategy-math.test.ts`).
 4. **Live UI.** Session info and strategy go to viewers through
@@ -100,7 +112,19 @@ Never plan fewer laps than the driver still needs.
   lap times. Missing lap times return unknown, not a guessed count.
 - `planFuel` in `packages/core/src/fuel-strategy.ts` plans from that lap
   count. Missing inputs return `insufficient_data`, never a guessed plan.
-- Cover the extra-lap paths with tests that fail if those paths are removed.
+  It plans on the higher of the stint median and the median of the last
+  five green laps (`RECENT_FUEL_LAPS`). `canFinish` means that the plan has no stop: the
+  reserve is met, give or take a fifth of it (`RESERVE_TOLERANCE`), and
+  `reserveShortLiters` says how much is missing. On the last lap no
+  reserve is asked for when the fuel on board reaches the flag at that same
+  fuel use. `lastLapShortOfReserve` then says that more than a fifth of it is
+  missing, and the card says to save fuel. Evandro agreed these rules.
+- Cover the extra-lap paths with tests that fail if those paths are
+  removed.
+- `apps/server/src/fuel-trace.test.ts` keeps 14 synthetic races where the
+  plan is wrong at some point, with the cause of each, and checks the lap
+  count against a separate calculation. Its header has the command for all
+  1,000 races. They show known uncertainty, not accepted accuracy.
 
 ### Per-car slots can read `-1`
 
@@ -205,7 +229,8 @@ A `SessionNum` change (practice → qualifying → race) is handled in
   state, and the retained checkered plan.
 - Invalid frames do not move `sessionNum`. Formation (`SessionState` below
   racing) seen only on invalid frames is kept for that `SessionNum`.
-- `StrategyEngine` also starts a new tracker when `player.carIdx` changes.
+- `StrategyEngine` also starts a new tracker when `player.carIdx`, the
+  track id or a non-blank track layout changes.
 
 On `session.info`, the recorder looks up the owner's recording for
 `iracingSessionKey` (track id, session number, type) with

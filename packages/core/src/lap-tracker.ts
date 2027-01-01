@@ -25,7 +25,8 @@
  * live-wear flag. The median keeps the last
  * stint's laps while the car is in the pits, so a fill can still be planned
  * there, and starts empty when the next stint starts. It needs no fuel
- * density.
+ * density. Planning uses the median of the last few green laps instead when
+ * that is higher (`plannedFuelPerLap`).
  *
  * Written fresh. The legacy relay's `update_fuel_history` was read as
  * reference only; unlike it, a partial lap after pit exit never feeds the
@@ -37,7 +38,11 @@ import type {
   FuelPerLapSample,
   RaceDistance,
 } from "./fuel-strategy.js";
-import { playerLapsToFlag, timedRaceEndSeconds } from "./fuel-strategy.js";
+import {
+  MIN_SAMPLE_LAPS,
+  playerLapsToFlag,
+  timedRaceEndSeconds,
+} from "./fuel-strategy.js";
 import { wrapChange } from "./lap-analysis.js";
 import { sessionLapsRemaining } from "./telemetry.js";
 
@@ -195,6 +200,12 @@ export const UNLIMITED_TIME_CUTOFF_S = 172800;
  * stay on the lap that started at that crossing.
  */
 export const LEADER_FLAG_GRACE_S = 5;
+
+/**
+ * Green laps behind the recent fuel median. It shows harder driving after
+ * three such laps, and two odd laps do not move it.
+ */
+export const RECENT_FUEL_LAPS = 5;
 
 /**
  * IRSDK_UNLIMITED_TIME, the `SessionTimeRemain` value for a session with no
@@ -442,6 +453,13 @@ export interface LapTrackerState {
   readonly stintCount: number;
   /** Green laps of the latest stint. Kept through a pit stop. */
   readonly stintLaps: readonly StintLap[];
+  /**
+   * Green laps of the last earlier stint that had any, by the same driver
+   * in this session.
+   */
+  readonly lastStintLaps: readonly StintLap[];
+  /** True when another driver took over in the pits after `stintLaps`. */
+  readonly stintLapsByOtherDriver: boolean;
   readonly greenLapTimes: readonly number[];
   /** Live `FuelLevel`, liters. Null before the first frame. */
   readonly fuelLiters: number | null;
@@ -589,6 +607,8 @@ export function initialTrackerState(
     stint: null,
     stintCount: 0,
     stintLaps: [],
+    lastStintLaps: [],
+    stintLapsByOtherDriver: false,
     greenLapTimes: [],
     fuelLiters: null,
     fuelMin: null,
@@ -1379,6 +1399,8 @@ export function stepTracker(
   let stint = state.stint;
   let stintCount = state.stintCount;
   let stintLaps = state.stintLaps;
+  let lastStintLaps = state.lastStintLaps;
+  let stintLapsByOtherDriver = state.stintLapsByOtherDriver;
   let greenLapTimes = state.greenLapTimes;
   let fuelMin = state.fuelMin;
   let refuel = state.refuel;
@@ -1437,6 +1459,10 @@ export function stepTracker(
   const startStint = (cause: StintStartCause): void => {
     stintCount += 1;
     stint = stintCount;
+    if (stintLaps.length > 0) {
+      lastStintLaps = stintLapsByOtherDriver ? [] : stintLaps;
+    }
+    stintLapsByOtherDriver = false;
     stintLaps = [];
     events.push({
       type: "stint_started",
@@ -1482,6 +1508,8 @@ export function stepTracker(
       endStint("session_change", last?.lap ?? state.lap.lastLap);
       lap = { ...lap, label: null };
       stintLaps = [];
+      lastStintLaps = [];
+      stintLapsByOtherDriver = false;
       greenLapTimes = [];
       fuelMin = null;
       refuel = null;
@@ -1809,6 +1837,8 @@ export function stepTracker(
       stint,
       stintCount,
       stintLaps,
+      lastStintLaps,
+      stintLapsByOtherDriver,
       greenLapTimes,
       fuelLiters: fuel,
       fuelMin,
@@ -1858,16 +1888,62 @@ export function stintFuelPerLap(
 }
 
 /**
+ * The stint median, or the median of the last `RECENT_FUEL_LAPS` green laps
+ * when that is higher. A driver who stops saving fuel burns more at once,
+ * and the stint median takes half the stint to show it. Never the lower
+ * one, and an odd lap or two does not move either median far.
+ */
+function plannedSample(laps: readonly StintLap[]): FuelPerLapSample | null {
+  const stint = stintSample(laps);
+  const recent = stintSample(laps.slice(-RECENT_FUEL_LAPS));
+  if (stint === null || recent === null || recent.liters <= stint.liters) {
+    return stint;
+  }
+  return { ...stint, liters: recent.liters, basis: "recent" };
+}
+
+/** Fuel per lap to plan the current stint on. Null like `stintFuelPerLap`. */
+export function plannedFuelPerLap(
+  state: LapTrackerState,
+): FuelPerLapSample | null {
+  return plannedSample(state.stintLaps);
+}
+
+/**
+ * Fuel per lap to show when there is no plan: this stint's once it has
+ * enough laps to plan on, until then the last stint's if there was one.
+ */
+export function knownFuelPerLap(
+  state: LapTrackerState,
+): { litersPerLap: number; source: "this_stint" | "last_stint" } | null {
+  const now = plannedSample(state.stintLaps);
+  const before = plannedSample(state.lastStintLaps);
+  if (now !== null && (now.laps >= MIN_SAMPLE_LAPS || before === null)) {
+    return { litersPerLap: now.liters, source: "this_stint" };
+  }
+  return before === null
+    ? null
+    : { litersPerLap: before.liters, source: "last_stint" };
+}
+
+/**
  * A driver swap the frames did not show as a pit stop. Starts a new stint
  * and clears the fuel median. The lap in progress is marked ineligible so
  * the old driver's partial lap cannot feed the new median. No-op before
- * the first frame, and in the pits: pit exit already starts the next stint.
+ * the first frame. In the pits, pit exit already starts the next stint, so
+ * this only keeps the old driver's laps from becoming its last stint.
  * Callers detect the swap; session info currently carries only the racer's
  * display name, and member ids are not on the wire.
  */
 export function noteDriverChange(state: LapTrackerState): TrackerStep {
-  if (!state.started || state.stint === null) {
+  if (!state.started) {
     return { state, events: [] };
+  }
+  if (state.stint === null) {
+    return {
+      state: { ...state, lastStintLaps: [], stintLapsByOtherDriver: true },
+      events: [],
+    };
   }
   const time = state.last?.timeS ?? 0;
   const lapNumber = state.last?.lap ?? state.lap.lastLap;
@@ -1879,6 +1955,7 @@ export function noteDriverChange(state: LapTrackerState): TrackerStep {
       stint,
       stintCount: stint,
       stintLaps: [],
+      lastStintLaps: [],
       driverSwapPending: true,
       lap: {
         ...withReason(state.lap, "driver_change"),

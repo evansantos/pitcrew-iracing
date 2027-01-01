@@ -18,8 +18,12 @@ export type {
   RaceDistance,
 } from "./fuel-strategy.js";
 export {
+  DEFAULT_RESERVE_LAPS,
+  defaultReserveLiters,
+  MIN_SAMPLE_LAPS,
   planFuel,
   playerLapsToFlag,
+  RESERVE_TOLERANCE,
   timedRaceEndSeconds,
 } from "./fuel-strategy.js";
 export type {
@@ -88,11 +92,14 @@ export {
   FUEL_DENSITY_RANGE,
   fuelUseRate,
   initialTrackerState,
+  knownFuelPerLap,
   LEADER_FLAG_GRACE_S,
   lapsLeft,
   median,
   noteDriverChange,
+  plannedFuelPerLap,
   playerLapTimeS,
+  RECENT_FUEL_LAPS,
   SESSION_STATE,
   stepTracker,
   stintFuelPerLap,

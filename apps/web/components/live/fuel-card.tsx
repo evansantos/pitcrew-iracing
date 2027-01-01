@@ -149,6 +149,8 @@ function FuelBody({
   const toAdd = fuelToAdd(fuel.litersToAdd, fuel.canFinish, units, format);
   // An older server doesn't say whether the fuel reaches the flag at all.
   const shortOfReserve = !fuel.canFinish && fuel.reachesFlag === true;
+  // The server's answer. No stop is worth it any more, but saving fuel is.
+  const lastLapShort = fuel.lastLapShortOfReserve === true;
   const lapsCanGrow =
     fuel.assumptions?.includes("player_laps_follow_leader_finish") === true;
   return (
@@ -180,14 +182,30 @@ function FuelBody({
         />
         <FuelStat
           label={t("canFinish")}
-          value={t(finishAnswer(fuel.canFinish, shortOfReserve, lapsCanGrow))}
+          value={t(
+            finishAnswer(
+              fuel.canFinish && !lastLapShort,
+              shortOfReserve || lastLapShort,
+              lapsCanGrow,
+            ),
+          )}
         />
       </dl>
-      {(shortOfReserve || reserve.value > 0 || lapsCanGrow) && (
+      {(shortOfReserve || lastLapShort || reserve.value > 0 || lapsCanGrow) && (
         <div className="flex flex-col gap-1 text-sm text-muted-foreground">
           {shortOfReserve && (
             <p className={cn(!dimmed && "font-medium text-foreground")}>
               {t("shortOfReserve", { amount: toAdd })}
+            </p>
+          )}
+          {lastLapShort && (
+            <p className={cn(!dimmed && "font-medium text-foreground")}>
+              {t("lastLapShort", {
+                amount: quantity(
+                  roundedFuel(fuel.reserveShortLiters ?? 0, units, "up"),
+                  format,
+                ),
+              })}
             </p>
           )}
           {reserve.value > 0 && (

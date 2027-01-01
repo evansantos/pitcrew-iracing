@@ -2,11 +2,15 @@ import { describe, expect, it } from "vitest";
 import {
   CHECKERED_FLAG,
   initialTrackerState,
+  knownFuelPerLap,
   type LapsLeft,
   type LapsLeftOptions,
   type LapTrackerState,
   lapsLeft,
+  noteDriverChange,
+  plannedFuelPerLap,
   stepTracker,
+  stintFuelPerLap,
   type TrackerFrame,
 } from "./lap-tracker.js";
 
@@ -320,5 +324,120 @@ describe("a player who inherits P1 just after their own crossing", () => {
     // That crossing ends it.
     expect(laps(at(401))).toBe(0);
     expect(state.checkered).toEqual({ finished: true, leaderTaken: true });
+  });
+});
+
+describe("fuel per lap to plan on", () => {
+  interface FuelLap {
+    liters: number;
+    pit?: boolean;
+  }
+  /** One 100 s lap per entry, from the line, sampled every 1 s. */
+  function lapsOf(
+    entries: FuelLap[],
+    start = initialTrackerState({ playerCarIdx: 0 }),
+    firstLap = 0,
+  ): LapTrackerState {
+    let state = start;
+    let fuel = 100;
+    entries.forEach(({ liters, pit = false }, index) => {
+      for (let i = 0; i < 100; i += 1) {
+        const lap = firstLap + index;
+        state = stepTracker(
+          state,
+          frameOf({
+            t: lap * 100 + i,
+            player: lap + i / 100,
+            others: [lap + i / 100 + 0.5],
+            positions: [2, 1],
+            remainEx: 30,
+            extra: {
+              FuelLevel: fuel - (liters * i) / 100,
+              OnPitRoad: pit && i >= 90,
+            },
+          }),
+        ).state;
+      }
+      fuel -= liters;
+    });
+    return state;
+  }
+  const green = (...liters: number[]): FuelLap[] => [
+    { liters: 1 },
+    ...liters.map((value) => ({ liters: value })),
+    { liters: 1 },
+  ];
+
+  it("uses the last five green laps when they burn more than the stint", () => {
+    // Median of 2 2 2 2 2 2.5 2.5 2.5 is 2; of the last five, 2.5. One hard
+    // lap fewer and it is still 2.
+    const two = lapsOf(green(2, 2, 2, 2, 2, 2.5, 2.5));
+    expect(plannedFuelPerLap(two)?.liters).toBeCloseTo(2, 9);
+    const state = lapsOf(green(2, 2, 2, 2, 2, 2.5, 2.5, 2.5));
+    expect(stintFuelPerLap(state)?.liters).toBeCloseTo(2, 9);
+    expect(plannedFuelPerLap(state)?.liters).toBeCloseTo(2.5, 9);
+    expect(plannedFuelPerLap(state)?.basis).toBe("recent");
+    expect(plannedFuelPerLap(state)?.laps).toBe(8);
+  });
+
+  it("never goes below the stint median, and two odd laps do not move it", () => {
+    const saving = lapsOf(green(2.5, 2.5, 2.5, 2.5, 2, 2, 2));
+    expect(plannedFuelPerLap(saving)).toEqual(stintFuelPerLap(saving));
+    const odd = lapsOf(green(2.5, 2.5, 2.5, 2.5, 4, 4));
+    expect(plannedFuelPerLap(odd)?.liters).toBeCloseTo(2.5, 9);
+  });
+
+  const stop: FuelLap[] = [
+    { liters: 1 },
+    { liters: 2 },
+    { liters: 2 },
+    { liters: 1, pit: true },
+    // The out lap, then the first metres of a green one.
+    { liters: 1 },
+    { liters: 3 },
+  ];
+
+  it("knows the last stint's figure until this stint has two green laps", () => {
+    const outLap = lapsOf(stop);
+    expect(stintFuelPerLap(outLap)).toBeNull();
+    expect(knownFuelPerLap(outLap)?.source).toBe("last_stint");
+    expect(knownFuelPerLap(outLap)?.litersPerLap).toBeCloseTo(2, 9);
+    // One 3 L lap done: still the last stint's.
+    const one = lapsOf([...stop, { liters: 3 }]);
+    expect(stintFuelPerLap(one)?.laps).toBe(1);
+    expect(knownFuelPerLap(one)?.litersPerLap).toBeCloseTo(2, 9);
+    const two = lapsOf([...stop, { liters: 3 }, { liters: 3 }]);
+    expect(knownFuelPerLap(two)?.source).toBe("this_stint");
+    expect(knownFuelPerLap(two)?.litersPerLap).toBeCloseTo(3, 9);
+  });
+
+  it("forgets the last stint on a session change and a driver change", () => {
+    const outLap = lapsOf(stop);
+    expect(knownFuelPerLap(noteDriverChange(outLap).state)).toBeNull();
+    const next = stepTracker(
+      outLap,
+      frameOf({
+        t: 0,
+        player: 0.1,
+        others: [0.2],
+        positions: [2, 1],
+        remainEx: 30,
+        extra: { SessionNum: 3 },
+      }),
+    ).state;
+    expect(knownFuelPerLap(next)).toBeNull();
+  });
+
+  it("does not carry one driver's stint to the next after a swap in the pits", () => {
+    const inPit = lapsOf(stop.slice(0, 4));
+    expect(inPit.stint).toBeNull();
+    // Pit road itself still plans on the stint that just ended.
+    const swapped = noteDriverChange(inPit).state;
+    expect(plannedFuelPerLap(swapped)?.liters).toBeCloseTo(2, 9);
+    const after = lapsOf(stop.slice(4), swapped, 4);
+    expect(knownFuelPerLap(after)).toBeNull();
+    expect(
+      knownFuelPerLap(lapsOf(stop.slice(4), inPit, 4))?.litersPerLap,
+    ).toBeCloseTo(2, 9);
   });
 });

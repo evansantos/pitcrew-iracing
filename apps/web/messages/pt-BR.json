@@ -264,6 +264,7 @@
     "outOfDate": "Os números de combustível podem estar desatualizados.",
     "dryBeforeNextPit": "O tanque pode não durar até o carro chegar aos boxes. Economize combustível.",
     "shortOfReserve": "O combustível chega à bandeirada, mas faltam {amount} para a reserva.",
+    "lastLapShort": "Última volta: o combustível deve chegar à bandeirada, mas faltam {amount} da reserva. Economize combustível.",
     "reserveTarget": "O plano busca terminar com {amount} no tanque.",
     "lapsCanGrow": "A contagem de voltas supõe tempos de volta constantes e nenhuma nova parada dos carros à frente. Se isso mudar, pode ser preciso combustível para mais uma volta.",
     "known": {
