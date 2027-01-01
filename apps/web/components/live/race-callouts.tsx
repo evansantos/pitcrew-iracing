@@ -106,6 +106,9 @@ export function RaceCallouts({ units }: { units: UnitSystem }) {
       () => lookNow.current(),
       (found) => {
         setProblem(found);
+        if (found === null) {
+          picker.current?.heard();
+        }
         if (found === "refused" || found === "no_voice") {
           setOn(false);
         }

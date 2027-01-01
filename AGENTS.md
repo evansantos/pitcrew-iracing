@@ -96,6 +96,8 @@ There is no sim reader in this tree. A paired relay (outside the repo) opens
    `packages/core/src/track-outline.ts`. It adds up heading and velocity over
    one clean lap, so it needs the optional `YawNorth`, `VelocityX` and
    `VelocityY`. One is saved per owner, track and layout (`track_outlines`).
+   Only frames whose `SessionNum` is the `session.num` of the latest
+   `session.info` draw one.
    A blank layout name is not a layout: an outline without a name is never
    saved or loaded, and lasts only while the visit provably goes on (frames
    without a 10 s silence, and the sim's clock not starting over). Null

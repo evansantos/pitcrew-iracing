@@ -32,6 +32,8 @@ type Outline = TrackOutlineMessage & {
 };
 
 const SPA = { name: "Spa", id: 163, configName: "Grand Prix" };
+/** The session that the info is about, and so its frames. */
+const NUM = canonical.sessionInfo.payload.session.num;
 /** A circle this long, driven at 50 m/s, takes 40 s. */
 const LENGTH = 2000;
 
@@ -252,6 +254,54 @@ describe("OutlineEngine", () => {
     expect(test.sent[0]?.payload.configName).toBe("Grand Prix");
   });
 
+  it("draws nothing from the next event's frames under the last one's track", async () => {
+    const me = await owner();
+    const test = engine();
+    const inSession = (num: number, track = {}) => {
+      const message = info(track);
+      const { session } = message.payload;
+      return {
+        ...message,
+        payload: { ...message.payload, session: { ...session, num } },
+      };
+    };
+    const drive = (num: number, startS: number) => {
+      for (const frame of lap(startS)) {
+        test.engine.accept(me, {
+          ...frame,
+          payload: { ...frame.payload, SessionNum: num },
+        });
+      }
+    };
+    test.engine.accept(me, inSession(0));
+    // A whole clean lap of session 2, and no info that says where it is.
+    drive(2, 0);
+    expect(test.sent).toEqual([]);
+    const imola = { id: 200, name: "Imola", configName: "GP" };
+    test.engine.accept(me, inSession(2, imola));
+    drive(2, 100);
+    expect(test.sent.map(({ payload }) => payload.trackId)).toEqual([200]);
+    await waitFor(() =>
+      findTrackOutline(db, { ownerUserId: me, trackId: 200, configName: "GP" }),
+    );
+    expect(await findTrackOutline(db, key(me))).toBeNull();
+  });
+
+  it("does not finish a lap of one event with the next one's frames", async () => {
+    const me = await owner();
+    const test = engine();
+    test.engine.accept(me, info());
+    for (const [i, frame] of [...lap()].entries()) {
+      // A few frames of another session in the middle of the lap.
+      const SessionNum = i >= 400 && i < 405 ? NUM + 1 : NUM;
+      test.engine.accept(me, {
+        ...frame,
+        payload: { ...frame.payload, SessionNum },
+      });
+    }
+    expect(test.sent).toEqual([]);
+  });
+
   it("drops a lap in progress when the track changes", async () => {
     const me = await owner();
     const test = engine();
@@ -290,7 +340,7 @@ describe("OutlineEngine", () => {
         ...test,
         /** The sim's clock at the last frame. */
         sim: () => simS,
-        frame(me: string, timeS: number, sessionNum = 0) {
+        frame(me: string, timeS: number, sessionNum = NUM) {
           simS = timeS;
           test.engine.accept(me, {
             ...canonical.relayRawFrame,
@@ -305,7 +355,7 @@ describe("OutlineEngine", () => {
           atMs += ms;
         },
         /** One clean lap. Returns the sim's time after it. */
-        drive(me: string, startS = 0, sessionNum = 0): number {
+        drive(me: string, startS = 0, sessionNum = NUM): number {
           let timeS = startS;
           for (const frame of lap(startS)) {
             atMs += 50;
@@ -350,8 +400,8 @@ describe("OutlineEngine", () => {
       expect(shown(test.all)?.configName).toBe("");
       // The race follows practice, on its own clock, and is the same visit.
       test.engine.accept(me, info({ configName: "" }));
-      test.drive(me, 5, 1);
-      test.drive(me, timeS + 100, 1);
+      test.drive(me, 5, NUM + 1);
+      test.drive(me, timeS + 100, NUM + 1);
       expect(shown(test.all)?.configName).toBe("");
       expect(test.sent).toHaveLength(1);
       await wait(LOOKUP_MS);
@@ -374,6 +424,18 @@ describe("OutlineEngine", () => {
       );
       const saved = await waitFor(() => findTrackOutline(db, key(me)));
       expect(saved.points).toEqual(test.sent[0]?.payload.points);
+    });
+
+    it("does not get its name on the word of another session's frame", async () => {
+      const me = await owner();
+      const test = visit();
+      test.engine.accept(me, info({ configName: "" }));
+      test.drive(me);
+      test.engine.accept(me, info());
+      test.frame(me, test.sim() + 0.05, NUM + 1);
+      expect(test.sent).toHaveLength(1);
+      await wait(LOOKUP_MS);
+      expect(await findTrackOutline(db, key(me))).toBeNull();
     });
 
     it.each<[string, number, number]>([

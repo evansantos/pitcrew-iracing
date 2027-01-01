@@ -41,6 +41,8 @@ interface SessionOutline {
   ownerUserId: string;
   /** Null until session info arrives. `configName` is "" while unknown. */
   track: Track | null;
+  /** `session.num` of the last session info: whose frames are on `track`. */
+  trackNum: number | null;
   /** Whether the last session info left the layout's name blank. */
   nameIsBlank: boolean;
   /**
@@ -107,11 +109,18 @@ export class OutlineEngine {
     const state = this.stateFor(ownerUserId, message.sessionId);
     this.cancelRelease(state);
     if (message.type === "session.info") {
+      state.trackNum = message.payload.session.num;
       this.onTrack(message.sessionId, state, message.payload.track);
       return;
     }
     this.followVisit(message.sessionId, state, message.payload);
     if (state.track === null || state.lap === null) {
+      return;
+    }
+    if (state.trackNum !== message.payload.SessionNum) {
+      // The next event's frames, before its session info. It may be on another
+      // track, so they draw nothing, and the lap starts afresh after them.
+      state.lap = initialOutlineState();
       return;
     }
     const points = stepOutline(
@@ -162,6 +171,7 @@ export class OutlineEngine {
       state = {
         ownerUserId,
         track: null,
+        trackNum: null,
         nameIsBlank: true,
         sameVisit: true,
         nameUnproven: false,
@@ -213,7 +223,12 @@ export class OutlineEngine {
       }
       return;
     }
-    if (nameUnproven && track !== null && points !== null) {
+    if (
+      nameUnproven &&
+      sessionNum === state.trackNum &&
+      track !== null &&
+      points !== null
+    ) {
       state.nameUnproven = false;
       this.know(sessionId, state, track, points);
       void this.save(state.ownerUserId, track, points);

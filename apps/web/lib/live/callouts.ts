@@ -278,8 +278,13 @@ export class CalloutPicker {
   private drySinceMs: number | null = null;
   /** The same for a last lap without the reserve. */
   private shortSinceMs: number | null = null;
-  /** The lap on which that was called. */
+  /** The lap on which that was heard, or given up after a second try. */
   private shortLap: number | null = null;
+  /**
+   * The lap of the warning being spoken. The voice goes on when the data
+   * stops, so this outlives `spoken`.
+   */
+  private shortSpeaking: number | null = null;
   private stopSinceMs: number | null = null;
   /** The call being spoken, or the last one. */
   private spoken: Waiting | null = null;
@@ -377,6 +382,12 @@ export class CalloutPicker {
     return null;
   }
 
+  /** The browser says that the last call was spoken to its end. */
+  heard(): void {
+    this.shortLap = this.shortSpeaking ?? this.shortLap;
+    this.shortSpeaking = null;
+  }
+
   /**
    * Nothing says that the last call was heard. An urgent one waits once more,
    * and like any other it is read afresh, or dropped if it no longer holds.
@@ -388,6 +399,10 @@ export class CalloutPicker {
       // Perhaps nobody heard it, so it must not hold back the warning to save fuel.
       this.boxToldLap = null;
     }
+    if (call?.key === "last_lap_short" && call.isRetry) {
+      this.shortLap = this.shortSpeaking;
+    }
+    this.shortSpeaking = null;
     if (call === null || !call.urgent || call.isRetry) {
       return false;
     }
@@ -562,17 +577,24 @@ export class CalloutPicker {
     if (
       this.shortSinceMs === null ||
       nowMs - this.shortSinceMs < SURE_MS ||
-      this.shortLap === facts.lap
+      this.shortLap === facts.lap ||
+      this.shortSpeaking !== null ||
+      this.waiting.some(({ key }) => key === "last_lap_short")
     ) {
       return;
     }
-    this.shortLap = facts.lap;
     this.add({
       key: "last_lap_short",
       urgent: true,
       rank: RANK.stop,
       atMs: nowMs,
-      read: (now) => (isShort(now) ? { kind: "last_lap_short" } : null),
+      read: (now) => {
+        if (!isShort(now)) {
+          return null;
+        }
+        this.shortSpeaking = now.lap;
+        return { kind: "last_lap_short" };
+      },
     });
   }
 
@@ -668,6 +690,8 @@ export class CalloutPicker {
     if (lap < this.reportedLap) {
       // Another session: other cars, and another stop.
       this.reportedLap = lap;
+      this.shortLap = null;
+      this.shortSpeaking = null;
       this.forgetStop();
       this.forgetSpoken();
       this.close.clear();

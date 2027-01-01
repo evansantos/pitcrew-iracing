@@ -384,6 +384,49 @@ describe("RaceCallouts", () => {
     },
   );
 
+  it.each([
+    ["heard before the data was lost", "before", 1],
+    ["heard to its end while the data was lost", "after", 1],
+    ["broken off while the data was lost", "never", 2],
+  ])(
+    "says a last-lap warning again only if nobody heard it: %s",
+    (_what, heard, times) => {
+      const warning =
+        "Last lap. The fuel should reach the flag, but save some.";
+      const speech = fakeSpeech();
+      const race = setup();
+      press("Turn on race calls");
+      speech.finish();
+      const isShort = () => {
+        race.snapshot({ lap: 20 });
+        race.fuel({ canFinish: true, lastLapShortOfReserve: true });
+      };
+      isShort();
+      act(() => vi.advanceTimersByTime(3000));
+      expect(speech.texts().at(-1)).toBe(warning);
+      if (heard === "before") {
+        speech.finish();
+      }
+      // Long enough for the data to be old, and not for the voice to be stuck.
+      act(() => vi.advanceTimersByTime(8000));
+      if (heard === "after") {
+        speech.finish();
+      } else if (heard === "never") {
+        speech.fail("synthesis-failed");
+      }
+      act(() => vi.advanceTimersByTime(1000));
+      expect(speech.texts().at(-1)).toBe(
+        "I've lost your data. Go by your own dash.",
+      );
+      speech.finish();
+      isShort();
+      act(() => vi.advanceTimersByTime(3000));
+      expect(speech.texts().filter((text) => text === warning)).toHaveLength(
+        times,
+      );
+    },
+  );
+
   it("goes on when the browser never says a call is done", () => {
     const speech = fakeSpeech();
     const race = setup();

@@ -512,6 +512,77 @@ describe("CalloutPicker", () => {
       expect(race().at({ lap: 20, fuel: short, onPitRoad: true })).toEqual([]);
     });
 
+    it("comes after all when the data stopped before it was heard", () => {
+      for (const reached of [
+        "waiting",
+        "cut off",
+        "heard",
+        "heard late",
+      ] as const) {
+        const { picker } = race();
+        const facts = { ...QUIET, lap: 20, fuel: short };
+        picker.see(facts, 0);
+        picker.see(facts, 2100);
+        if (reached !== "waiting") {
+          expect(picker.next(facts, 2100, "nothing")?.callout.kind).toBe(
+            "last_lap_short",
+          );
+        } else {
+          // Something urgent is being spoken all the while.
+          expect(picker.next(facts, 2100, "urgent")).toBeNull();
+        }
+        if (reached === "heard") {
+          picker.heard();
+        }
+        const lost = { ...facts, live: false };
+        picker.see(lost, 3000);
+        // The voice goes on without data, and ends one way or the other.
+        if (reached === "cut off") {
+          picker.unheard();
+        } else if (reached === "heard late") {
+          picker.heard();
+        }
+        expect(picker.next(lost, 3000, "nothing")?.callout.kind).toBe(
+          "lost_data",
+        );
+        picker.heard();
+        // Back on the same lap, and still short.
+        picker.see(facts, 4000);
+        expect(picker.next(facts, 4000, "nothing")).toBeNull();
+        picker.see(facts, 6100);
+        expect(
+          picker.next(facts, 6100, "nothing")?.callout.kind ?? null,
+          reached,
+        ).toBe(reached.startsWith("heard") ? null : "last_lap_short");
+      }
+    });
+
+    it("comes again in the next race on the same lap", () => {
+      const { at, picker } = race();
+      const last = { lap: 20, fuel: short };
+      expect(kinds(at(last))).toEqual(["last_lap_short"]);
+      picker.heard();
+      at({ lap: 1 });
+      expect(kinds(at(last, 60))).toEqual(["last_lap_short"]);
+    });
+
+    it("is given up after the second try, for that lap", () => {
+      const { picker } = race();
+      const facts = { ...QUIET, lap: 20, fuel: short };
+      picker.see(facts, 0);
+      for (const atMs of [2100, 2200]) {
+        picker.see(facts, atMs);
+        expect(picker.next(facts, atMs, "nothing")?.callout.kind).toBe(
+          "last_lap_short",
+        );
+        picker.unheard();
+      }
+      for (let atMs = 3000; atMs < 60_000; atMs += 1000) {
+        picker.see(facts, atMs);
+        expect(picker.next(facts, atMs, "nothing")).toBeNull();
+      }
+    });
+
     it("is tried once more when nobody heard it", () => {
       const { picker } = race();
       const facts = { ...QUIET, lap: 20, fuel: short };

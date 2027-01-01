@@ -156,10 +156,15 @@ describe("LiveHub", () => {
     };
     live.publish(info(0, 0));
     const { id, configName } = info(0, 0).payload.track;
+    const points = [
+      [0, 0],
+      [100, 0],
+      [100, 50],
+    ];
     live.publish({
       ...message("domainSnapshot", "session-a", 1),
       type: "track.outline",
-      payload: { trackId: id, configName, points: null },
+      payload: { trackId: id, configName, points },
     } as LiveMessage);
     // Practice to race on the same track: the shape is not sent again.
     live.publish(info(2, 2));
@@ -174,6 +179,7 @@ describe("LiveHub", () => {
       silentLog,
     );
     expect(spectator.types()).toEqual(["session.info", "track.outline"]);
+    expect(spectator.sent[1]?.payload).toMatchObject({ trackId: id, points });
     live.closeAll();
   });
 
