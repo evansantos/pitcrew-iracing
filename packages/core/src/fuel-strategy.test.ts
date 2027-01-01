@@ -156,6 +156,57 @@ describe("planFuel, lap-limited race", () => {
     expect(last(0, 0)).toMatchObject({ stops: [], fuelToAddLiters: 0 });
   });
 
+  it("says on the last lap when more than a fifth of the reserve is missing", () => {
+    const warns = (
+      fuelLiters: number,
+      lapsRemaining = 1,
+      reserveLiters = 1.5,
+    ) => {
+      const { stops, lastLapShortOfReserve } = plan(
+        planFuel(
+          lapRace({
+            fuelLiters,
+            reserveLiters,
+            distance: { kind: "laps", lapsRemaining },
+          }),
+        ),
+      );
+      return [stops.length, lastLapShortOfReserve];
+    };
+    // 3 L to the flag and 1.5 L of reserve. 0.3 L of it may be missing.
+    expect(warns(4.5)).toEqual([0, false]);
+    expect(warns(4.2)).toEqual([0, false]);
+    expect(warns(4.19)).toEqual([0, true]);
+    expect(warns(3)).toEqual([0, true]);
+    // Short of the flag itself, or with laps to go, a stop is planned instead.
+    expect(warns(2.9)).toEqual([1, false]);
+    expect(warns(7, 2)).toEqual([1, false]);
+    // Nothing to save for without a reserve, or once the flag is taken.
+    expect(warns(3, 1, 0)).toEqual([0, false]);
+    expect(warns(0, 0)).toEqual([0, false]);
+  });
+
+  it("judges the last lap by the fuel use it plans on, not always the median", () => {
+    // 0.2 lap to go with 0.7 L on board.
+    const last = (liters: number, basis: "stint" | "recent") =>
+      plan(
+        planFuel(
+          lapRace({
+            fuelLiters: 0.7,
+            reserveLiters: 1.5,
+            fuelPerLap: { liters, laps: 6, lastSampleLap: 9, basis },
+            player: { lapTimeS: 100, lapFraction: 0.8 },
+            distance: { kind: "laps", lapsRemaining: 1 },
+          }),
+        ),
+      );
+    // At the median of 3 L that takes 0.6 L: enough, and no reserve is asked.
+    expect(last(3, "stint")).toMatchObject({ stops: [], reserveLiters: 0 });
+    // At the 4 L of the last laps it takes 0.8 L. That is short.
+    expect(last(4, "recent").stops).toHaveLength(1);
+    expect(last(4, "recent").reserveLiters).toBe(1.5);
+  });
+
   it("does not call a stop for a sliver of the reserve", () => {
     // Three laps, 9 L, plus a 1.5 L reserve is 10.5 L. A fifth of the
     // reserve, 0.3 L, may be missing.
@@ -175,6 +226,49 @@ describe("planFuel, lap-limited race", () => {
     expect(with3Laps(10.1).fuelToAddLiters).toBeCloseTo(0.4, 9);
     // With no reserve, nothing may be missing.
     expect(with3Laps(8.99, 0).stops).toHaveLength(1);
+  });
+
+  it("tells no stop apart from a reserve that is met", () => {
+    const facts = (input: Parameters<typeof lapRace>[0]) => {
+      const { stops, dryOnLap, reserveLiters, reserveShortLiters } = plan(
+        planFuel(lapRace({ reserveLiters: 1.5, ...input })),
+      );
+      return [
+        stops.length === 0,
+        dryOnLap === null,
+        reserveLiters,
+        expect.closeTo(reserveShortLiters, 9),
+      ];
+    };
+    const threeLaps = { kind: "laps", lapsRemaining: 3 } as const;
+    // 9 L to the flag and 1.5 L of reserve. 0.3 L of it may be missing.
+    for (const [fuelLiters, noStop, reaches, short] of [
+      [10.6, true, true, 0],
+      [10.5, true, true, 0],
+      [10.3, true, true, 0.2],
+      [10.2, true, true, 0.3],
+      [10.19, false, true, 0.31],
+      [9, false, true, 1.5],
+      // All of the reserve, and more: that is fuel to add.
+      [8, false, false, 1.5],
+    ] as const) {
+      expect([noStop, reaches, 1.5, short], `${fuelLiters} L`).toEqual(
+        facts({ fuelLiters, distance: threeLaps }),
+      );
+    }
+    // On the last lap the plan keeps no reserve, and still says what of the
+    // 1.5 L is missing.
+    const lastLap = { kind: "laps", lapsRemaining: 1 } as const;
+    expect([true, true, 0, 1.4]).toEqual(
+      facts({ fuelLiters: 3.1, distance: lastLap }),
+    );
+    // A tank of 4 L takes 1 L of reserve at most: 0.2 L may be missing.
+    const small = {
+      tankLiters: 4,
+      reserveLiters: defaultReserveLiters(3, 4),
+      distance: lastLap,
+    };
+    expect([false, false, 1, 1]).toEqual(facts({ ...small, fuelLiters: 2.9 }));
   });
 
   it("keeps half a lap by default, less when the tank is too small", () => {

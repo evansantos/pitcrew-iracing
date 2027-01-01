@@ -120,7 +120,7 @@ const fuelSchema = z.discriminatedUnion("status", [
     canFinish: z
       .boolean()
       .describe(
-        "True when the fuel on board reaches the flag with the reserve.",
+        "True when the plan has no stop: the fuel on board is expected to reach the flag with at least 80% of the reserve. reserveShortLiters says how much of it is missing.",
       ),
     reachesFlag: z
       .boolean()
@@ -133,11 +133,24 @@ const fuelSchema = z.discriminatedUnion("status", [
       .nonnegative()
       .optional()
       .describe("Kept in the tank at the flag. Included in litersToAdd."),
+    reserveShortLiters: z
+      .number()
+      .nonnegative()
+      .optional()
+      .describe(
+        "How much of the reserve is missing at the flag with the fuel on board.",
+      ),
+    lastLapShortOfReserve: z
+      .boolean()
+      .optional()
+      .describe(
+        "True on the last lap when the fuel reaches the flag, no stop is planned, and more than a fifth of the reserve is missing: save fuel.",
+      ),
     dryBeforeNextPit: z
       .boolean()
       .optional()
       .describe(
-        "True when the tank runs dry before the car can reach the pits.",
+        "True when the fuel on board is not expected to last to the next start/finish line. Where the pit entry is, is not known, so the car may still reach it.",
       ),
     mayReachPits,
     nextStop: nextStopSchema,
@@ -291,6 +304,8 @@ const maneuverSchema = z.discriminatedUnion("status", [
       "caution",
       "in_pits",
       "too_few_laps_left",
+      "session_type_unknown",
+      "distance_unknown",
     ]),
     targetCarIdx: carIdx.nullable(),
   }),

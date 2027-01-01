@@ -597,6 +597,8 @@ describe("StrategyEngine: the numbers on the card", () => {
       canFinish: false,
       reachesFlag: false,
       reserveLiters: expect.closeTo(1.25, 6),
+      reserveShortLiters: expect.closeTo(1.25, 6),
+      lastLapShortOfReserve: false,
       dryBeforeNextPit: false,
       mayReachPits: true,
       // 23.75 L less the reserve lasts 9 laps, to 16.5, so the last line the
@@ -696,6 +698,7 @@ describe("StrategyEngine: the numbers on the card", () => {
     // 0.05 L short of it is not worth a stop, and none is asked for.
     expect(cardAt({ perLap: 2.5, fuelAtOne: 73.7, until: 7.5 })).toMatchObject({
       litersToAdd: 0,
+      reserveShortLiters: expect.closeTo(0.05, 6),
       canFinish: true,
     });
   });
@@ -1505,6 +1508,74 @@ describe("StrategyEngine rivals (EVA-19)", () => {
     });
   });
 
+  it("uses no roster of another session, whichever comes first", () => {
+    const engine = new StrategyEngine();
+    const infoFor = (num: number, displayName: string) => {
+      const info = rivalInfo();
+      return {
+        ...info,
+        payload: {
+          ...info.payload,
+          session: { ...info.payload.session, num },
+          drivers: info.payload.drivers.map((driver) =>
+            driver.carIdx === 1 && driver.consent
+              ? { ...driver, displayName }
+              : driver,
+          ),
+        },
+      };
+    };
+    const rivalsAt = (i: number, SessionNum: number) =>
+      engine.accept(rivalFrame(i, { SessionNum }))?.payload.rivals;
+    const none = { status: "insufficient_data", reason: "no_session_info" };
+
+    engine.accept(infoFor(2, "Before"));
+    expect(JSON.stringify(rivalsAt(0, 2))).toContain("Before");
+    // The next session's frames come before its info.
+    expect(rivalsAt(1, 3)).toEqual(none);
+    engine.accept(infoFor(3, "After"));
+    const now = JSON.stringify(rivalsAt(2, 3));
+    expect(now).toContain("After");
+    expect(now).not.toContain("Before");
+    // And the other way round.
+    engine.accept(infoFor(4, "Later"));
+    expect(rivalsAt(3, 3)).toEqual(none);
+    expect(JSON.stringify(rivalsAt(4, 4))).toContain("Later");
+  });
+
+  it("makes no pit call while the race's length or the session's type is unknown", () => {
+    const undercutIn = (
+      type: "race" | "unknown",
+      extra: Partial<RawSdkFrame> = {},
+    ) => {
+      const engine = new StrategyEngine();
+      const info = rivalInfo();
+      engine.accept({
+        ...info,
+        payload: {
+          ...info.payload,
+          session: { ...info.payload.session, type },
+        },
+      });
+      lastRivals(engine);
+      const rivals = engine.accept(rivalFrame(120, extra))?.payload.rivals;
+      return rivals?.status === "ok" ? rivals.undercut : null;
+    };
+    const withheld = (reason: string) => ({
+      status: "insufficient_data",
+      reason,
+      targetCarIdx: 0,
+    });
+    expect(undercutIn("unknown")).toEqual(withheld("session_type_unknown"));
+    // The clock has not started, so nobody knows how many laps are to come.
+    expect(
+      undercutIn("race", { SessionLapsRemainEx: 32767, SessionTimeRemain: -1 }),
+    ).toEqual(withheld("distance_unknown"));
+    expect(undercutIn("race")).not.toMatchObject({
+      reason: expect.stringMatching(/unknown/),
+    });
+  });
+
   it("makes no pit call with too few laps left", () => {
     const engine = new StrategyEngine();
     engine.accept(rivalInfo());
@@ -1521,6 +1592,45 @@ describe("StrategyEngine rivals (EVA-19)", () => {
     });
     expect(undercutWith(121, 3)).not.toMatchObject({
       reason: "too_few_laps_left",
+    });
+  });
+
+  describe("with a blank class", () => {
+    const drivers = rivalInfo().payload.drivers;
+    const classes = (car3: string, car1: string, car0: string) =>
+      drivers.map((driver, i) => ({
+        ...driver,
+        carClass: [car3, car1, car0][i] ?? "",
+      }));
+
+    it.each([
+      ["some rivals have one", classes("GT4", "", "")],
+      ["nobody has one", classes("", " ", "")],
+    ])("does not guess the player's when %s", (_name, cars) => {
+      for (const carClass of ["", "  "]) {
+        const engine = new StrategyEngine();
+        engine.accept(rivalInfo({ carClass }, cars));
+        expect(lastRivals(engine, 4)).toEqual({
+          status: "insufficient_data",
+          reason: "player_class_unknown",
+        });
+      }
+    });
+
+    it("races only cars known to be in the player's class", () => {
+      const engine = new StrategyEngine();
+      // Car 0 is directly ahead on the road, but its class is blank.
+      engine.accept(rivalInfo({}, classes("GT4", "GT3", "")));
+      const rivals = lastRivals(engine);
+      if (rivals?.status !== "ok") {
+        throw new Error("expected a rivals block");
+      }
+      expect(rivals.player).toMatchObject({ carIdx: 2, classPosition: 2 });
+      expect(rivals.undercut).toMatchObject({ targetCarIdx: 1 });
+      expect(rivals.overcut).toMatchObject({ targetCarIdx: 1 });
+      expect(rivals.rivals.find((r) => r.carIdx === 0)).toMatchObject({
+        carClass: "-",
+      });
     });
   });
 

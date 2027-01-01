@@ -162,16 +162,17 @@ interface RivalInfo {
  * null, and the block says `player_class_unknown`. Nothing else in session
  * info says it: `drivers` holds the other cars, not the player's, and the
  * protocol does not tie a car model to one class, so a guess from other
- * drivers can confidently pick the wrong class (Parker and MCP, #74).
+ * drivers can confidently pick the wrong class (Parker and MCP, #74). A
+ * blank class is no class either, even when every car's is blank.
  */
 export function playerClassFrom(info: SessionInfoPayload): string | null {
   const { carClass } = info.player;
-  return carClass === undefined ? null : orBlank(carClass);
+  return carClass === undefined || carClass.trim() === "" ? null : carClass;
 }
 
 /**
- * iRacing can leave a class or number blank. Blank classes compare equal, so
- * a session where nobody has one is still one class.
+ * Shown where iRacing leaves a class or number blank. The player's class is
+ * never this, so a car without a class is never one they race for position.
  */
 const BLANK_LABEL = "-";
 const orBlank = (value: string) => (value.trim() === "" ? BLANK_LABEL : value);
@@ -245,8 +246,10 @@ function rivalInfoFrom(
       playerCarIdx: info.player.carIdx,
       cars,
       playerClass: playerClassFrom(info),
-      // "unknown" is read as a race, as before the type was used here.
-      isRace: info.session.type === "race" || info.session.type === "unknown",
+      // The cars are still ranked as in a race while the type is unknown, but
+      // no pit call is made.
+      isRace:
+        info.session.type === "unknown" ? null : info.session.type === "race",
     },
     sessionNum: info.session.num,
     entries,
@@ -283,7 +286,12 @@ function rivalsBlock(
   state: SessionStrategy,
   frame: RawSdkFrame,
 ): StrategyPayload["rivals"] {
-  if (state.rivalInfo === null) {
+  // After a session change the frames can come before their session info. The
+  // cars, classes and names of the last one say nothing about these slots.
+  if (
+    state.rivalInfo === null ||
+    state.rivalInfo.sessionNum !== frame.SessionNum
+  ) {
     return { status: "insufficient_data", reason: "no_session_info" };
   }
   const distance = sessionLapsLeft(state, frame);
@@ -708,6 +716,8 @@ function fuelBlock(state: SessionStrategy, frame: RawSdkFrame): FuelBlock {
     lapsUntilEmpty: result.lapsOfFuel,
     ...stopAdvice(result, frame),
     reserveLiters: result.reserveLiters,
+    reserveShortLiters: result.reserveShortLiters,
+    lastLapShortOfReserve: result.lastLapShortOfReserve,
     assumptions: [...assumptions],
     ...extra,
   };

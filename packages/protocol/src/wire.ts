@@ -45,18 +45,21 @@ export type ParseWireMessageResult =
 const MAX_PATHS = 8;
 const MAX_PATH_LENGTH = 60;
 
-/** The failing field names. An unknown field is named by its own key. */
+/** Stands for a field the schema does not know. Its name is the sender's own text. */
+const UNKNOWN_FIELD = "(unknown field)";
+
+/** The failing field names, as the schema has them. */
 function failedPaths(issues: readonly z.core.$ZodIssue[]): string[] {
   const paths = new Set<string>();
   for (const issue of issues) {
-    const keys = issue.code === "unrecognized_keys" ? issue.keys : [null];
-    for (const key of keys) {
-      if (paths.size >= MAX_PATHS) {
-        return [...paths];
-      }
-      const parts = key === null ? issue.path : [...issue.path, key];
-      paths.add(parts.map(String).join(".").slice(0, MAX_PATH_LENGTH));
+    if (paths.size >= MAX_PATHS) {
+      break;
     }
+    const parts =
+      issue.code === "unrecognized_keys"
+        ? [...issue.path, UNKNOWN_FIELD]
+        : issue.path;
+    paths.add(parts.map(String).join(".").slice(0, MAX_PATH_LENGTH));
   }
   // A message that is not an object fails at its root, which has no name.
   paths.delete("");

@@ -146,6 +146,41 @@ describe("SnapshotEngine", () => {
     expect(third.streamId).toBe(first.streamId);
   });
 
+  it("puts no name of the last session on a car of the next one", () => {
+    const engine = new SnapshotEngine();
+    const slot = canonical.sessionInfo.payload.drivers[0]?.carIdx ?? -1;
+    const infoFor = (num: number, displayName: string | null) =>
+      info((payload) => {
+        payload.session.num = num;
+        payload.drivers = payload.drivers.map((driver) =>
+          driver.carIdx !== slot
+            ? driver
+            : displayName === null
+              ? { ...driver, consent: false, displayName: null }
+              : { ...driver, consent: true, displayName },
+        );
+      });
+    const text = (message: DomainSnapshotMessage) =>
+      JSON.stringify(message.payload);
+
+    engine.accept(infoFor(2, "Consented Before"));
+    expect(text(published(engine, frame(0)))).toContain("Consented Before");
+    // The next session's frames come first, also after a reconnect.
+    expect(engine.accept(frame(1, { SessionNum: 3 }))).toBeNull();
+    engine.releaseLater(SESSION);
+    expect(engine.accept(frame(2, { SessionNum: 3 }))).toBeNull();
+    engine.accept(infoFor(3, null));
+    const next = text(published(engine, frame(3, { SessionNum: 3 })));
+    expect(next).not.toContain("Consented Before");
+    // Info that comes before its session's first frame is kept for it.
+    engine.accept(infoFor(4, "Consented Later"));
+    expect(engine.accept(frame(4, { SessionNum: 3 }))).toBeNull();
+    expect(text(published(engine, frame(5, { SessionNum: 4 })))).toContain(
+      "Consented Later",
+    );
+    engine.close();
+  });
+
   it("stops showing a name on a paused frame once consent is withdrawn", () => {
     const engine = new SnapshotEngine();
     const consent = (given: boolean) =>
@@ -191,7 +226,16 @@ describe("SnapshotEngine", () => {
     expect(afterStall(() => {})).toEqual([0.5, 5]);
     // The same car again, as the relay sends when a driver joins.
     expect(afterStall((engine) => engine.accept(info()))).toEqual([0.5, 5]);
-    expect(afterStall(() => {}, { SessionNum: 3 })).toEqual([0.4, null]);
+    // A blank layout name says nothing about the layout.
+    expect(
+      afterStall((engine) =>
+        engine.accept(
+          info((payload) => {
+            payload.track.configName = "";
+          }),
+        ),
+      ),
+    ).toEqual([0.5, 5]);
     // Session info usually comes between the two sessions' frames.
     expect(
       afterStall(
@@ -207,6 +251,9 @@ describe("SnapshotEngine", () => {
     const changes: ((payload: SessionInfoPayload) => void)[] = [
       (payload) => {
         payload.track.id += 1;
+      },
+      (payload) => {
+        payload.track.configName = "Another layout";
       },
       (payload) => {
         payload.player.carIdx = 1;

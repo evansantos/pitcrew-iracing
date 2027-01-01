@@ -127,6 +127,7 @@
       "hour": "Última atualização há {count, plural, one {# hora} other {# horas}}."
     },
     "notLive": "Esta página não está ao vivo agora. Ela mostra os últimos dados recebidos.",
+    "infoUnreadable": "Esta página não consegue ler os últimos detalhes da sessão. A pista, o carro e os nomes dos pilotos podem faltar ou estar desatualizados. Recarregue a página se isto continuar.",
     "ended": {
       "session_ended": "Esta sessão terminou.",
       "share_revoked": "O dono parou de compartilhar esta sessão.",
@@ -181,7 +182,9 @@
       "not_racing": "As chamadas de box só funcionam durante uma corrida.",
       "caution": "Sem chamada de box sob bandeira amarela.",
       "in_pits": "Você ou o carro à frente está no pit lane.",
-      "too_few_laps_left": "Faltam poucas voltas para funcionar."
+      "too_few_laps_left": "Faltam poucas voltas para funcionar.",
+      "session_type_unknown": "Sem chamada de box: não se sabe se esta é uma corrida.",
+      "distance_unknown": "Sem chamada de box: não se sabe quanto falta da corrida."
     },
     "lastUpdate": {
       "second": "Última atualização há {count, plural, one {# segundo} other {# segundos}}.",
@@ -260,8 +263,9 @@
       "hour": "Última atualização há {count, plural, one {# hora} other {# horas}}."
     },
     "outOfDate": "Os números de combustível podem estar desatualizados.",
-    "dryBeforeNextPit": "O tanque seca antes de o carro chegar aos boxes.",
+    "dryBeforeNextPit": "O tanque pode não durar até o carro chegar aos boxes. Economize combustível.",
     "shortOfReserve": "O combustível chega à bandeirada, mas faltam {amount} para a reserva.",
+    "lastLapShort": "Última volta: o combustível deve chegar à bandeirada, mas faltam {amount} da reserva. Economize combustível.",
     "reserveTarget": "O plano busca terminar com {amount} no tanque.",
     "lapsCanGrow": "A contagem de voltas supõe tempos de volta constantes e nenhuma nova parada dos carros à frente. Se isso mudar, pode ser preciso combustível para mais uma volta.",
     "known": {

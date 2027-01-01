@@ -11,6 +11,7 @@ import {
   selectFuelOnly,
   selectFull,
   selectHasData,
+  selectSessionInfoUnreadable,
   selectStatus,
 } from "@/lib/live/selectors";
 import { DamageIndicator } from "./damage-indicator";
@@ -40,6 +41,7 @@ export function LiveDashboard({
     <div className="flex flex-col gap-4">
       <LiveStatusBanner />
       <NotLiveNotice />
+      <UnreadableInfoNotice />
       <FuelOnlyNote />
       <DamageIndicator />
       <RaceCallouts units={units} />
@@ -91,6 +93,19 @@ export function NotLiveNotice() {
       <span aria-live="polite">{notLive ? t("notLive") : null}</span>
     </p>
   );
+}
+
+/** Says that the track, car and names may be wrong while the rest is live. */
+export function UnreadableInfoNotice() {
+  const t = useTranslations("live");
+  return useLive(selectSessionInfoUnreadable) ? (
+    <p
+      role="status"
+      className="rounded-lg border border-yellow-500 px-4 py-2 text-sm"
+    >
+      {t("infoUnreadable")}
+    </p>
+  ) : null;
 }
 
 /** Says why there is nothing to show yet, or why the view stopped. */

@@ -23,9 +23,9 @@ describe("parseWireMessage failing paths", () => {
       payload: { ...payload, FuelLevel: "half", NewSdkVar: 1 },
     });
     expect(paths?.toSorted()).toEqual([
+      "payload.(unknown field)",
       "payload.FuelLevel",
       "payload.Lap",
-      "payload.NewSdkVar",
       "sentAt",
     ]);
   });
@@ -34,13 +34,24 @@ describe("parseWireMessage failing paths", () => {
     expect(pathsOf({ version: 1, type: "nope" })).toEqual(["type"]);
   });
 
-  it("stays short whatever the sender puts in", () => {
-    const extra = Object.fromEntries(
-      Array.from({ length: 500 }, (_, i) => [`${i}-${"x".repeat(1000)}`, 1]),
-    );
+  it("never repeats the name of a field it does not know", () => {
     const paths = pathsOf({
       ...relayRawFrame,
-      payload: { ...relayRawFrame.payload, ...extra },
+      "Ada Lovelace": 1,
+      payload: { ...relayRawFrame.payload, "ada@example.com": 1, b: 2 },
+    });
+    expect(paths?.toSorted()).toEqual([
+      "(unknown field)",
+      "payload.(unknown field)",
+    ]);
+  });
+
+  it("stays short whatever the sender puts in", () => {
+    const names = Object.keys(relayRawFrame.payload);
+    expect(names.length).toBeGreaterThan(8);
+    const paths = pathsOf({
+      ...relayRawFrame,
+      payload: Object.fromEntries(names.map((name) => [name, {}])),
     });
     expect(paths).toHaveLength(8);
     expect(paths?.every((path) => path.length <= 60)).toBe(true);

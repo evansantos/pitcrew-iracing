@@ -11,7 +11,11 @@ import { selectFuelOnly, selectSessionInfo } from "@/lib/live/selectors";
 import { displaySpeed } from "@/lib/units";
 import { cn } from "@/lib/utils";
 import { FuelCard } from "./fuel-card";
-import { LiveStatusBanner, NotLiveNotice } from "./live-dashboard";
+import {
+  LiveStatusBanner,
+  NotLiveNotice,
+  UnreadableInfoNotice,
+} from "./live-dashboard";
 import { RaceCallouts } from "./race-callouts";
 
 /**
@@ -56,6 +60,7 @@ export function GlanceView({
       ) : null}
       <LiveStatusBanner />
       <NotLiveNotice />
+      <UnreadableInfoNotice />
       {children}
       <header>
         <p className="text-sm text-muted-foreground">{t("you")}</p>

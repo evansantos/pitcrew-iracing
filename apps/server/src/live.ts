@@ -11,6 +11,7 @@ import {
   type TrackOutlineMessage,
 } from "@pitcrew/protocol";
 import type { FastifyBaseLogger } from "fastify";
+import { iracingSessionKey } from "./recording.js";
 
 /** Messages the server fans out to web viewers of a live session. */
 export type LiveMessage =
@@ -141,13 +142,30 @@ interface Viewer {
   delivered: Map<LatestType, LiveMessage>;
 }
 
+/** The event a frame's message is about, as far as the stream shows it. */
+interface EventTag {
+  /** `SessionNum` of the frame. Null when it was not given. */
+  sessionNum: number | null;
+  /** `SessionState.event` when it was published. */
+  event: number;
+}
+
 interface SessionState {
   latest: Map<LatestType, LiveMessage>;
+  /** Of the latest snapshot and strategy. */
+  tags: Map<LatestType, EventTag>;
+  /** Goes up with each session.info about another event than the last. */
+  event: number;
   /** Highest source seq seen per source stream, to drop repeats. */
   sourceSeq: Map<string, number>;
   lastSentAt: Map<LatestType, number>;
   timers: Map<LatestType, ReturnType<typeof setTimeout>>;
   viewers: Set<Viewer>;
+  /**
+   * Whether the relay may have gone on to an event that the spectators here
+   * were not invited to. They get nothing until that is known.
+   */
+  spectatorsHeld: boolean;
   touchedAt: number;
 }
 
@@ -234,6 +252,12 @@ export class LiveHub {
    * `recordingId`, for the event `key`. Viewers who opened that recording
    * then watch that relay, including any who were there before it. Returns
    * what the relay recorded before, or null when that is not known.
+   *
+   * The owner's page follows its relay. A spectator was invited to an event,
+   * so they go on into the next one only once their link has been moved there
+   * in the database, and until then they leave the relay's room
+   * (`followShareLinks`). When the same event starts over, no link moves, and
+   * what they were invited to has ended.
    */
   follow(
     relaySessionId: string,
@@ -245,21 +269,46 @@ export class LiveHub {
     this.recordings.delete(relaySessionId);
     this.recordings.set(relaySessionId, { recordingId, key });
     const state = this.stateFor(relaySessionId, this.now());
+    const startsOver = previous !== null && previous.key === key;
     // The owner's page stays with the relay it shows, so it is still with the
-    // race when another relay takes that over. Spectators move only with
-    // their link, in `followShareLinks`.
+    // race when another relay takes that over.
     const left = [relaySessionId, previous?.recordingId];
-    for (const viewer of state.viewers) {
+    for (const viewer of [...state.viewers]) {
       if (
-        viewer.shareLinkId === null &&
-        left.includes(viewer.followedSessionId) &&
-        !this.recordedByOther(viewer.followedSessionId, relaySessionId)
+        viewer.followedSessionId === recordingId ||
+        !left.includes(viewer.followedSessionId) ||
+        this.recordedByOther(viewer.followedSessionId, relaySessionId)
       ) {
+        continue;
+      }
+      if (viewer.shareLinkId === null) {
         viewer.followedSessionId = recordingId;
+      } else if (startsOver) {
+        this.drop(viewer);
+        viewer.socket.close(LIVE_CLOSE.sessionEnded, "session_ended");
       }
     }
     this.reroute();
     return previous;
+  }
+
+  /**
+   * Holds back everything from a relay's spectators, or lets it through again
+   * and brings them up to date. The owner's page is not held.
+   */
+  holdSpectators(relaySessionId: string, hold: boolean): void {
+    const state = this.stateFor(relaySessionId, this.now());
+    if (state.spectatorsHeld === hold) {
+      return;
+    }
+    state.spectatorsHeld = hold;
+    if (!hold) {
+      for (const viewer of state.viewers) {
+        if (viewer.shareLinkId !== null) {
+          this.replayLatest(state, viewer);
+        }
+      }
+    }
   }
 
   /** Moves the spectators of share links that now point at another session. */
@@ -306,11 +355,15 @@ export class LiveHub {
 
   /**
    * The relay session a viewer of `sessionId` watches: a connected relay that
-   * records into it, its own one first. Then the session's own relay, for a
-   * page opened in practice whose relay moved on to the race. Then the last
-   * relay that recorded it, for its latest values.
+   * records into it, its own one first. Then the session's own relay, for the
+   * owner's page opened in practice whose relay moved on to the race. Then the
+   * last relay that recorded it, for its latest values.
+   *
+   * A relay session starts out with the id of its first recording. That is no
+   * invitation to what the relay records later, so a spectator gets the
+   * relay's stream only while it records what they follow.
    */
-  private roomFor(sessionId: string): string {
+  private roomFor(sessionId: string, isSpectator: boolean): string {
     let last: string | null = null;
     let connected: string | null = null;
     for (const [relay, fed] of this.recordings) {
@@ -325,6 +378,10 @@ export class LiveHub {
     if (connected !== null) {
       return connected;
     }
+    const movedOn = this.recordingFor(sessionId) !== sessionId;
+    if (isSpectator && movedOn) {
+      return last ?? `${sessionId}#left`;
+    }
     return this.isRelayConnected(sessionId) ? sessionId : (last ?? sessionId);
   }
 
@@ -333,7 +390,10 @@ export class LiveHub {
     const changed = new Set<string>();
     for (const [room, state] of [...this.sessions]) {
       for (const viewer of [...state.viewers]) {
-        const next = this.roomFor(viewer.followedSessionId);
+        const next = this.roomFor(
+          viewer.followedSessionId,
+          viewer.shareLinkId !== null,
+        );
         if (next === room) {
           continue;
         }
@@ -365,7 +425,7 @@ export class LiveHub {
 
   /** How many viewers, owner tabs and spectators, are watching a session right now. */
   viewerCount(sessionId: string): number {
-    return this.sessions.get(this.roomFor(sessionId))?.viewers.size ?? 0;
+    return this.sessions.get(this.roomFor(sessionId, false))?.viewers.size ?? 0;
   }
 
   /** How many spectators are watching through one share link right now. */
@@ -376,9 +436,10 @@ export class LiveHub {
   /**
    * Publishes a message to its session's viewers. Returns false when the
    * message was already published, or is older than one already published
-   * on the same source stream.
+   * on the same source stream. `sessionNum` is the `SessionNum` of the frame
+   * it was made from.
    */
-  publish(message: LiveMessage): boolean {
+  publish(message: LiveMessage, sessionNum: number | null = null): boolean {
     const now = this.now();
     this.maybePrune(now);
     const state = this.stateFor(message.sessionId, now);
@@ -398,6 +459,17 @@ export class LiveHub {
       return true;
     }
 
+    if (message.type === "session.info") {
+      const before = state.latest.get("session.info");
+      if (
+        before?.type === "session.info" &&
+        iracingSessionKey(before.payload) !== iracingSessionKey(message.payload)
+      ) {
+        state.event += 1;
+      }
+    } else {
+      state.tags.set(message.type, { sessionNum, event: state.event });
+    }
     state.latest.set(message.type, message);
     if (message.type === "session.info") {
       redactWithdrawnNames(state, message);
@@ -431,7 +503,7 @@ export class LiveHub {
       socket.close(LIVE_CLOSE.shareExpired, "share_expired");
       return false;
     }
-    const room = this.roomFor(grant.sessionId);
+    const room = this.roomFor(grant.sessionId, share !== null);
     const state = this.stateFor(room, now);
     if (!this.hasRoom(state, grant, share)) {
       this.counts.refusedViewers += 1;
@@ -652,10 +724,13 @@ export class LiveHub {
     if (state === undefined) {
       state = {
         latest: new Map(),
+        tags: new Map(),
+        event: 0,
         sourceSeq: new Map(),
         lastSentAt: new Map(),
         timers: new Map(),
         viewers: new Set(),
+        spectatorsHeld: false,
         touchedAt: now,
       };
       this.sessions.set(sessionId, state);
@@ -696,13 +771,38 @@ export class LiveHub {
     }
   }
 
+  /**
+   * Whether the latest snapshot or strategy is about another event than the
+   * latest session.info. The frames of the next event can come first, and its
+   * info can come while the last values are still those of the old one. Their
+   * owner sees them. A spectator waits for values that fit.
+   */
+  private isOfAnotherEvent(viewer: Viewer, type: LatestType): boolean {
+    const state = this.sessions.get(viewer.sessionId);
+    const tag = state?.tags.get(type);
+    const info = state?.latest.get("session.info");
+    if (state === undefined || tag === undefined) {
+      return false;
+    }
+    return (
+      tag.event !== state.event ||
+      (tag.sessionNum !== null &&
+        info?.type === "session.info" &&
+        info.payload.session.num !== tag.sessionNum)
+    );
+  }
+
   private deliver(
     viewer: Viewer,
     message: LiveMessage,
     latestType: LatestType | null,
   ): void {
     const socket = viewer.socket;
-    if (socket.readyState !== OPEN) {
+    if (
+      socket.readyState !== OPEN ||
+      (viewer.shareLinkId !== null &&
+        this.sessions.get(viewer.sessionId)?.spectatorsHeld === true)
+    ) {
       return;
     }
     if (socket.bufferedAmount > this.limits.hardBufferedBytes) {
@@ -712,7 +812,11 @@ export class LiveHub {
       return;
     }
     if (latestType !== null) {
-      if (viewer.delivered.get(latestType) === message) {
+      if (
+        viewer.delivered.get(latestType) === message ||
+        (viewer.shareLinkId !== null &&
+          this.isOfAnotherEvent(viewer, latestType))
+      ) {
         return;
       }
       if (

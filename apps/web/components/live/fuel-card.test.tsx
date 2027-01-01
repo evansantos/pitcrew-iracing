@@ -382,10 +382,48 @@ describe("FuelCard amounts", () => {
     expect(card().queryByText(/short of the reserve/)).toBeNull();
   });
 
-  it("warns only when the tank runs dry before the pits", () => {
+  it("says to save fuel on a last lap without the reserve, and asks for no stop", () => {
+    const last = estimated({
+      litersToAdd: 0,
+      canFinish: true,
+      reachesFlag: true,
+      reserveLiters: 0,
+      reserveShortLiters: 0.92,
+      lastLapShortOfReserve: true,
+    });
+    feed(setup(), last);
+    expect(shownFor("Can finish")).toBe("Yes, short of the reserve");
+    expect(shownFor("Total fuel to add")).toBe("0 L");
+    expect(
+      card().getByText(
+        "Last lap: the fuel should reach the flag, but 1 L of the reserve is missing. Save fuel.",
+      ),
+    ).toBeTruthy();
+    cleanup();
+
+    feed(setup("imperial", "pt-BR"), last);
+    // 0.92 L is 0.243 gal.
+    expect(
+      screen.getByText(
+        "Última volta: o combustível deve chegar à bandeirada, mas faltam 0,25 gal da reserva. Economize combustível.",
+      ),
+    ).toBeTruthy();
+    cleanup();
+
+    feed(setup(), estimated({ canFinish: true, lastLapShortOfReserve: false }));
+    expect(card().queryByText(/Last lap/)).toBeNull();
+  });
+
+  it("warns only when the tank may not last to the pits", () => {
     feed(setup(), estimated({ dryBeforeNextPit: true }));
     expect(card().getByRole("alert").textContent).toBe(
-      "The tank runs dry before the car can reach the pits.",
+      "The tank may not last until the car can reach the pits. Save fuel.",
+    );
+    cleanup();
+
+    feed(setup("metric", "pt-BR"), estimated({ dryBeforeNextPit: true }));
+    expect(screen.getByRole("alert").textContent).toBe(
+      "O tanque pode não durar até o carro chegar aos boxes. Economize combustível.",
     );
     cleanup();
 
@@ -712,7 +750,7 @@ describe("FuelCard when fuel messages stop", () => {
         act(() => store.dispatch({ type: "ended", reason: "session_ended" }));
       }
       expect(card().queryByRole("alert")).toBeNull();
-      expect(warning.textContent).toMatch(/runs dry/);
+      expect(warning.textContent).toMatch(/may not last/);
       expect(warning.className).toContain("text-muted-foreground");
       expect(warning.className).not.toContain("destructive");
     },

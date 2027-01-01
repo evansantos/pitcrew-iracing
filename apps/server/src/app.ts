@@ -221,7 +221,13 @@ export async function buildServer(
   // A relay may reuse its streamId from seq 0 after a restart.
   gateway.onAttached((connection) => {
     hub.relayAttached(connection.sessionId);
+    recorder.attach(connection.ownerUserId, connection.sessionId);
   });
+  // Runs inside `recorder.accept`, which is the first to see each message, so
+  // a spectator is held before the message that raised the doubt goes out.
+  recorder.onUncertain = (relaySessionId, uncertain) => {
+    hub.holdSpectators(relaySessionId, uncertain);
+  };
   hub.isRelayConnected = (sessionId) => gateway.hasSession(sessionId);
   const liveTickets = options.liveTickets ?? new LiveTicketStore();
   const shareMoves = new ShareLinkMoves(
@@ -239,10 +245,10 @@ export async function buildServer(
     // behind when another relay still records what it was made for, and when
     // the same event starts over: that recording may have been an earlier
     // evening's, reused, and its spectators were not invited to this one.
-    const left = [relaySessionId];
-    if (previous !== null && previous.key !== key) {
-      left.push(previous.recordingId);
+    if (previous?.key === key) {
+      return;
     }
+    const left = [relaySessionId, ...(previous ? [previous.recordingId] : [])];
     const from = left.filter((id) => !hub.recordedByOther(id, relaySessionId));
     shareMoves.move(ownerUserId, from, recordingId);
   };
@@ -278,13 +284,15 @@ export async function buildServer(
       hub.publish(message);
     }
     outlines.accept(ownerUserId, message);
+    const sessionNum =
+      message.type === "relay.raw_frame" ? message.payload.SessionNum : null;
     const snapshot = snapshots.accept(message);
     if (snapshot !== null) {
-      hub.publish(snapshot);
+      hub.publish(snapshot, sessionNum);
     }
     const recommendation = strategy.accept(message);
     if (recommendation !== null) {
-      hub.publish(recommendation);
+      hub.publish(recommendation, sessionNum);
     }
   });
   gateway.onClosed((connection) => {

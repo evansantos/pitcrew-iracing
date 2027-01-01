@@ -309,7 +309,7 @@ describe("a player who inherits P1 just after their own crossing", () => {
     // The player crosses at 300 s, car 1 at 301 s, which brings the flag.
     // P1 passes to the player at 303 s, 3 s after their crossing. The lap
     // that ends at 400 s is still to be driven.
-    const { state, at } = drive(5, 310, (t) => ({
+    const { state, at } = drive(5, 401, (t) => ({
       t,
       player: t / 100,
       others: [t / 100 - 0.01],
@@ -320,7 +320,10 @@ describe("a player who inherits P1 just after their own crossing", () => {
     expect(laps(at(302))).toBe(1);
     expect(laps(at(303))).toBe(1);
     expect(laps(at(310))).toBe(1);
-    expect(state.checkered).toEqual({ finished: false, leaderTaken: true });
+    expect(laps(at(399))).toBe(1);
+    // That crossing ends it.
+    expect(laps(at(401))).toBe(0);
+    expect(state.checkered).toEqual({ finished: true, leaderTaken: true });
   });
 });
 
@@ -365,8 +368,11 @@ describe("fuel per lap to plan on", () => {
     { liters: 1 },
   ];
 
-  it("uses the last three green laps when they burn more than the stint", () => {
-    // Median of 2 2 2 2 2 2.5 2.5 2.5 is 2; of the last three, 2.5.
+  it("uses the last five green laps when they burn more than the stint", () => {
+    // Median of 2 2 2 2 2 2.5 2.5 2.5 is 2; of the last five, 2.5. One hard
+    // lap fewer and it is still 2.
+    const two = lapsOf(green(2, 2, 2, 2, 2, 2.5, 2.5));
+    expect(plannedFuelPerLap(two)?.liters).toBeCloseTo(2, 9);
     const state = lapsOf(green(2, 2, 2, 2, 2, 2.5, 2.5, 2.5));
     expect(stintFuelPerLap(state)?.liters).toBeCloseTo(2, 9);
     expect(plannedFuelPerLap(state)?.liters).toBeCloseTo(2.5, 9);
@@ -374,10 +380,10 @@ describe("fuel per lap to plan on", () => {
     expect(plannedFuelPerLap(state)?.laps).toBe(8);
   });
 
-  it("never goes below the stint median, and one odd lap does not move it", () => {
+  it("never goes below the stint median, and two odd laps do not move it", () => {
     const saving = lapsOf(green(2.5, 2.5, 2.5, 2.5, 2, 2, 2));
     expect(plannedFuelPerLap(saving)).toEqual(stintFuelPerLap(saving));
-    const odd = lapsOf(green(2.5, 2.5, 2.5, 2.5, 4));
+    const odd = lapsOf(green(2.5, 2.5, 2.5, 2.5, 4, 4));
     expect(plannedFuelPerLap(odd)?.liters).toBeCloseTo(2.5, 9);
   });
 

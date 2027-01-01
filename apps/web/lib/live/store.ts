@@ -52,6 +52,11 @@ export interface LiveState {
    */
   trackOutline: TrackOutlinePayload | null;
   /**
+   * The latest session info could not be read, so `sessionInfo` is missing or
+   * old. It is sent only when it changes, so nothing else would tell.
+   */
+  sessionInfoUnreadable: boolean;
+  /**
    * The session that info, snapshot, strategy and events came from. It
    * outlives a dropped connection, as they do.
    */
@@ -99,6 +104,8 @@ export type LiveAction =
    */
   | { type: "server_time"; serverTime: number; askedAt: number }
   | { type: "message"; message: WireMessage }
+  /** A session.info came that this page can't read. */
+  | { type: "session_info_unreadable" }
   | { type: "ended"; reason: LiveEndReason }
   | { type: "reset" };
 
@@ -108,6 +115,7 @@ export const MAX_LIVE_EVENTS = 50;
 const NOTHING_SHOWN = {
   sessionInfo: null,
   trackOutline: null,
+  sessionInfoUnreadable: false,
   snapshot: null,
   snapshotSentAt: null,
   snapshotStamp: null,
@@ -189,6 +197,10 @@ export function reduceLive(
           atMost: action.serverTime - action.askedAt,
         },
       };
+    case "session_info_unreadable":
+      return state.status === "ended" || state.sessionInfoUnreadable
+        ? state
+        : { ...state, sessionInfoUnreadable: true };
     case "ended":
       return { ...state, status: "ended", endReason: action.reason };
     case "reset":
@@ -214,14 +226,25 @@ function applyMessage(
     state.shownSessionId !== null && state.shownSessionId !== message.sessionId;
   const base: LiveState = {
     ...state,
-    ...(moved ? NOTHING_SHOWN : null),
+    ...(moved
+      ? {
+          ...NOTHING_SHOWN,
+          // It came before this message, so it is about the new session. Only
+          // a session.info that can be read settles it.
+          sessionInfoUnreadable: state.sessionInfoUnreadable,
+        }
+      : null),
     sessionId: message.sessionId,
     shownSessionId: message.sessionId,
     lastSeq: message.seq,
   };
   switch (message.type) {
     case "session.info":
-      return { ...base, sessionInfo: message.payload };
+      return {
+        ...base,
+        sessionInfo: message.payload,
+        sessionInfoUnreadable: false,
+      };
     case "track.outline":
       return { ...base, trackOutline: message.payload };
     case "domain.snapshot": {

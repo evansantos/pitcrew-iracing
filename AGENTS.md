@@ -76,20 +76,21 @@ There is no sim reader in this tree. A paired relay (outside the repo) opens
    `apps/server/src/live.ts`. `SnapshotEngine`
    (`apps/server/src/snapshot.ts`) turns each new raw frame plus the latest
    `session.info` into `domain.snapshot`, using `domainSnapshot` in
-   `packages/core/src/snapshot.ts`. Nothing is sent before `session.info`,
-   and a car that `session.info` does not name is left out, because the
-   wire cannot identify the pace car. The mapping is not yet checked
-   against a real recording (EVA-9, EVA-16). The relay streams under one
-   session id while each event records into its own row. Viewers of either
-   row watch the relay that feeds it (`LiveHub.follow`), and share links
-   move with the recording. Its optional `session` block carries the sim's
-   own time and laps left; web shows those and derives no clock. The
-   browser checks live messages with `parseWireMessage`
+   `packages/core/src/snapshot.ts`. Nothing is sent before the
+   `session.info` whose `session.num` is the frame's `SessionNum`, so no
+   name carries over to the next session. A car that it does not name is
+   left out, because the wire cannot identify the pace car. The mapping is
+   not yet checked against a real recording (EVA-9, EVA-16). The relay
+   streams under one session id while each event records into its own row.
+   Viewers of either row watch the relay that feeds it (`LiveHub.follow`),
+   and share links move with the recording. Its optional `session` block
+   carries the sim's own time and laps left; web shows those and derives no
+   clock. The browser checks live messages with `parseWireMessage`
    (`apps/web/lib/live/connection.ts`), and dates them on the viewer's
-   clock. Use `useNotLive` or `useLiveNow`
-   (`apps/web/lib/live/plan-age.ts`) for anything that shows the car, so it
-   does not look live once it is old. Message objects are strict, so deploy
-   web before the server when a wire schema gains a field.
+   clock. Use `useNotLive` or `useLiveNow` (`apps/web/lib/live/plan-age.ts`)
+   for anything that shows the car, so it does not look live once it is old.
+   Message objects are strict, so deploy web before the server when a wire
+   schema gains a field.
    `OutlineEngine` (`apps/server/src/track-outline.ts`) sends
    `track.outline`, the track's shape, using `stepOutline` in
    `packages/core/src/track-outline.ts`. It adds up heading and velocity over
@@ -156,9 +157,12 @@ Never plan fewer laps than the driver still needs.
 - `planFuel` in `packages/core/src/fuel-strategy.ts` plans from that lap
   count. Missing inputs return `insufficient_data`, never a guessed plan.
   It plans on the higher of the stint median and the median of the last
-  three green laps. `canFinish` means the flag is reached with the reserve,
-  give or take a fifth of it (`RESERVE_TOLERANCE`). On the last lap no
-  reserve is asked for when the fuel on board reaches the flag.
+  five green laps (`RECENT_FUEL_LAPS`). `canFinish` means that the plan has no stop: the
+  reserve is met, give or take a fifth of it (`RESERVE_TOLERANCE`), and
+  `reserveShortLiters` says how much is missing. On the last lap no
+  reserve is asked for when the fuel on board reaches the flag at that same
+  fuel use. `lastLapShortOfReserve` then says that more than a fifth of it is
+  missing, and the card says to save fuel. Evandro agreed these rules.
 - Cover the extra-lap paths with tests that fail if those paths are
   removed.
 - `apps/server/src/fuel-trace.test.ts` keeps 14 synthetic races where the
@@ -235,6 +239,8 @@ Open questions for a real GT3 capture (EVA-63), including follow-ups from
 EVA-78 / EVA-84:
 
 - Whether iRacing can show the checkered bit before the leader crosses.
+- Whether the paired relay sends `SessionNum` as `session.num`. Without that
+  nothing is recorded, so check it before the beta.
 - Whether `SessionLapsRemainEx` counts the lap in progress, and whether it
   follows the leader or the player.
 - Caution bits, track-surface values, and a negative `SessionTimeRemain`
@@ -341,8 +347,26 @@ answers 409: the relay needs that row to reconnect.
 A share code moves with one relay session to the next event, and spectators
 who are already watching move with it (`ShareLinkMoves`, one move at a time
 per owner). It stays where it is when another connected relay still records
-there, and when the same event starts over (a Lap-restart split of a reused
-recording).
+there, and when the same event starts over (a Lap-restart split). Spectators
+who are watching then get "session ended": the relay's session id can be the
+old recording's id, and that is no invitation to the new one. From the
+moment a relay may have gone on to another event until the recorder has
+mapped it (`onUncertain`), spectators get nothing at all, however long the
+database takes. Then they leave the relay's room, and enter it again only
+once the database has moved their link. The hub also marks each cached snapshot
+and strategy with its event, and sends a spectator only those of the latest
+`session.info`.
+
+A frame belongs to the `session.info` whose `session.num` is its `SessionNum`.
+Frames of another number wait, bounded, for theirs. They go into no recording
+until it comes, and are dropped when a different one comes instead.
+
+What waits is bounded when a message comes in (`admit` in `recording.ts`),
+per socket and over all relays, so slow storage cannot fill the memory. A
+full queue drops frames, and a `session.info` replaces the one before it only
+when both have the same key and no frame lies between them. Past
+`OVERFLOW_INFO_MAX` other events, recording stops, the known recording ends,
+and later frames wait for the next `session.info`.
 
 ## Hot spots
 
