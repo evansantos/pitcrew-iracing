@@ -118,6 +118,28 @@ test("the fuel card gives the right plan after three clean laps", {
   await relay.disconnect();
 });
 
+test("the view shows speed, gear, lap, position and the other car", {
+  tag: "@watch-speed-position",
+}, async ({ page, owner, capture }) => {
+  const relay = await openShared(page, owner);
+  await relay.driveTo(2.3);
+  const view = page.getByRole("region", { name: "Glance" });
+  const stat = (label: string) =>
+    view
+      .locator("dl div")
+      .filter({ has: page.getByText(label, { exact: true }) })
+      .locator("dd");
+  // The fixture drives at 62.4 m/s, which is 224.64 km/h.
+  await expect(stat("Speed")).toContainText("225 km/h");
+  await expect(stat("Gear")).toHaveText("4");
+  await expect(stat("Lap")).toHaveText("2");
+  await expect(stat("Position")).toHaveText("P4");
+  await expect(view.getByRole("listitem").first()).toContainText("#12");
+  await expect(view).not.toContainText("No other drivers");
+  await capture("driving");
+  await relay.disconnect();
+});
+
 test("the plan survives the relay dropping out mid-lap", {
   tag: "@watch-relay-drop",
 }, async ({ page, owner, capture }) => {

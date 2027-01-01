@@ -135,7 +135,7 @@ A signed-in owner asks `POST /api/sessions/<id>/live-ticket` for a ticket, then 
 - The server sends `session.info`, `domain.snapshot`, `strategy.recommendation` and `event.*` messages, each with the session's `sessionId`, on the viewer's own `live` stream with `seq` from 0.
 - Snapshots and strategy are latest-wins, at most 15 a second (ADR range 10–20 Hz). A viewer that connects or reconnects gets the latest session info, snapshot and strategy first. Events are sent once, in order, and never replayed. A message already sent is never sent again.
 - A backed-up viewer skips snapshots until it drains, and one far behind is closed (1013). Each session takes up to 8 viewers (1013 after that). Deleting the session closes its viewers (4004).
-- Today the relay's `session.info` reaches viewers. Snapshots arrive once raw frames are normalized (EVA-16), and strategy once the engine exists (EVA-18).
+- The relay's `session.info` reaches viewers as sent. Each new raw frame becomes a `domain.snapshot` and a `strategy.recommendation`. Snapshots start once `session.info` has arrived. Their mapping is not yet checked against a real iRacing recording (EVA-9, EVA-16).
 
 ### Sharing a live session
 
