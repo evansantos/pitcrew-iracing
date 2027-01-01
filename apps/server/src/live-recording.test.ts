@@ -12,6 +12,7 @@ import {
   createUser,
   redeemPairingCode,
 } from "./db/records.js";
+import { shareLinks } from "./db/schema.js";
 import { startTestDatabase } from "./db/test-database.js";
 import { INGEST_CLOSE, IngestGateway } from "./ingest.js";
 import { LIVE_CLOSE } from "./live.js";
@@ -54,9 +55,10 @@ function upgrade(headers: Record<string, string> = {}) {
 }
 
 /** The app with real relay and viewer sockets, from practice into the race. */
-/** A database whose new and changed rows wait while it is held. */
+/** A database whose new and changed rows, or those of one table, wait while it is held. */
 function holdWrites(db: AppDatabase) {
   let closed: Promise<void> | null = null;
+  let only: unknown = null;
   let open = () => {};
   let waiting = 0;
   const later = (query: () => PromiseLike<unknown>, gate: Promise<void>) => {
@@ -96,14 +98,18 @@ function holdWrites(db: AppDatabase) {
       }
       const method = value.bind(target) as (...args: unknown[]) => object;
       return property === "insert" || property === "update"
-        ? (...args: unknown[]) => delayed(method(...args))
+        ? (...args: unknown[]) =>
+            only === null || only === args[0]
+              ? delayed(method(...args))
+              : method(...args)
         : method;
     },
   });
   return {
     db: proxy as AppDatabase,
     waiting: () => waiting,
-    hold() {
+    hold(table: unknown = null) {
+      only = table;
       closed = new Promise((resolve) => {
         open = resolve;
       });
@@ -833,6 +839,88 @@ describe("live view, share links and deletion follow the recording", () => {
       expect(frames()).toBe(seen);
     },
   );
+
+  it("shows and records nothing of the next event under the last one, when its frames come first", async () => {
+    const test = await rig();
+    const session = await test.relaySession();
+    const relay = await test.relay(session);
+    relay.info(0, "practice");
+    relay.frame(0, 1, 10);
+    await test.openSession("practice");
+    const { code } = (
+      await test.api("POST", `/api/sessions/${session}/share-links`)
+    ).json();
+    const spectator = await test.watch("/share/live-ticket", { code });
+    const owner = await test.watch(`/api/sessions/${session}/live-ticket`);
+    await waitFor(async () =>
+      plans(spectator.received).length > 0 ? true : null,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    const seen = spectator.received.length;
+    const shown = owner.received.length;
+
+    // The race, on the same lap number, before its session info.
+    for (let i = 0; i < 6; i += 1) {
+      relay.frame(2, 1, 5 + i);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    }
+    await waitFor(async () => (owner.received.length > shown ? true : null));
+    const late = await test.watch("/share/live-ticket", { code });
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(spectator.received).toHaveLength(seen);
+    expect(late.received).toEqual([]);
+
+    relay.info(2, "race");
+    const race = await test.openSession("race");
+    for (const viewer of [spectator, late]) {
+      await waitFor(async () =>
+        viewer.received.some(({ payload }) => payload.session?.type === "race")
+          ? true
+          : null,
+      );
+      expect(viewer.closed).toEqual([]);
+    }
+    relay.socket.close();
+    await test.app.close();
+    // All six frames are in the race's recording and none in the practice's.
+    expect(await framesIn(test.store, session)).toBe(1);
+    expect(await framesIn(test.store, race)).toBe(6);
+  });
+
+  it("moves a spectator only once the database has moved their link", async () => {
+    const gate = holdWrites(database);
+    const test = await rig(new MemoryObjectStore(), gate.db);
+    const session = await test.relaySession();
+    const relay = await test.relay(session);
+    relay.info(0, "practice");
+    relay.frame(0, 1, 10);
+    await test.openSession("practice");
+    const { code } = (
+      await test.api("POST", `/api/sessions/${session}/share-links`)
+    ).json();
+    const spectator = await test.watch("/share/live-ticket", { code });
+    await waitFor(async () =>
+      plans(spectator.received).length > 0 ? true : null,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    const seen = spectator.received.length;
+
+    // Only the link waits. The race's recording opens as usual.
+    gate.hold(shareLinks);
+    relay.info(2, "race");
+    await test.openSession("race");
+    for (let i = 0; i < 6; i += 1) {
+      relay.frame(2, 1, 5 + i);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    }
+    expect(gate.waiting()).toBe(1);
+    expect(spectator.received).toHaveLength(seen);
+    gate.release();
+    await waitFor(async () =>
+      spectator.received.length > seen + 1 ? true : null,
+    );
+    expect(spectator.closed).toEqual([]);
+  });
 
   it("holds a spectator between practice and race until their link is there", async () => {
     const gate = holdWrites(database);

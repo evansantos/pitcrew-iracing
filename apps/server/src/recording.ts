@@ -1013,6 +1013,7 @@ export class SessionRecorder {
     const socket = socketKeyOf(ownerUserId, sessionId);
     this.epochs.set(socket, {
       key: null,
+      sessionNum: null,
       highestLap: null,
       uncertainSince: this.accepted + 1,
       lowestLap: null,
@@ -1041,13 +1042,16 @@ export class SessionRecorder {
       const key = iracingSessionKey(message.message.payload);
       changed = epoch.key !== null && epoch.key !== key;
       epoch.key = key;
+      epoch.sessionNum = message.message.payload.session.num;
       if (changed) {
         epoch.highestLap = null;
         epoch.lowestLap = null;
       }
     } else if (message.message.type === "relay.raw_frame") {
-      const { Lap } = message.message.payload;
-      changed = isLapRestart(this.highestLapFor(socket, epoch), Lap);
+      const { Lap, SessionNum } = message.message.payload;
+      changed =
+        (epoch.sessionNum !== null && epoch.sessionNum !== SessionNum) ||
+        isLapRestart(this.highestLapFor(socket, epoch), Lap);
       epoch.highestLap = changed ? Lap : Math.max(epoch.highestLap ?? Lap, Lap);
       epoch.lowestLap = changed ? Lap : Math.min(epoch.lowestLap ?? Lap, Lap);
     } else {
@@ -1167,7 +1171,12 @@ export class SessionRecorder {
       await this.process(info);
       recordingId = this.socketRecording.get(socketKey(message));
     }
-    if (recordingId === undefined) {
+    // The frames of the next event can come before its session.info. They
+    // wait for it, and never go into the recording of the last one.
+    const { SessionNum } = message.message.payload;
+    const isOfNext =
+      sessionNumOf(this.lastSessionInfo.get(socketKey(message))) !== SessionNum;
+    if (recordingId === undefined || isOfNext) {
       const pendingKey = `pending:${socketKey(message)}`;
       const buffer = this.buffers.get(pendingKey) ?? emptyBuffer();
       if (this.buffers.get(pendingKey) === undefined) {
@@ -1179,9 +1188,11 @@ export class SessionRecorder {
         this.buffers.set(pendingKey, buffer);
       }
       const line = JSON.stringify(message.message);
-      const maxBytes = this.refusedBySocket.has(socketKey(message))
-        ? this.heldMaxBytes
-        : this.pendingMaxBytes;
+      const maxBytes =
+        this.refusedBySocket.has(socketKey(message)) ||
+        recordingId !== undefined
+          ? this.heldMaxBytes
+          : this.pendingMaxBytes;
       if (buffer.bytes + Buffer.byteLength(line) + 1 > maxBytes) {
         if (!buffer.capped) {
           buffer.capped = true;
@@ -1359,13 +1370,27 @@ export class SessionRecorder {
     // stored the other socket's line, so this one still has to be written.
     let storedSessionInfo = false;
     if (pending !== undefined) {
+      let unknown = 0;
       for (;;) {
         const line = pending.lines[0];
         if (line === undefined) {
           break;
         }
         const text = line.endsWith("\n") ? line.slice(0, -1) : line;
-        const parsed = JSON.parse(text) as { type?: string; payload?: RawLap };
+        const parsed = JSON.parse(text) as {
+          type?: string;
+          payload?: RawLap & { SessionNum?: number };
+        };
+        if (
+          parsed.type === "relay.raw_frame" &&
+          parsed.payload?.SessionNum !== info.session.num
+        ) {
+          // Of an event whose own session.info never came.
+          pending.lines.shift();
+          pending.bytes -= Buffer.byteLength(line);
+          unknown += 1;
+          continue;
+        }
         recordingId = await this.recordingForSocket(message, recordingId);
         if (parsed.type === "relay.raw_frame" && parsed.payload !== undefined) {
           const buffer = await this.bufferFor(message.ownerUserId, recordingId);
@@ -1393,6 +1418,12 @@ export class SessionRecorder {
         pending.bytes -= Buffer.byteLength(line);
       }
       this.buffers.delete(`pending:${socketKey(message)}`);
+      if (unknown > 0) {
+        this.log.warn(
+          { sessionId: message.sessionId, frames: unknown },
+          "recording frames dropped, their session.info never came",
+        );
+      }
     }
     if (!storedSessionInfo) {
       recordingId = await this.recordingForSocket(message, recordingId);
@@ -2227,7 +2258,8 @@ export class SessionRecorder {
           }
           const pendingKey = `pending:${socket}`;
           if (
-            (this.refusedBySocket.get(socket) === UNKNOWN_EVENT ||
+            (this.socketRecording.has(socket) ||
+              this.refusedBySocket.get(socket) === UNKNOWN_EVENT ||
               (this.refusedBySocket.has(socket) &&
                 this.leftBySocket.has(socket))) &&
             this.buffers.has(pendingKey)
@@ -3698,6 +3730,8 @@ const UNKNOWN_EVENT = "";
 interface SocketEpoch {
   /** Key of the last session.info that came in. */
   key: string | null;
+  /** Its `session.num`. A frame with another `SessionNum` is of another event. */
+  sessionNum: number | null;
   /** Highest `Lap` that came in for this event. */
   highestLap: number | null;
   /**
@@ -3807,6 +3841,12 @@ function socketKeyOf(ownerUserId: string, sessionId: string): string {
 
 function socketOwnerId(socket: string): string {
   return socket.slice(0, socket.lastIndexOf(":"));
+}
+
+function sessionNumOf(message: IngestedMessage | undefined): number | null {
+  return message?.message.type === "session.info"
+    ? message.message.payload.session.num
+    : null;
 }
 
 function sessionInfoKey(message: IngestedMessage): string | null {

@@ -237,8 +237,10 @@ export class LiveHub {
    * what the relay recorded before, or null when that is not known.
    *
    * The owner's page follows its relay. A spectator was invited to an event,
-   * so they go on into the next one only while their link does: not when the
-   * same event starts over, which ends what they were invited to.
+   * so they go on into the next one only once their link has been moved there
+   * in the database, and until then they leave the relay's room
+   * (`followShareLinks`). When the same event starts over, no link moves, and
+   * what they were invited to has ended.
    */
   follow(
     relaySessionId: string,
@@ -262,10 +264,9 @@ export class LiveHub {
       ) {
         continue;
       }
-      if (viewer.shareLinkId === null || !startsOver) {
-        // `ShareLinkMoves` moves the link itself in the same cases.
+      if (viewer.shareLinkId === null) {
         viewer.followedSessionId = recordingId;
-      } else {
+      } else if (startsOver) {
         this.drop(viewer);
         viewer.socket.close(LIVE_CLOSE.sessionEnded, "session_ended");
       }

@@ -323,7 +323,12 @@ who are watching then get "session ended": the relay's session id can be the
 old recording's id, and that is no invitation to the new one. From the
 moment a relay may have gone on to another event until the recorder has
 mapped it (`onUncertain`), spectators get nothing at all, however long the
-database takes.
+database takes. Then they leave the relay's room, and enter it again only
+once the database has moved their link.
+
+A frame belongs to the `session.info` whose `session.num` is its `SessionNum`.
+Frames of another number wait, bounded, for theirs. They go into no recording
+until it comes, and are dropped when a different one comes instead.
 
 What waits is bounded when a message comes in (`admit` in `recording.ts`),
 per socket and over all relays, so slow storage cannot fill the memory. A
